@@ -1,7 +1,7 @@
 {
   "emulator": "libretro-snes9x",
   "rom_crc32": "0xC0FA0464",
-  "total_frames": 17810,
+  "total_frames": 9400,
   "map_timeline": [
     {
       "frame": 15,
@@ -72,6 +72,10 @@
     {
       "frame": 8175,
       "song_id": 57
+    },
+    {
+      "frame": 9210,
+      "song_id": 36
     }
   ],
   "keyframes": [
@@ -133,15 +137,34 @@
       "event_pc": "$CC9902"
     },
     {
-      "name": "04_narshe_intro",
-      "frame": 8270,
+      "name": "04_mode7_march",
+      "frame": 8040,
       "width": 256,
       "height": 224,
-      "non_black_ratio": 0.3684,
+      "non_black_ratio": 0.3697,
       "mean_rgb": [
-        6.24,
-        8.8,
-        8.68
+        0.07,
+        4.61,
+        10.74
+      ],
+      "map_id": 18,
+      "song_id": 4,
+      "party_xy": [
+        11,
+        7
+      ],
+      "event_pc": "$EE0001"
+    },
+    {
+      "name": "05_narshe_intro",
+      "frame": 8340,
+      "width": 256,
+      "height": 224,
+      "non_black_ratio": 0.8246,
+      "mean_rgb": [
+        45.68,
+        57.13,
+        64.97
       ],
       "map_id": 19,
       "song_id": 57,
@@ -152,23 +175,23 @@
       "event_pc": "$CC9AAD"
     },
     {
-      "name": "05_end_capture",
-      "frame": 17810,
+      "name": "06_first_battle",
+      "frame": 9400,
       "width": 256,
       "height": 224,
-      "non_black_ratio": 0.8269,
+      "non_black_ratio": 0.8598,
       "mean_rgb": [
-        45.3,
-        54.59,
-        59.12
+        51.17,
+        52.11,
+        84.22
       ],
       "map_id": 19,
-      "song_id": 57,
+      "song_id": 36,
       "party_xy": [
         38,
-        55
+        38
       ],
-      "event_pc": "$CA0000"
+      "event_pc": "$CC9BA4"
     }
   ]
 }

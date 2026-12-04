@@ -214,11 +214,19 @@ def main():
     step(120)
     keyframes.append(capture_when_lit("02_prologue_opening"))
 
-    # Advance through War of the Magi Prologue (4 maps + captions) & Narshe Cliff -> Mode 7 March -> Narshe Intro
+    # Advance through War of the Magi Prologue (4 maps + captions) & Narshe Cliff -> Mode 7 March -> Narshe Intro -> First Battle
     captured_map18 = False
+    captured_mode7 = False
     captured_narshe = False
-    for step_block in range(280):
-        if step_block % 2 == 0:
+    captured_battle = False
+    for step_block in range(420):
+        st = read_state()
+        if captured_narshe and not captured_battle:
+            # Walk north up Narshe street onto the first battle trigger ($CC/9B71 -> song 5)
+            step(24, [BTN_UP])
+            step(6, [BTN_A])
+            step(10)
+        elif step_block % 2 == 0:
             step(6, [BTN_A])
             step(54)
         else:
@@ -228,12 +236,22 @@ def main():
             captured_map18 = True
             step(90)
             keyframes.append(capture_when_lit("03_narshe_cliff_map18"))
+        if captured_map18 and not captured_mode7 and st["song_id"] == 4:
+            captured_mode7 = True
+            step(120)
+            keyframes.append(capture_when_lit("04_mode7_march"))
         if st["map_id"] == 19 and captured_map18 and not captured_narshe:
             captured_narshe = True
-            step(90)
-            keyframes.append(capture_when_lit("04_narshe_intro"))
+            step(180)
+            keyframes.append(capture_when_lit("05_narshe_intro", min_ratio=0.30))
+        if captured_narshe and not captured_battle and st["song_id"] == 36:
+            captured_battle = True
+            step(180)
+            keyframes.append(capture_when_lit("06_first_battle", min_ratio=0.10))
+            break
 
-    keyframes.append(capture_when_lit("05_end_capture"))
+    if not captured_battle:
+        keyframes.append(capture_when_lit("06_end_capture"))
 
     manifest = {
         "emulator": "libretro-snes9x",

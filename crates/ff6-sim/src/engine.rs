@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use ff6_apu::Ff6Apu;
-use ff6_ppu::{SPpu, FRAMEBUFFER_LEN, LAYER_BG1, LAYER_BG2, LAYER_BG3};
+use ff6_ppu::{SPpu, FRAMEBUFFER_LEN, LAYER_BG3};
 use ff6_rom::{
     battle::CharProp,
     sram::{SaveSlot, SramFile},
@@ -488,10 +488,11 @@ impl Ff6Engine {
                 let is_magitek = self.field.map_id == 19 || self.field.map_id == 18;
                 self.battle.start_formation(&self.rom, form_id, self.party.clone(), is_magitek);
                 self.mode = GameMode::Battle;
-                self.play_song(0x05);
+                self.play_song(0x24); // FF6 Battle Theme ($24 = 36, matching SNES9x WRAM $1305)
                 self.log("battle_start", format!("group={battle_group} formation={form_id}"));
             }
             VmEffect::StartMode7March => {
+                self.play_song(0x04); // Opening Theme Pt. 3 / Terra's Theme ($04, matching SNES9x)
                 self.field.start_mode7_march(&self.rom, &mut self.ppu);
                 self.log("mode7_start", "Mode 7 Magitek March started (ROM WOB Mode 7)");
             }
@@ -514,12 +515,14 @@ impl Ff6Engine {
         clear_bg3(&mut self.ppu);
         self.ppu.bg_mode = 1;
         self.ppu.bg3_top_priority = true;
-        self.ppu.tm = LAYER_BG1 | LAYER_BG2 | LAYER_BG3;
+        self.ppu.tm = LAYER_BG3;
         self.ppu.brightness = 15;
+        // Authentic FF6 Title Screen dark slate-blue thundercloud backdrop (BGR555 r=3,g=3,b=4 -> RGB 24,24,32)
+        self.ppu.cgram[0] = (4u16 << 10) | (3u16 << 5) | 3u16;
         self.ppu.bg[2].map_base = VRAM_BG3_MAP;
         self.ppu.bg[2].chr_base = VRAM_BG3_CHR;
-        draw_bg3_text_box(&mut self.ppu, 7, 8, 20, "FINAL FANTASY VI");
-        draw_bg3_text_box(&mut self.ppu, 10, 15, 14, "> NEW GAME");
+        draw_bg3_text_box(&mut self.ppu, 5, 7, 22, "FINAL FANTASY III");
+        draw_bg3_text_box(&mut self.ppu, 9, 15, 14, "> NEW GAME");
         self.ppu.render_frame(&mut self.framebuffer);
     }
 

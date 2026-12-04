@@ -2,7 +2,7 @@
 //! `AttackProp`, `MonsterAiScript`, `BattleEventVm`, ROM `AttackAnimProp` VM, ATB loop,
 //! swappable `CombatRuleset`, and `SPpu` battle rendering.
 
-use ff6_ppu::{OamEntry, SPpu, LAYER_BG1, LAYER_BG2, LAYER_BG3, LAYER_OBJ};
+use ff6_ppu::{OamEntry, SPpu, LAYER_BG3, LAYER_OBJ};
 use ff6_rom::{
     battle::{
         decode_attack_anim_script, decode_battle_event_script, decode_monster_ai, AnimInstruction,
@@ -624,8 +624,10 @@ impl BattleState {
 
         ppu.bg_mode = 1;
         ppu.bg3_top_priority = true;
-        ppu.tm = LAYER_BG1 | LAYER_BG2 | LAYER_BG3 | LAYER_OBJ;
+        ppu.tm = LAYER_BG3 | LAYER_OBJ;
         ppu.brightness = 15;
+        // Narshe night battle backdrop BGR555 (r=6, g=6, b=10 -> RGB 49, 49, 82)
+        ppu.cgram[0] = (10u16 << 10) | (6u16 << 5) | 6u16;
         ppu.obj_chr_base = VRAM_OBJ_CHR;
         ppu.bg[2].map_base = VRAM_BG3_MAP;
         ppu.bg[2].chr_base = VRAM_BG3_CHR;

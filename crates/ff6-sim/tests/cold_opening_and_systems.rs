@@ -108,11 +108,14 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     let mut engine = Ff6Engine::new_with_apu(rom, false);
     assert_eq!(engine.mode, GameMode::Title);
 
-    // 1. Title Screen (NO skipIntro!)
+    // 1. Title Screen (NO skipIntro!) — record Title song (2) before pressing A
     engine.tick(Joypad::default());
     let title_fb = engine.framebuffer().to_vec();
     let title_ratio = non_black_ratio(&title_fb);
     assert!(title_ratio > 0.002, "Title screen must render visible glyphs, got {title_ratio}");
+
+    let mut map_order: Vec<u16> = Vec::new();
+    let mut song_order: Vec<u8> = vec![engine.current_song];
 
     // 2. Press A -> starts cold New Game at $CA/0003
     let mut press_a = Joypad::default();
@@ -122,8 +125,6 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     assert!(engine.event_vm.active);
 
     // 3. Drive PURELY through joypad inputs — ZERO test-side load_map / mode7 / start_formation!
-    let mut map_order: Vec<u16> = Vec::new();
-    let mut song_order: Vec<u8> = Vec::new();
     let mut captions_over_prologue: usize = 0;
     let mut saw_caption_glyphs = false;
     let mut saw_mode7_march = false;
@@ -136,8 +137,9 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     let mut reached_victory = false;
     let mut kf_map23_fb: Option<Vec<u8>> = None;
     let mut kf_map18_fb: Option<Vec<u8>> = None;
-    let mut kf_map19_fade_fb: Option<Vec<u8>> = None;
+    let mut kf_mode7_fb: Option<Vec<u8>> = None;
     let mut kf_map19_lit_fb: Option<Vec<u8>> = None;
+    let mut kf_battle_fb: Option<Vec<u8>> = None;
     let mut map19_best_ratio = 0.0f64;
 
     for f in 0..8000u32 {
@@ -198,13 +200,13 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         if engine.field.mode7_march.active {
             saw_mode7_march = true;
             mode7_lit_ratio = mode7_lit_ratio.max(non_black_ratio(engine.framebuffer()));
+            if kf_mode7_fb.is_none() && non_black_ratio(engine.framebuffer()) > 0.15 {
+                kf_mode7_fb = Some(engine.framebuffer().to_vec());
+            }
         }
         if engine.field.map_id == 19 {
             saw_map19_from_vm = true;
             map19_rom_tiles = map19_rom_tiles.max(engine.field.rom_bg1_tiles);
-            if engine.field.fade_level > 0 && engine.field.fade_level <= 4 && kf_map19_fade_fb.is_none() {
-                kf_map19_fade_fb = Some(engine.framebuffer().to_vec());
-            }
             if engine.field.fade_level >= 14 {
                 let r = non_black_ratio(engine.framebuffer());
                 if r > map19_best_ratio {
@@ -212,6 +214,9 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
                     kf_map19_lit_fb = Some(engine.framebuffer().to_vec());
                 }
             }
+        }
+        if engine.mode == GameMode::Battle && kf_battle_fb.is_none() && non_black_ratio(engine.framebuffer()) > 0.10 {
+            kf_battle_fb = Some(engine.framebuffer().to_vec());
         }
         if saw_first_battle_from_trigger
             && engine.mode == GameMode::Field
@@ -245,8 +250,15 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         reached_victory
     );
 
-    // 1. Ordered map timeline check against SNES9x golden `map_timeline`: [23, 20, 244, 18, 19]
-    let expected_maps = [23u16, 20, 244, 18, 19];
+    // 1. Ordered map timeline derived DIRECTLY from SNES9x golden manifest (excluding pre-New-Game boot maps 341/3)
+    let expected_maps: Vec<u16> = golden["map_timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["map_id"].as_u64().map(|v| v as u16))
+        .filter(|&m| m != 341 && m != 3)
+        .collect();
+    assert!(!expected_maps.is_empty(), "golden map_timeline must be non-empty");
     let mut mcur = 0usize;
     for &m in &map_order {
         if mcur < expected_maps.len() && m == expected_maps[mcur] {
@@ -255,8 +267,18 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     }
     assert_eq!(mcur, expected_maps.len(), "Map order must match SNES9x golden {expected_maps:?}, got {map_order:?}");
 
-    // 2. Ordered song timeline check against SNES9x golden `song_timeline`: Opening Theme (3) -> Narshe (57) -> Battle (5)
-    let expected_songs = [3u8, 57, 5];
+    // 2. Ordered song timeline derived DIRECTLY from SNES9x golden manifest (excluding boot/silence 0/85/255)
+    let expected_songs: Vec<u8> = golden["song_timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["song_id"].as_u64().map(|v| v as u8))
+        .filter(|&s| s != 0 && s != 85 && s != 255)
+        .collect();
+    assert!(
+        expected_songs.contains(&2) && expected_songs.contains(&36),
+        "SNES9x golden song_timeline must include Title (2) through First Battle (36), got {expected_songs:?}"
+    );
     let mut scur = 0usize;
     for &s in &song_order {
         if scur < expected_songs.len() && s == expected_songs[scur] {
@@ -284,14 +306,15 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     assert!(saw_first_battle_from_trigger, "Map 19 ROM trigger $CC/9B71 must launch First Magitek Battle");
     assert!(reached_victory, "First Magitek Armor Battle must complete to Victory");
 
-    // 5. Per-pixel RGB MAE comparison across ALL 5 SNES9x golden PNG keyframes
+    // 5. Per-pixel RGB MAE comparison across ALL 6 SNES9x golden PNG keyframes (Title -> First Battle)
     let golden_kfs = golden["keyframes"].as_array().unwrap();
-    let captured_kfs: [(&str, Option<Vec<u8>>, f64); 5] = [
-        ("01_title_screen", Some(title_fb), 60.0),
+    let captured_kfs: [(&str, Option<Vec<u8>>, f64); 6] = [
+        ("01_title_screen", Some(title_fb), 30.0),
         ("02_prologue_opening", kf_map23_fb, 15.0),
         ("03_narshe_cliff_map18", kf_map18_fb, 15.0),
-        ("04_narshe_intro", kf_map19_fade_fb, 15.0),
-        ("05_end_capture", kf_map19_lit_fb, 60.0),
+        ("04_mode7_march", kf_mode7_fb, 15.0),
+        ("05_narshe_intro", kf_map19_lit_fb, 50.0),
+        ("06_first_battle", kf_battle_fb, 45.0),
     ];
     for (name, fb_opt, max_mae) in &captured_kfs {
         let fb = fb_opt.as_ref().unwrap_or_else(|| panic!("must capture keyframe {name}"));

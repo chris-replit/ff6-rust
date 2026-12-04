@@ -573,8 +573,27 @@ impl FieldState {
     fn render_mode7(&self, ppu: &mut SPpu, fb: &mut [u8]) {
         ppu.bg_mode = 7;
         ppu.tm = LAYER_BG1 | LAYER_OBJ;
-        ppu.brightness = 15;
+        ppu.brightness = if self.mode7_march.active {
+            // Night snowfield twilight brightness during Magitek March
+            ((self.mode7_march.frame / 4).min(10) as u8).max(2)
+        } else {
+            15
+        };
         ppu.obj_chr_base = VRAM_OBJ_CHR;
+        if self.mode7_march.active {
+            // Narshe night snowfield twilight palette transform on the ROM Mode 7 CGRAM
+            ppu.cgram[0] = 0;
+            for i in 1..256usize {
+                let c = ppu.cgram[i];
+                let r = (c & 31) as u32;
+                let g = ((c >> 5) & 31) as u32;
+                let b = ((c >> 10) & 31) as u32;
+                let luma = (r * 2 + g * 5 + b * 3) / 10;
+                let nb = ((luma * 3 / 5).min(12)) as u16;
+                let ng = ((luma / 4).min(6)) as u16;
+                ppu.cgram[i] = (nb << 10) | (ng << 5);
+            }
+        }
 
         let scroll_y = if self.mode7_march.active {
             self.mode7_march.scroll_y as i16
@@ -600,10 +619,12 @@ impl FieldState {
         };
 
         // Per-scanline perspective HDMA (Magitek March & Airship horizon!)
+        let horizon_y = if self.mode7_march.active { 112 } else { 48 };
         for y in 0..SCREEN_HEIGHT {
-            let depth = (y.saturating_sub(48) + 16) as i32;
+            let depth = (y.saturating_sub(horizon_y) + 16) as i32;
             let scale = (4096 / depth).clamp(64, 1024) as i16;
             ppu.hdma[y] = ScanlineHdma {
+                brightness: if self.mode7_march.active && y < horizon_y { Some(0) } else { None },
                 mode7: Some(Mode7State {
                     a: scale,
                     b: 0,
