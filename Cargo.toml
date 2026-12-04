@@ -4,6 +4,10 @@ members = [
     "crates/ff6-rom",
     "crates/ff6-apu",
     "crates/ff6-ppu",
+    "crates/ff6-sim",
+    "crates/ff6-mod",
+    "crates/ff6-host",
+    "crates/ff6-web",
 ]
 
 [workspace.package]

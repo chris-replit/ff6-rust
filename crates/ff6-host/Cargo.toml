@@ -1,0 +1,20 @@
+[package]
+name = "ff6-host"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ff6-apu = { path = "../ff6-apu" }
+ff6-mod = { path = "../ff6-mod" }
+ff6-ppu = { path = "../ff6-ppu" }
+ff6-rom = { path = "../ff6-rom" }
+ff6-sim = { path = "../ff6-sim" }
+clap = { version = "4.5", features = ["derive"] }
+cpal = "0.15"
+egui = "0.29"
+gilrs = "0.11"
+png = "0.17"
+serde_json.workspace = true
+wgpu = "22"
+winit = "0.30"

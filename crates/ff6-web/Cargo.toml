@@ -1,0 +1,15 @@
+[package]
+name = "ff6-web"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ff6-apu = { path = "../ff6-apu" }
+ff6-ppu = { path = "../ff6-ppu" }
+ff6-rom = { path = "../ff6-rom" }
+ff6-sim = { path = "../ff6-sim" }
+wasm-bindgen = "0.2"

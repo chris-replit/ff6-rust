@@ -1,0 +1,508 @@
+//! Top-level deterministic 60 FPS `Ff6Engine` uniting:
+//! - `ff6-rom::Rom` (validated against `vanilla/ff3.sfc`)
+//! - `ff6-ppu::SPpu` (256x224 RGBA framebuffer)
+//! - `ff6-apu::Ff6Apu` (SPC700 + S-DSP + AKAO driver)
+//! - `EventVm` (real `$CA/0003` cold New Game & event bytecode execution)
+//! - `FieldState` (maps, parallax, per-axis wrap, Mode 7 March & World Map + Airships)
+//! - `BattleState` (Bank `$C2` ATB, Monster AI, Battle Event & Anim VMs, swappable `CombatRuleset`)
+//! - `MenuState` (full Menu suite, Shops, native `sram.asm` `$1600-$1FFF` `.srm` load/save)
+//! - Serializable `EngineSnapshot` for instant F1/F2 save states + `mod_data` persistence!
+
+use std::collections::BTreeMap;
+
+use ff6_apu::Ff6Apu;
+use ff6_ppu::{SPpu, FRAMEBUFFER_LEN, LAYER_BG1, LAYER_BG2, LAYER_BG3};
+use ff6_rom::{
+    battle::CharProp,
+    sram::{SaveSlot, SramFile},
+    Rom,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    battle::BattleState,
+    event_vm::{EventVm, VmEffect, NEW_GAME_EVENT_OFFSET},
+    field::{clear_bg3, draw_bg3_text_box, DialogWindow, FieldState, VRAM_BG3_CHR, VRAM_BG3_MAP},
+    input::{InputState, Joypad},
+    menu::MenuState,
+    rules::{CombatRuleset, CombatantStats, VanillaRuleset},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GameMode {
+    Title,
+    Field,
+    Battle,
+    Menu,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineEvent {
+    pub frame: u64,
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineSnapshot {
+    pub frame: u64,
+    pub mode: GameMode,
+    pub current_song: u8,
+    pub gil: u32,
+    pub steps: u32,
+    pub inventory: Vec<(u8, u8)>,
+    pub party: Vec<CombatantStats>,
+    pub event_vm: EventVm,
+    pub field: FieldState,
+    pub battle: BattleState,
+    pub menu: MenuState,
+    pub mod_data: BTreeMap<String, serde_json::Value>,
+}
+
+pub struct Ff6Engine {
+    pub rom: Rom,
+    pub ppu: SPpu,
+    pub framebuffer: Vec<u8>,
+    pub apu: Option<Ff6Apu>,
+    pub ruleset: Box<dyn CombatRuleset>,
+    pub input: InputState,
+    pub frame: u64,
+    pub mode: GameMode,
+    pub current_song: u8,
+    pub gil: u32,
+    pub steps: u32,
+    pub inventory: Vec<(u8, u8)>,
+    pub party: Vec<CombatantStats>,
+    pub event_vm: EventVm,
+    pub field: FieldState,
+    pub battle: BattleState,
+    pub menu: MenuState,
+    pub sram: SramFile,
+    pub mod_data: BTreeMap<String, serde_json::Value>,
+    pub timeline: Vec<TimelineEvent>,
+    pub title_frames: u32,
+}
+
+impl Ff6Engine {
+    /// Construct a cold-boot `Ff6Engine` on the Title Screen (NO `skipIntro`!).
+    pub fn new(rom: Rom) -> Self {
+        Self::new_with_apu(rom, true)
+    }
+
+    /// Construct with optional APU boot (headless fast-forward tests can disable real-time SPC700 when desired).
+    pub fn new_with_apu(rom: Rom, enable_apu: bool) -> Self {
+        let apu = if enable_apu {
+            Ff6Apu::from_rom(&rom).ok().map(|mut a| {
+                a.boot();
+                a
+            })
+        } else {
+            None
+        };
+        let mut ppu = SPpu::new();
+        let party = build_opening_party(&rom);
+
+        let mut field = FieldState::default();
+        field.load_map(&rom, &mut ppu, 3, 8, 7, 2);
+
+        let mut engine = Self {
+            rom,
+            ppu,
+            framebuffer: vec![0u8; FRAMEBUFFER_LEN],
+            apu,
+            ruleset: Box::new(VanillaRuleset),
+            input: InputState::default(),
+            frame: 0,
+            mode: GameMode::Title,
+            current_song: 0x02,
+            gil: 0,
+            steps: 0,
+            inventory: vec![(0xE8, 2)],
+            party,
+            event_vm: EventVm::new(),
+            field,
+            battle: BattleState::default(),
+            menu: MenuState::default(),
+            sram: SramFile::new_valid(),
+            mod_data: BTreeMap::new(),
+            timeline: Vec::new(),
+            title_frames: 0,
+        };
+        engine.log("boot", "Title screen initialized (cold boot)");
+        engine.play_song(0x02);
+        engine
+    }
+
+    pub fn set_ruleset(&mut self, ruleset: Box<dyn CombatRuleset>) {
+        self.log("ruleset", format!("Switched ruleset to {}", ruleset.id()));
+        self.ruleset = ruleset;
+    }
+
+    fn log(&mut self, kind: &str, detail: impl Into<String>) {
+        self.timeline.push(TimelineEvent {
+            frame: self.frame,
+            kind: kind.to_string(),
+            detail: detail.into(),
+        });
+    }
+
+    pub fn play_song(&mut self, song_id: u8) {
+        self.current_song = song_id;
+        if let Some(apu) = &mut self.apu {
+            let _ = apu.play_song(&self.rom, song_id, 0xFF);
+        }
+        self.log("song", format!("song_id={song_id}"));
+    }
+
+    pub fn play_sfx(&mut self, sfx_id: u8) {
+        if let Some(apu) = &mut self.apu {
+            if (0x20..=0x24).contains(&sfx_id) {
+                apu.play_menu_sfx(sfx_id);
+            } else {
+                apu.play_sfx(sfx_id, 0x80, 0xFF);
+            }
+        }
+        self.log("sfx", format!("sfx_id={sfx_id:#04X}"));
+    }
+
+    /// Start cold New Game directly from ROM event `$CA/0003` (NO `skipIntro`!).
+    pub fn start_new_game(&mut self) {
+        self.mode = GameMode::Field;
+        self.party = build_opening_party(&self.rom);
+        self.event_vm = EventVm::new();
+        self.event_vm.start_event(NEW_GAME_EVENT_OFFSET);
+        self.log("new_game", "Started cold New Game at $CA/0003");
+    }
+
+    /// Load a native SNES `.srm` save slot (1-based: 1..=3) (`sram.asm` `$1600-$1FFF`).
+    pub fn load_sram_slot(&mut self, sram_bytes: &[u8], slot_1based: usize) -> Result<(), String> {
+        let sram = SramFile::from_bytes(sram_bytes).map_err(|e| e.to_string())?;
+        let slot = sram.load_slot(slot_1based).map_err(|e| e.to_string())?;
+        self.apply_sram_slot(&slot);
+        self.sram = sram;
+        self.log("sram_load", format!("Loaded native .srm slot {slot_1based}"));
+        Ok(())
+    }
+
+    fn apply_sram_slot(&mut self, slot: &SaveSlot) {
+        self.gil = slot.gil();
+        self.steps = slot.steps();
+        let map_id = slot.map_id();
+        let (x, y) = slot.party_xy();
+        self.mode = GameMode::Field;
+        self.event_vm.active = false;
+        self.field.load_map(&self.rom, &mut self.ppu, map_id, x, y, 2);
+        if map_id <= 1 {
+            self.field.world_map.active = true;
+            self.field.world_map.world_of_ruin = map_id == 1;
+            self.field.world_map.x = x as f32;
+            self.field.world_map.y = y as f32;
+        }
+    }
+
+    /// Save current state to a native SNES `.srm` slot (1-based: 1..=3) with checksum + `$E41B` magic.
+    pub fn save_to_sram_slot(&mut self, slot_1based: usize) -> Vec<u8> {
+        let mut slot = self.sram.load_slot(slot_1based).unwrap_or_else(|_| SaveSlot::new_empty());
+        slot.set_gil(self.gil);
+        slot.set_map_id(self.field.map_id);
+        let x = (self.field.party_x / 16.0).round().clamp(0.0, 255.0) as u8;
+        let y = (self.field.party_y / 16.0).round().clamp(0.0, 255.0) as u8;
+        slot.set_party_xy(x, y);
+        let _ = self.sram.save_slot(slot_1based, &mut slot);
+        self.log("sram_save", format!("Saved native .srm slot {slot_1based}"));
+        self.sram.raw.to_vec()
+    }
+
+    pub fn save_state(&self) -> EngineSnapshot {
+        EngineSnapshot {
+            frame: self.frame,
+            mode: self.mode,
+            current_song: self.current_song,
+            gil: self.gil,
+            steps: self.steps,
+            inventory: self.inventory.clone(),
+            party: self.party.clone(),
+            event_vm: self.event_vm.clone(),
+            field: self.field.clone(),
+            battle: self.battle.clone(),
+            menu: self.menu.clone(),
+            mod_data: self.mod_data.clone(),
+        }
+    }
+
+    pub fn load_state(&mut self, snap: EngineSnapshot) {
+        self.frame = snap.frame;
+        self.mode = snap.mode;
+        self.current_song = snap.current_song;
+        self.gil = snap.gil;
+        self.steps = snap.steps;
+        self.inventory = snap.inventory;
+        self.party = snap.party;
+        self.event_vm = snap.event_vm;
+        self.field = snap.field;
+        self.battle = snap.battle;
+        self.menu = snap.menu;
+        self.mod_data = snap.mod_data;
+        let map_id = self.field.map_id;
+        let x = (self.field.party_x / 16.0) as u8;
+        let y = (self.field.party_y / 16.0) as u8;
+        let facing = self.field.party_facing;
+        self.field.load_map(&self.rom, &mut self.ppu, map_id, x, y, facing);
+    }
+
+    pub fn tick(&mut self, joypad: Joypad) {
+        self.frame += 1;
+        self.input.update(joypad);
+
+        match self.mode {
+            GameMode::Title => {
+                self.title_frames += 1;
+                if self.input.just_pressed_a() || self.input.just_pressed_start() {
+                    self.play_sfx(0x20);
+                    self.start_new_game();
+                }
+                self.render_title();
+            }
+            GameMode::Field => {
+                self.tick_field();
+                self.field.render(
+                    &self.rom,
+                    &mut self.ppu,
+                    &mut self.framebuffer,
+                    &self.event_vm.actors,
+                );
+            }
+            GameMode::Battle => {
+                let sfx = self.battle.tick(&self.rom, &self.input, self.ruleset.as_ref());
+                if let Some(id) = sfx {
+                    self.play_sfx(id);
+                }
+                self.battle.render(&mut self.ppu, &mut self.framebuffer);
+                if !self.battle.active {
+                    let outcome = self.battle.outcome;
+                    self.log("battle_end", format!("{outcome:?}"));
+                    for (dst, src) in self.party.iter_mut().zip(self.battle.party.iter()) {
+                        dst.hp = src.stats.hp.max(1);
+                    }
+                    self.mode = GameMode::Field;
+                    self.event_vm.on_battle_complete();
+                }
+            }
+            GameMode::Menu => {
+                let (sfx, save_slot) =
+                    self.menu.tick(&self.rom, &self.input, &mut self.gil, &mut self.inventory);
+                if let Some(id) = sfx {
+                    self.play_sfx(id);
+                }
+                if let Some(slot_1based) = save_slot {
+                    self.save_to_sram_slot(slot_1based);
+                }
+                let names: Vec<String> = self.party.iter().map(|p| p.name.clone()).collect();
+                self.menu.render(&mut self.ppu, &mut self.framebuffer, &self.rom, self.gil, &names);
+                if !self.menu.active {
+                    self.mode = GameMode::Field;
+                }
+            }
+        }
+    }
+
+    fn tick_field(&mut self) {
+        let (fade_done, mode7_done) = self.field.tick();
+        if fade_done {
+            self.event_vm.on_fade_complete();
+        }
+        if mode7_done {
+            self.event_vm.on_mode7_complete();
+            self.log("mode7_end", "Mode 7 Magitek March completed");
+        }
+
+        if let Some(dlg) = &mut self.field.dialog {
+            if self.input.just_pressed_a() && dlg.frames_shown >= 4 {
+                if dlg.revealed_chars < dlg.text.len() {
+                    dlg.revealed_chars = dlg.text.len();
+                } else {
+                    self.field.dialog = None;
+                    self.event_vm.on_dialog_closed(0);
+                    self.play_sfx(0x20);
+                }
+            }
+        }
+
+        let effects = self.event_vm.tick(&self.rom);
+        for eff in effects {
+            self.apply_vm_effect(eff);
+        }
+
+        if !self.event_vm.active && self.field.dialog.is_none() && !self.field.mode7_march.active {
+            if self.input.just_pressed_x() {
+                self.menu.open_main();
+                self.mode = GameMode::Menu;
+                return;
+            }
+            if self.field.world_map.active {
+                self.tick_world_map_input();
+            } else {
+                self.tick_field_walk_input();
+            }
+        } else if let Some(lead) = self.event_vm.actors.first() {
+            if lead.visible && (lead.x != 0.0 || lead.y != 0.0) {
+                self.field.center_camera_on(lead.x, lead.y);
+            }
+        }
+    }
+
+    fn tick_field_walk_input(&mut self) {
+        let speed = 2.0f32;
+        let mut moved = false;
+        if self.input.held.up {
+            self.field.party_y -= speed;
+            self.field.party_facing = 0;
+            moved = true;
+        } else if self.input.held.down {
+            self.field.party_y += speed;
+            self.field.party_facing = 2;
+            moved = true;
+        }
+        if self.input.held.left {
+            self.field.party_x -= speed;
+            self.field.party_facing = 3;
+            moved = true;
+        } else if self.input.held.right {
+            self.field.party_x += speed;
+            self.field.party_facing = 1;
+            moved = true;
+        }
+        if moved {
+            self.steps += 1;
+            self.field.center_camera_on(self.field.party_x, self.field.party_y);
+        }
+    }
+
+    fn tick_world_map_input(&mut self) {
+        let mut toggled_airship = None;
+        {
+            let wm = &mut self.field.world_map;
+            if self.input.just_pressed_a() {
+                wm.in_airship = !wm.in_airship;
+                wm.altitude = if wm.in_airship { 32.0 } else { 0.0 };
+                toggled_airship = Some(wm.in_airship);
+            }
+            let spd = if wm.in_airship { 3.0 } else { 1.0 };
+            if self.input.held.left { wm.heading_deg = (wm.heading_deg - 3.0).rem_euclid(360.0); }
+            if self.input.held.right { wm.heading_deg = (wm.heading_deg + 3.0).rem_euclid(360.0); }
+            if self.input.held.up {
+                let rad = wm.heading_deg.to_radians();
+                wm.x = (wm.x + rad.sin() * spd).rem_euclid(4096.0);
+                wm.y = (wm.y - rad.cos() * spd).rem_euclid(4096.0);
+            }
+        }
+        if let Some(in_air) = toggled_airship {
+            self.log("airship", format!("in_airship={in_air}"));
+        }
+    }
+
+    fn apply_vm_effect(&mut self, eff: VmEffect) {
+        match eff {
+            VmEffect::LoadMap { map_id, x, y, facing, with_fade } => {
+                self.field.load_map(&self.rom, &mut self.ppu, map_id, x, y, facing);
+                if with_fade {
+                    self.field.fade_level = 0;
+                    self.field.fade_target = 15;
+                    self.field.fade_speed = 1;
+                }
+                self.log("map", format!("map_id={map_id} xy=({x},{y})"));
+            }
+            VmEffect::ShowDialog { dialog_id, text, wait_for_input, bottom_window } => {
+                self.log("dialog", format!("id={dialog_id}: {}", text.chars().take(48).collect::<String>()));
+                self.field.dialog = Some(DialogWindow {
+                    dialog_id,
+                    text,
+                    revealed_chars: 0,
+                    wait_for_input,
+                    bottom_window,
+                    frames_shown: 0,
+                });
+            }
+            VmEffect::PlaySong { song_id, .. } => self.play_song(song_id),
+            VmEffect::FadeOutSong { .. } => self.log("song_fade", "Fade out BGM"),
+            VmEffect::PlaySfx { sfx_id } => self.play_sfx(sfx_id),
+            VmEffect::StartBattle { battle_group, .. } => {
+                let form_id = self.rom.hirom_u16(0xCF_5000 + (battle_group as u32) * 4).unwrap_or(0);
+                let is_magitek = self.field.map_id == 19 || self.field.map_id == 18;
+                self.battle.start_formation(&self.rom, form_id, self.party.clone(), is_magitek);
+                self.mode = GameMode::Battle;
+                self.play_song(0x05);
+                self.log("battle_start", format!("group={battle_group} formation={form_id}"));
+            }
+            VmEffect::StartMode7March => {
+                self.field.mode7_march.active = true;
+                self.field.mode7_march.frame = 0;
+                self.field.mode7_march.scroll_y = 0.0;
+                self.log("mode7_start", "Mode 7 Magitek March started");
+            }
+            VmEffect::OpenShop { shop_id } => {
+                self.menu.open_shop(&self.rom, shop_id);
+                self.mode = GameMode::Menu;
+                self.log("shop", format!("shop_id={shop_id}"));
+            }
+            VmEffect::SetFade { target, speed } => {
+                self.field.fade_target = target.min(15);
+                self.field.fade_speed = speed.max(1);
+            }
+            VmEffect::ScreenFlash { .. } => {}
+        }
+    }
+
+    fn render_title(&mut self) {
+        self.ppu.clear_oam();
+        self.ppu.clear_hdma();
+        clear_bg3(&mut self.ppu);
+        self.ppu.bg_mode = 1;
+        self.ppu.bg3_top_priority = true;
+        self.ppu.tm = LAYER_BG1 | LAYER_BG2 | LAYER_BG3;
+        self.ppu.brightness = 15;
+        self.ppu.bg[2].map_base = VRAM_BG3_MAP;
+        self.ppu.bg[2].chr_base = VRAM_BG3_CHR;
+        draw_bg3_text_box(&mut self.ppu, 7, 8, 20, "FINAL FANTASY VI");
+        draw_bg3_text_box(&mut self.ppu, 10, 15, 14, "> NEW GAME");
+        self.ppu.render_frame(&mut self.framebuffer);
+    }
+
+    pub fn framebuffer(&self) -> &[u8] {
+        &self.framebuffer
+    }
+}
+
+fn build_opening_party(rom: &Rom) -> Vec<CombatantStats> {
+    let entries = [(0usize, "Terra"), (14usize, "Vicks"), (15usize, "Wedge")];
+    entries
+        .iter()
+        .map(|&(id, fallback)| {
+            let c = CharProp::decode(rom, id).ok();
+            CombatantStats {
+                name: fallback.to_string(),
+                is_monster: false,
+                level: 3,
+                hp: c.as_ref().map(|x| x.hp.max(40) as i32).unwrap_or(55),
+                max_hp: c.as_ref().map(|x| x.hp.max(40) as i32).unwrap_or(55),
+                mp: c.as_ref().map(|x| x.mp.max(16) as i32).unwrap_or(20),
+                max_mp: c.as_ref().map(|x| x.mp.max(16) as i32).unwrap_or(20),
+                vigor: c.as_ref().map(|x| x.vigor.max(31)).unwrap_or(31),
+                speed: c.as_ref().map(|x| x.speed.max(33)).unwrap_or(33),
+                stamina: c.as_ref().map(|x| x.stamina.max(28)).unwrap_or(28),
+                mag_pwr: c.as_ref().map(|x| x.mag_pwr.max(39)).unwrap_or(39),
+                bat_pwr: c.as_ref().map(|x| x.bat_pwr.max(24)).unwrap_or(24),
+                defense: c.as_ref().map(|x| x.defense.max(42)).unwrap_or(42),
+                mag_def: c.as_ref().map(|x| x.mag_def.max(33)).unwrap_or(33),
+                evade: c.as_ref().map(|x| x.evade).unwrap_or(5),
+                mblock: c.as_ref().map(|x| x.mblock).unwrap_or(7),
+                elem_absorb: 0,
+                elem_null: 0,
+                elem_weak: 0,
+                status: 0,
+                back_row: false,
+                is_undead: false,
+            }
+        })
+        .collect()
+}

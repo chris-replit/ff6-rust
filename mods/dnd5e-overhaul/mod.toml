@@ -1,0 +1,6 @@
+id = "dnd5e:overhaul"
+name = "FF6 D&D 5e Total Conversion"
+version = "0.1.0"
+author = "FF6 Modding Platform"
+ruleset = "dnd5e:overhaul"
+entry_script = "scripts/combat.luau"

@@ -1,0 +1,13 @@
+[package]
+name = "ff6-sim"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ff6-rom = { path = "../ff6-rom" }
+ff6-apu = { path = "../ff6-apu" }
+ff6-ppu = { path = "../ff6-ppu" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

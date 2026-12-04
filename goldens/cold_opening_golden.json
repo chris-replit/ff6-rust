@@ -1,0 +1,149 @@
+{
+  "emulator": "libretro-snes9x",
+  "rom_crc32": "0xC0FA0464",
+  "total_frames": 17570,
+  "map_timeline": [
+    {
+      "frame": 15,
+      "map_id": 341
+    },
+    {
+      "frame": 30,
+      "map_id": 3
+    },
+    {
+      "frame": 555,
+      "map_id": 23
+    },
+    {
+      "frame": 1350,
+      "map_id": 20
+    },
+    {
+      "frame": 2250,
+      "map_id": 244
+    },
+    {
+      "frame": 3570,
+      "map_id": 18
+    },
+    {
+      "frame": 8190,
+      "map_id": 19
+    }
+  ],
+  "song_timeline": [
+    {
+      "frame": 15,
+      "song_id": 85
+    },
+    {
+      "frame": 30,
+      "song_id": 255
+    },
+    {
+      "frame": 90,
+      "song_id": 2
+    },
+    {
+      "frame": 540,
+      "song_id": 255
+    },
+    {
+      "frame": 555,
+      "song_id": 0
+    },
+    {
+      "frame": 735,
+      "song_id": 3
+    },
+    {
+      "frame": 4800,
+      "song_id": 57
+    },
+    {
+      "frame": 7950,
+      "song_id": 4
+    },
+    {
+      "frame": 8190,
+      "song_id": 255
+    },
+    {
+      "frame": 8235,
+      "song_id": 57
+    }
+  ],
+  "keyframes": [
+    {
+      "name": "01_title_screen",
+      "frame": 420,
+      "width": 256,
+      "height": 224,
+      "non_black_ratio": 1.0,
+      "map_id": 3,
+      "song_id": 2,
+      "party_xy": [
+        8,
+        7
+      ],
+      "event_pc": "$970033"
+    },
+    {
+      "name": "02_prologue_opening",
+      "frame": 650,
+      "width": 256,
+      "height": 224,
+      "non_black_ratio": 0.0,
+      "map_id": 23,
+      "song_id": 0,
+      "party_xy": [
+        18,
+        25
+      ],
+      "event_pc": "$CC9873"
+    },
+    {
+      "name": "03_narshe_cliff_map18",
+      "frame": 3650,
+      "width": 256,
+      "height": 224,
+      "non_black_ratio": 0.0,
+      "map_id": 18,
+      "song_id": 3,
+      "party_xy": [
+        11,
+        7
+      ],
+      "event_pc": "$CC98FE"
+    },
+    {
+      "name": "04_narshe_intro",
+      "frame": 8270,
+      "width": 256,
+      "height": 224,
+      "non_black_ratio": 0.0,
+      "map_id": 19,
+      "song_id": 57,
+      "party_xy": [
+        38,
+        55
+      ],
+      "event_pc": "$CC9A60"
+    },
+    {
+      "name": "05_end_capture",
+      "frame": 17570,
+      "width": 256,
+      "height": 224,
+      "non_black_ratio": 0.8269,
+      "map_id": 19,
+      "song_id": 57,
+      "party_xy": [
+        38,
+        55
+      ],
+      "event_pc": "$CA0000"
+    }
+  ]
+}

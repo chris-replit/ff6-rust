@@ -1,0 +1,26 @@
+[[spells]]
+id = "dnd5e:magic_missile"
+name = "Magic Missile"
+slot_level = 1
+dice_count = 3
+dice_sides = 4
+damage_type = "force"
+is_heal = false
+
+[[spells]]
+id = "dnd5e:fireball"
+name = "Fireball"
+slot_level = 3
+dice_count = 8
+dice_sides = 6
+damage_type = "fire"
+is_heal = false
+
+[[spells]]
+id = "dnd5e:cure_wounds"
+name = "Cure Wounds"
+slot_level = 1
+dice_count = 1
+dice_sides = 8
+damage_type = "radiant"
+is_heal = true

@@ -1,0 +1,53 @@
+[[classes]]
+id = "dnd5e:wizard"
+name = "Evocation Wizard"
+hit_die = 6
+base_ac = 12
+primary_stat = "int"
+spell_slots_l1 = 4
+spell_slots_l2 = 2
+spell_slots_l3 = 0
+
+[classes.base_stats]
+str_score = 8
+dex_score = 14
+con_score = 12
+int_score = 18
+wis_score = 13
+cha_score = 10
+
+[[classes]]
+id = "dnd5e:fighter"
+name = "Magitek Fighter"
+hit_die = 10
+base_ac = 16
+primary_stat = "str"
+spell_slots_l1 = 0
+spell_slots_l2 = 0
+spell_slots_l3 = 0
+
+[classes.base_stats]
+str_score = 16
+dex_score = 12
+con_score = 16
+int_score = 10
+wis_score = 11
+cha_score = 10
+
+[[classes]]
+id = "dnd5e:cleric"
+name = "Esper Cleric"
+hit_die = 8
+base_ac = 15
+primary_stat = "wis"
+spell_slots_l1 = 4
+spell_slots_l2 = 2
+spell_slots_l3 = 0
+
+[classes.base_stats]
+str_score = 12
+dex_score = 10
+con_score = 14
+int_score = 11
+wis_score = 17
+cha_score = 13

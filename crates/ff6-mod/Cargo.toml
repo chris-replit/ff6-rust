@@ -1,0 +1,17 @@
+[package]
+name = "ff6-mod"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ff6-ppu = { path = "../ff6-ppu" }
+ff6-sim = { path = "../ff6-sim" }
+mlua = { version = "0.10", features = ["luau", "serialize", "send"] }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ff6-rom = { path = "../ff6-rom" }
