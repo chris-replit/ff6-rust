@@ -11,7 +11,10 @@ use ff6_rom::{
         gfx::read_vehicle_gfx,
         text::{small_font_tile_index, SMALL_FONT_EN_GFX_ADDR},
     },
-    field::{read_map_palette_raw, MapParallax, MapProp},
+    field::{
+        decode_map_event_triggers, read_map_palette_raw, MapEventTrigger, MapParallax, MapProp,
+        WorldMapRomData,
+    },
     Rom,
 };
 use serde::{Deserialize, Serialize};
@@ -65,7 +68,8 @@ impl Default for Mode7MarchState {
     }
 }
 
-/// Mode 7 World Map + Airship state (World of Balance / World of Ruin).
+/// Mode 7 World Map + Airship state backed by real ROM World of Balance data
+/// (`$EE/D434` tilemap, `$EF/114F` tiles, `$D2/EC00` palette, `$EE/C702` Airship 4bpp gfx).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldMapState {
     pub active: bool,
@@ -75,6 +79,11 @@ pub struct WorldMapState {
     pub heading_deg: f32,
     pub altitude: f32,
     pub in_airship: bool,
+    pub rom_tilemap_bytes: usize,
+    pub rom_tiles_bytes: usize,
+    pub rom_airship_bytes: usize,
+    #[serde(skip)]
+    pub rom_data: Option<WorldMapRomData>,
 }
 
 impl Default for WorldMapState {
@@ -87,6 +96,39 @@ impl Default for WorldMapState {
             heading_deg: 0.0,
             altitude: 0.0,
             in_airship: false,
+            rom_tilemap_bytes: 0,
+            rom_tiles_bytes: 0,
+            rom_airship_bytes: 0,
+            rom_data: None,
+        }
+    }
+}
+
+impl WorldMapState {
+    /// Decode World of Balance Mode 7 map, tiles, palette, and Airship gfx directly from `vanilla/ff3.sfc`.
+    pub fn load_from_rom(&mut self, rom: &Rom, ppu: &mut SPpu) -> bool {
+        if let Ok(wob) = WorldMapRomData::decode_wob(rom) {
+            self.rom_tilemap_bytes = wob.tilemap.len();
+            self.rom_tiles_bytes = wob.tiles_gfx.len();
+            self.rom_airship_bytes = wob.airship_gfx.len();
+
+            for (i, &c) in wob.palette_bgr555.iter().enumerate().take(128) {
+                ppu.cgram[i] = c;
+            }
+            for (i, &tile_id) in wob.tilemap.iter().enumerate().take(128 * 128) {
+                ppu.vram[i] = (ppu.vram[i] & 0xFF00) | (tile_id as u16);
+            }
+            for (i, &px_byte) in wob.tiles_gfx.iter().enumerate().take(128 * 128) {
+                ppu.vram[i] = (ppu.vram[i] & 0x00FF) | ((px_byte as u16) << 8);
+            }
+            let air_len = wob.airship_gfx.len().min(0x1000);
+            ppu.upload_vram_bytes(VRAM_OBJ_CHR, &wob.airship_gfx[..air_len]);
+
+            self.rom_data = Some(wob);
+            self.active = true;
+            true
+        } else {
+            false
         }
     }
 }
@@ -112,6 +154,10 @@ pub struct FieldState {
     pub mode7_march: Mode7MarchState,
     pub world_map: WorldMapState,
     pub map_palette_id: u8,
+    pub bg2_enabled: bool,
+    pub bg3_foreground: bool,
+    pub party_layer: u8,
+    pub triggers: Vec<MapEventTrigger>,
     pub frame_counter: u32,
     pub loaded_once: bool,
 }
@@ -138,6 +184,10 @@ impl Default for FieldState {
             mode7_march: Mode7MarchState::default(),
             world_map: WorldMapState::default(),
             map_palette_id: 0,
+            bg2_enabled: true,
+            bg3_foreground: false,
+            party_layer: 0,
+            triggers: Vec::new(),
             frame_counter: 0,
             loaded_once: false,
         }
@@ -152,6 +202,9 @@ impl FieldState {
         self.party_facing = facing;
         self.loaded_once = true;
 
+        self.triggers = decode_map_event_triggers(rom, map_id).unwrap_or_default();
+        self.party_layer = 0;
+
         if let Ok(prop) = MapProp::decode(rom, map_id as usize) {
             self.wrap_x = prop.width == 0;
             self.wrap_y = prop.height == 0;
@@ -159,6 +212,8 @@ impl FieldState {
             self.map_height_px = if prop.height == 0 { 1024 } else { (prop.height as i32) * 16 };
             self.map_palette_id = prop.palette_index;
             self.parallax_id = prop.parallax_mode;
+            self.bg2_enabled = prop.bg2_map != 0;
+            self.bg3_foreground = prop.bg3_foreground;
             self.center_camera_on(self.party_x, self.party_y);
             self.upload_map_to_ppu(rom, ppu, map_id, prop.palette_index, prop.bg1_tileset);
         } else {

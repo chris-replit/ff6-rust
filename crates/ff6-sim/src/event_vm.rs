@@ -552,9 +552,14 @@ impl EventVm {
                     effects.push(VmEffect::OpenShop { shop_id });
                     break;
                 }
-                // $A9: Opening Magitek March / Title intro scene hook
+                // $A9: Title / New Game init marker (already past title on cold New Game)
                 0xA9 => {
                     self.pc += 1;
+                }
+                // $AA: Opening Magitek March (Mode 7 snowfield credits -> sets bit $2FE so $CA/5E93 jumps to $CC/9A4F Narshe Intro!)
+                0xAA => {
+                    self.pc += 1;
+                    self.set_bit(0x02FE, true);
                     effects.push(VmEffect::StartMode7March);
                     self.waiting_for_mode7 = true;
                     break;

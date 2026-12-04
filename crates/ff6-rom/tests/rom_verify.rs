@@ -249,3 +249,57 @@ fn verify_sram_roundtrip_and_checksum() {
     assert!(loaded.get_event_bit(267));
     assert_eq!(loaded.inventory_slot(0), (0, 5));
 }
+
+#[test]
+fn verify_monster_stencils_portraits_40x40_triggers_wob_and_battle_events() {
+    let rom = load_vanilla_rom();
+
+    // 1. Monster stencil decoding against real ROM MonsterGfxProp ($D2/7000), MonsterStencil ($D2/A820), MonsterGfx ($E9/7000)
+    let gfx_prop = rom.hirom_slice(0xD2_7000, 5).unwrap(); // Monster #0 (Guard)
+    let ptr_raw = u16::from_le_bytes([gfx_prop[0], gfx_prop[1]]);
+    let is_3bpp = (ptr_raw & 0x8000) != 0;
+    let gfx_off = ((ptr_raw & 0x7FFF) as u32) * 8;
+    let is_large_16x16 = (gfx_prop[3] & 0x80) != 0;
+    let stencil_id = gfx_prop[4] as u32;
+    let stencil_len = if is_large_16x16 { 32 } else { 8 };
+    let stencil_base = if is_large_16x16 { 0xD2_C020 } else { 0xD2_A820 };
+    let stencil = rom
+        .hirom_slice(stencil_base + stencil_id * (stencil_len as u32), stencil_len)
+        .unwrap();
+    let tile_stream = rom.hirom_slice(0xE9_7000 + gfx_off, 4096).unwrap();
+    let (w, h, pixels) = decode_monster_stencil(stencil, tile_stream, is_large_16x16, is_3bpp);
+    assert!(w == 64 || w == 128);
+    assert_eq!(w, h);
+    assert_eq!(pixels.len(), w * h);
+    assert!(
+        pixels.iter().any(|&p| p != 0),
+        "Guard monster stencil must decode visible pixels"
+    );
+
+    // 2. 40x40 Portrait decoding ($ED/1D00) + Vicks (char 15 -> portrait 14)
+    assert_eq!(character_portrait_index(0), 0);
+    assert_eq!(character_portrait_index(15), 14);
+    let terra_raw = rom.hirom_slice(0xED_1D00, 800).unwrap();
+    let terra_40x40 = decode_portrait_40x40(terra_raw);
+    assert_eq!(terra_40x40.len(), 1600);
+    let lit = terra_40x40.iter().filter(|&&p| p != 0).count();
+    assert!(lit > 400, "Terra 40x40 portrait must decode visible pixels, got {lit}");
+
+    // 3. Map Event Triggers ($C4/0000) for Map 19 (Narshe Intro -> First Magitek Battle $CC/9B71)
+    let triggers = decode_map_event_triggers(&rom, 19).unwrap();
+    assert!(
+        triggers.iter().any(|t| t.event_offset == 0x029B71),
+        "Map 19 must include Narshe Intro First Battle trigger $CC/9B71"
+    );
+
+    // 4. Real ROM World of Balance Mode 7 tilemap, tiles, palette, and Airship gfx
+    let wob = WorldMapRomData::decode_wob(&rom).unwrap();
+    assert!(wob.tilemap.len() >= 1024);
+    assert!(wob.tiles_gfx.len() >= 1024);
+    assert_eq!(wob.palette_bgr555.len(), 128);
+    assert!(wob.airship_gfx.len() >= 512);
+
+    // 5. Real ROM Battle Event script decoding ($D0/9800)
+    let ev0 = decode_battle_event_script(&rom, 0).unwrap();
+    assert!(!ev0.is_empty() && *ev0.last().unwrap() == 0xFF);
+}

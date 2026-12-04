@@ -149,14 +149,35 @@ def main():
 
     def capture(name, frame_idx):
         w, h, rgba = frame_to_rgba()
+        px_count = max(1, w * h)
         non_black = sum(1 for i in range(0, len(rgba), 4) if rgba[i] > 8 or rgba[i+1] > 8 or rgba[i+2] > 8)
-        ratio = non_black / max(1, w * h)
+        ratio = non_black / px_count
+        mean_r = round(sum(rgba[i] for i in range(0, len(rgba), 4)) / px_count, 2)
+        mean_g = round(sum(rgba[i+1] for i in range(0, len(rgba), 4)) / px_count, 2)
+        mean_b = round(sum(rgba[i+2] for i in range(0, len(rgba), 4)) / px_count, 2)
         png_path = os.path.join(RAW_DIR, f"{name}.png")
         write_png(png_path, w, h, rgba)
         st = read_state()
-        entry = {"name": name, "frame": frame_idx, "width": w, "height": h, "non_black_ratio": round(ratio, 4), **st}
+        entry = {
+            "name": name,
+            "frame": frame_idx,
+            "width": w,
+            "height": h,
+            "non_black_ratio": round(ratio, 4),
+            "mean_rgb": [mean_r, mean_g, mean_b],
+            **st,
+        }
         print(f"Captured {name} @ f={frame_idx}: {entry}")
         return entry
+
+    def capture_when_lit(name, min_ratio=0.05, max_wait=600):
+        for _ in range(max_wait // 10):
+            w, h, rgba = frame_to_rgba()
+            non_black = sum(1 for i in range(0, len(rgba), 4) if rgba[i] > 8 or rgba[i+1] > 8 or rgba[i+2] > 8)
+            if non_black / max(1, w * h) >= min_ratio:
+                break
+            step(10)
+        return capture(name, frame)
 
     keyframes = []
     map_timeline = []
@@ -191,14 +212,12 @@ def main():
     step(90)
     step(10, [BTN_A])
     step(120)
-    keyframes.append(capture("02_prologue_opening", frame))
+    keyframes.append(capture_when_lit("02_prologue_opening"))
 
-    # Advance through War of the Magi Prologue (4 maps + captions) & Narshe Cliff
-    # Periodically tap A to advance dialog boxes while observing map transitions
+    # Advance through War of the Magi Prologue (4 maps + captions) & Narshe Cliff -> Mode 7 March -> Narshe Intro
     captured_map18 = False
     captured_narshe = False
     for step_block in range(280):
-        # Tap A briefly every 40 frames to advance dialog when open
         if step_block % 2 == 0:
             step(6, [BTN_A])
             step(54)
@@ -207,14 +226,14 @@ def main():
         st = read_state()
         if st["map_id"] == 18 and not captured_map18:
             captured_map18 = True
-            step(60)
-            keyframes.append(capture("03_narshe_cliff_map18", frame))
-        if st["map_id"] in (15, 19, 20, 21) and captured_map18 and not captured_narshe:
+            step(90)
+            keyframes.append(capture_when_lit("03_narshe_cliff_map18"))
+        if st["map_id"] == 19 and captured_map18 and not captured_narshe:
             captured_narshe = True
-            step(60)
-            keyframes.append(capture("04_narshe_intro", frame))
+            step(90)
+            keyframes.append(capture_when_lit("04_narshe_intro"))
 
-    keyframes.append(capture("05_end_capture", frame))
+    keyframes.append(capture_when_lit("05_end_capture"))
 
     manifest = {
         "emulator": "libretro-snes9x",

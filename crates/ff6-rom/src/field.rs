@@ -266,3 +266,70 @@ pub fn read_map_palette_raw(rom: &Rom, index: usize) -> Result<&[u8]> {
     }
     rom.hirom_slice(MAP_PALETTE_ADDR + (index * 256) as u32, 256)
 }
+
+/// Decoded ROM Map Event Trigger (`EventTriggerPtrs` at `$C4/0000`, 5 bytes each `[x, y, ptr24]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapEventTrigger {
+    pub x: u8,
+    pub y: u8,
+    /// 24-bit offset relative to `$CA/0000` (Bank `$CA..$CC`).
+    pub event_offset: u32,
+}
+
+/// Decode all `MapEventTrigger` entries for `map_id` directly from ROM `$C4/0000`.
+pub fn decode_map_event_triggers(rom: &Rom, map_id: u16) -> Result<Vec<MapEventTrigger>> {
+    let idx = map_id as u32;
+    let start_off = rom.hirom_u16(EVENT_TRIGGER_PTRS_ADDR + idx * 2)? as u32;
+    let end_off = rom.hirom_u16(EVENT_TRIGGER_PTRS_ADDR + (idx + 1) * 2)? as u32;
+    let mut out = Vec::new();
+    if end_off <= start_off {
+        return Ok(out);
+    }
+    let mut cur = start_off;
+    while cur + 5 <= end_off {
+        let addr = EVENT_TRIGGER_PTRS_ADDR + cur;
+        let x = rom.hirom_u8(addr)?;
+        let y = rom.hirom_u8(addr + 1)?;
+        let lo = rom.hirom_u8(addr + 2)? as u32;
+        let mid = rom.hirom_u8(addr + 3)? as u32;
+        let hi = rom.hirom_u8(addr + 4)? as u32;
+        let event_offset = lo | (mid << 8) | (hi << 16);
+        out.push(MapEventTrigger { x, y, event_offset });
+        cur += 5;
+    }
+    Ok(out)
+}
+
+/// Real ROM World of Balance Mode 7 map, tiles, palette, and Airship graphics.
+pub const WORLD1_BG_PAL_ADDR: u32 = 0xD2_EC00;
+pub const WORLD1_TILEMAP_LZ_ADDR: u32 = 0xEE_D434;
+pub const WORLD1_GFX_LZ_ADDR: u32 = 0xEF_114F;
+pub const AIRSHIP_GFX1_LZ_ADDR: u32 = 0xEE_C702;
+
+#[derive(Debug, Clone)]
+pub struct WorldMapRomData {
+    pub tilemap: Vec<u8>,
+    pub tiles_gfx: Vec<u8>,
+    pub palette_bgr555: Vec<u16>,
+    pub airship_gfx: Vec<u8>,
+}
+
+impl WorldMapRomData {
+    /// Decode World of Balance Mode 7 tilemap, tile graphics, BGR555 palette, and Airship 4bpp graphics directly from ROM.
+    pub fn decode_wob(rom: &Rom) -> Result<Self> {
+        let tilemap = crate::codec::lzss::decompress(rom.hirom_tail(WORLD1_TILEMAP_LZ_ADDR)?)?;
+        let tiles_gfx = crate::codec::lzss::decompress(rom.hirom_tail(WORLD1_GFX_LZ_ADDR)?)?;
+        let airship_gfx = crate::codec::lzss::decompress(rom.hirom_tail(AIRSHIP_GFX1_LZ_ADDR)?)?;
+        let pal_raw = rom.hirom_slice(WORLD1_BG_PAL_ADDR, 256)?;
+        let mut palette_bgr555 = Vec::with_capacity(128);
+        for chunk in pal_raw.chunks_exact(2) {
+            palette_bgr555.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        Ok(Self {
+            tilemap,
+            tiles_gfx,
+            palette_bgr555,
+            airship_gfx,
+        })
+    }
+}

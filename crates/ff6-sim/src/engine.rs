@@ -308,7 +308,7 @@ impl Ff6Engine {
 
     fn tick_field(&mut self) {
         let (fade_done, mode7_done) = self.field.tick();
-        if fade_done {
+        if fade_done || (self.event_vm.waiting_for_fade && self.field.fade_level == self.field.fade_target) {
             self.event_vm.on_fade_complete();
         }
         if mode7_done {
@@ -375,7 +375,31 @@ impl Ff6Engine {
         if moved {
             self.steps += 1;
             self.field.center_camera_on(self.field.party_x, self.field.party_y);
+            // Check real ROM MapEventTrigger tiles ($C4/0000) for current map
+            let tx = (self.field.party_x / 16.0).round() as u8;
+            let ty = (self.field.party_y / 16.0).round() as u8;
+            if let Some(trig) = self.field.triggers.iter().find(|t| t.x == tx && t.y == ty).copied() {
+                if trig.event_offset != 0 {
+                    self.event_vm.start_event(trig.event_offset as usize);
+                    self.log(
+                        "map_trigger",
+                        format!("map={} ({tx},{ty}) -> $CA+{:06X}", self.field.map_id, trig.event_offset),
+                    );
+                }
+            }
         }
+    }
+
+    /// Enter the World of Balance Mode 7 World Map using real ROM `$EE/D434`/`$EF/114F`/`$D2/EC00`/`$EE/C702`.
+    pub fn enter_world_map(&mut self) -> bool {
+        self.event_vm.active = false;
+        self.mode = GameMode::Field;
+        let ok = self.field.world_map.load_from_rom(&self.rom, &mut self.ppu);
+        if ok {
+            self.play_song(0x04); // Terra's Theme
+            self.log("world_map", "Entered ROM World of Balance (Mode 7)");
+        }
+        ok
     }
 
     fn tick_world_map_input(&mut self) {

@@ -599,6 +599,26 @@ pub struct MonsterAiScript {
     pub counter: Vec<MonsterAiOp>,
 }
 
+/// `BattleEventScriptPtrs` (`$D0/9800`, 33 scripts) and `BattleEventScript` (`$D0/9842`, Bank `$D0`).
+pub const BATTLE_EVENT_PTRS_ADDR: u32 = 0xD0_9800;
+pub const BATTLE_EVENT_COUNT: usize = 33;
+
+/// Decode a raw Battle Event script bytecode slice from Bank `$D0` (`$D0/9800` ptrs) up to terminator `$FF`.
+pub fn decode_battle_event_script(rom: &Rom, script_id: usize) -> Result<Vec<u8>> {
+    if script_id >= BATTLE_EVENT_COUNT {
+        return Err(RomError::IndexOutOfRange {
+            table: "BattleEventScript",
+            index: script_id,
+            count: BATTLE_EVENT_COUNT,
+        });
+    }
+    let ptr = rom.hirom_u16(BATTLE_EVENT_PTRS_ADDR + (script_id as u32) * 2)? as u32;
+    let addr = 0xD0_0000 | ptr;
+    let slice = rom.hirom_slice(addr, 256)?;
+    let end = slice.iter().position(|&b| b == 0xFF).map(|i| i + 1).unwrap_or(slice.len());
+    Ok(slice[..end].to_vec())
+}
+
 /// Decode one of the 384 `MonsterAI` scripts (`$CF/8400` ptrs, `$CF/8700` base).
 pub fn decode_monster_ai(rom: &Rom, monster_id: usize) -> Result<MonsterAiScript> {
     if monster_id >= MONSTER_COUNT {

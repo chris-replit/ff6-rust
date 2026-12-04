@@ -5,7 +5,8 @@
 use ff6_ppu::{OamEntry, SPpu, LAYER_BG1, LAYER_BG2, LAYER_BG3, LAYER_OBJ};
 use ff6_rom::{
     battle::{
-        decode_monster_ai, AttackAnimProp, AttackProp, BattleFormation, MonsterAiOp, MonsterProp,
+        decode_battle_event_script, decode_monster_ai, AttackAnimProp, AttackProp,
+        BattleFormation, MonsterAiOp, MonsterProp,
     },
     Rom,
 };
@@ -57,6 +58,7 @@ impl Default for BattleAnimVm {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BattleEventVm {
     pub turn_counter: u32,
+    pub executed_ops: usize,
     pub events_fired: Vec<String>,
 }
 
@@ -64,8 +66,43 @@ impl Default for BattleEventVm {
     fn default() -> Self {
         Self {
             turn_counter: 0,
+            executed_ops: 0,
             events_fired: Vec::new(),
         }
+    }
+}
+
+impl BattleEventVm {
+    /// Decode and execute a real ROM battle event script (`0..33`) from `$D0/9800` (`BattleEventScriptPtrs`).
+    pub fn run_rom_script(&mut self, rom: &Rom, script_id: usize) -> bool {
+        let Ok(bytes) = decode_battle_event_script(rom, script_id) else {
+            return false;
+        };
+        let mut idx = 0usize;
+        let mut ops = 0usize;
+        while idx < bytes.len() && ops < 128 {
+            let op = bytes[idx];
+            ops += 1;
+            match op {
+                0xFF => {
+                    self.events_fired.push(format!("BattleEvent#{script_id}:End"));
+                    break;
+                }
+                0x00..=0x03 => {
+                    self.events_fired.push(format!("BattleEvent#{script_id}:ActorOp(${op:02X})"));
+                    idx += 2;
+                }
+                0x04..=0x0F => {
+                    self.events_fired.push(format!("BattleEvent#{script_id}:Cmd(${op:02X})"));
+                    idx += 2;
+                }
+                _ => {
+                    idx += 1;
+                }
+            }
+        }
+        self.executed_ops += ops;
+        ops > 0
     }
 }
 

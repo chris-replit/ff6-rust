@@ -1,7 +1,7 @@
 {
   "emulator": "libretro-snes9x",
   "rom_crc32": "0xC0FA0464",
-  "total_frames": 17570,
+  "total_frames": 17810,
   "map_timeline": [
     {
       "frame": 15,
@@ -28,7 +28,7 @@
       "map_id": 18
     },
     {
-      "frame": 8190,
+      "frame": 8145,
       "map_id": 19
     }
   ],
@@ -62,15 +62,15 @@
       "song_id": 57
     },
     {
-      "frame": 7950,
+      "frame": 7890,
       "song_id": 4
     },
     {
-      "frame": 8190,
+      "frame": 8145,
       "song_id": 255
     },
     {
-      "frame": 8235,
+      "frame": 8175,
       "song_id": 57
     }
   ],
@@ -81,6 +81,11 @@
       "width": 256,
       "height": 224,
       "non_black_ratio": 1.0,
+      "mean_rgb": [
+        42.98,
+        42.95,
+        50.32
+      ],
       "map_id": 3,
       "song_id": 2,
       "party_xy": [
@@ -91,52 +96,72 @@
     },
     {
       "name": "02_prologue_opening",
-      "frame": 650,
+      "frame": 780,
       "width": 256,
       "height": 224,
-      "non_black_ratio": 0.0,
+      "non_black_ratio": 0.2183,
+      "mean_rgb": [
+        4.84,
+        6.25,
+        8.49
+      ],
       "map_id": 23,
-      "song_id": 0,
+      "song_id": 3,
       "party_xy": [
         18,
         25
       ],
-      "event_pc": "$CC9873"
+      "event_pc": "$CC9885"
     },
     {
       "name": "03_narshe_cliff_map18",
-      "frame": 3650,
+      "frame": 3720,
       "width": 256,
       "height": 224,
-      "non_black_ratio": 0.0,
+      "non_black_ratio": 0.0837,
+      "mean_rgb": [
+        4.73,
+        4.55,
+        5.54
+      ],
       "map_id": 18,
       "song_id": 3,
       "party_xy": [
         11,
         7
       ],
-      "event_pc": "$CC98FE"
+      "event_pc": "$CC9902"
     },
     {
       "name": "04_narshe_intro",
       "frame": 8270,
       "width": 256,
       "height": 224,
-      "non_black_ratio": 0.0,
+      "non_black_ratio": 0.3684,
+      "mean_rgb": [
+        6.24,
+        8.8,
+        8.68
+      ],
       "map_id": 19,
       "song_id": 57,
       "party_xy": [
         38,
         55
       ],
-      "event_pc": "$CC9A60"
+      "event_pc": "$CC9AAD"
     },
     {
       "name": "05_end_capture",
-      "frame": 17570,
+      "frame": 17810,
       "width": 256,
       "height": 224,
       "non_black_ratio": 0.8269,
+      "mean_rgb": [
+        45.3,
+        54.59,
+        59.12
+      ],
       "map_id": 19,
       "song_id": 57,
       "party_xy": [
