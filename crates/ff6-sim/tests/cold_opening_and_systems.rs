@@ -64,7 +64,22 @@ fn decode_png_rgba(path: &PathBuf) -> Option<(u32, u32, Vec<u8>)> {
     Some((info.width, info.height, rgba))
 }
 
-/// Compare rendered RGBA frame against a SNES9x golden RGBA frame by mean luminance/RGB & lit-pixel ratio.
+/// Per-pixel Mean Absolute Error across all 256*224*3 RGB samples (0.0 = exact match, 255.0 = max).
+fn pixel_mae_rgb(a: &[u8], b: &[u8]) -> f64 {
+    let n = a.len().min(b.len()) / 4;
+    if n == 0 {
+        return 255.0;
+    }
+    let mut sum = 0u64;
+    for i in 0..n {
+        let o = i * 4;
+        sum += (a[o] as i32 - b[o] as i32).unsigned_abs() as u64;
+        sum += (a[o + 1] as i32 - b[o + 1] as i32).unsigned_abs() as u64;
+        sum += (a[o + 2] as i32 - b[o + 2] as i32).unsigned_abs() as u64;
+    }
+    sum as f64 / (n * 3) as f64
+}
+
 fn rgb_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
@@ -95,7 +110,8 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
 
     // 1. Title Screen (NO skipIntro!)
     engine.tick(Joypad::default());
-    let title_ratio = non_black_ratio(engine.framebuffer());
+    let title_fb = engine.framebuffer().to_vec();
+    let title_ratio = non_black_ratio(&title_fb);
     assert!(title_ratio > 0.002, "Title screen must render visible glyphs, got {title_ratio}");
 
     // 2. Press A -> starts cold New Game at $CA/0003
@@ -118,7 +134,10 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     let mut map19_rom_tiles = 0usize;
     let mut saw_first_battle_from_trigger = false;
     let mut reached_victory = false;
-    let mut map19_best_fb: Option<Vec<u8>> = None;
+    let mut kf_map23_fb: Option<Vec<u8>> = None;
+    let mut kf_map18_fb: Option<Vec<u8>> = None;
+    let mut kf_map19_fade_fb: Option<Vec<u8>> = None;
+    let mut kf_map19_lit_fb: Option<Vec<u8>> = None;
     let mut map19_best_ratio = 0.0f64;
 
     for f in 0..8000u32 {
@@ -154,19 +173,27 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
                 saw_caption_glyphs = true;
             }
         }
+        if engine.field.map_id == 23 && engine.field.fade_level > 0 && engine.field.fade_level <= 4 && kf_map23_fb.is_none() {
+            kf_map23_fb = Some(engine.framebuffer().to_vec());
+        }
         if engine.field.map_id == 244 {
             let cam = (engine.field.camera_x as i32, engine.field.camera_y as i32);
             if map244_cam_samples.last().copied() != Some(cam) {
                 map244_cam_samples.push(cam);
             }
         }
-        if engine.field.map_id == 18 && !saw_map18_wrap_and_parallax {
-            assert!(engine.field.wrap_x, "Map 18 must wrap horizontally");
-            assert!(!engine.field.wrap_y, "Map 18 must clamp vertically");
-            let par = MapParallax::decode(&engine.rom, engine.field.parallax_id as usize)
-                .expect("Map 18 must have valid ROM MapParallax");
-            assert!(par.bg2_speed_x != 0 || par.bg2_speed_y != 0 || engine.field.parallax_id > 0);
-            saw_map18_wrap_and_parallax = true;
+        if engine.field.map_id == 18 {
+            if engine.field.fade_level > 0 && engine.field.fade_level <= 4 && kf_map18_fb.is_none() {
+                kf_map18_fb = Some(engine.framebuffer().to_vec());
+            }
+            if !saw_map18_wrap_and_parallax {
+                assert!(engine.field.wrap_x, "Map 18 must wrap horizontally");
+                assert!(!engine.field.wrap_y, "Map 18 must clamp vertically");
+                let par = MapParallax::decode(&engine.rom, engine.field.parallax_id as usize)
+                    .expect("Map 18 must have valid ROM MapParallax");
+                assert!(par.bg2_speed_x != 0 || par.bg2_speed_y != 0 || engine.field.parallax_id > 0);
+                saw_map18_wrap_and_parallax = true;
+            }
         }
         if engine.field.mode7_march.active {
             saw_mode7_march = true;
@@ -175,11 +202,14 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         if engine.field.map_id == 19 {
             saw_map19_from_vm = true;
             map19_rom_tiles = map19_rom_tiles.max(engine.field.rom_bg1_tiles);
-            if engine.field.fade_level > 0 {
+            if engine.field.fade_level > 0 && engine.field.fade_level <= 4 && kf_map19_fade_fb.is_none() {
+                kf_map19_fade_fb = Some(engine.framebuffer().to_vec());
+            }
+            if engine.field.fade_level >= 14 {
                 let r = non_black_ratio(engine.framebuffer());
                 if r > map19_best_ratio {
                     map19_best_ratio = r;
-                    map19_best_fb = Some(engine.framebuffer().to_vec());
+                    kf_map19_lit_fb = Some(engine.framebuffer().to_vec());
                 }
             }
         }
@@ -192,13 +222,22 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         }
     }
 
+    let map244_min_x = map244_cam_samples.iter().map(|c| c.0).min().unwrap_or(0);
+    let map244_max_x = map244_cam_samples.iter().map(|c| c.0).max().unwrap_or(0);
+    let map244_min_y = map244_cam_samples.iter().map(|c| c.1).min().unwrap_or(0);
+    let map244_max_y = map244_cam_samples.iter().map(|c| c.1).max().unwrap_or(0);
+    let map244_dx = map244_max_x - map244_min_x;
+    let map244_dy = map244_max_y - map244_min_y;
+
     println!(
-        "PURE CA/0003 RUN: ops={} map_order={:?} song_order={:?} sfx_count={} captions={} mode7={}({:.2}) map19_rom_tiles={} battle={} victory={}",
+        "PURE CA/0003 RUN: ops={} map_order={:?} song_order={:?} sfx_count={} captions={} map244_pan=({},{}) mode7={}({:.2}) map19_rom_tiles={} battle={} victory={}",
         engine.event_vm.executed_ops,
         map_order,
         song_order,
         engine.sfx_timeline.len(),
         captions_over_prologue,
+        map244_dx,
+        map244_dy,
         saw_mode7_march,
         mode7_lit_ratio,
         map19_rom_tiles,
@@ -233,36 +272,49 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         engine.sfx_timeline
     );
 
-    // 4. Prologue captions, Map 18 wrap/parallax, Map 244 visit, ROM MapGfx, Mode 7 March, Map 19 trigger, Victory
+    // 4. Prologue captions, Map 18 wrap/parallax, Map 244 DIAGONAL pan, ROM MapGfx, Mode 7 March, Map 19 trigger, Victory
     assert!(captions_over_prologue > 0 && saw_caption_glyphs, "Prologue must display visible BG3 captions");
     assert!(saw_map18_wrap_and_parallax, "Must visit Map 18 and verify per-axis wrap + ROM parallax");
-    assert!(!map244_cam_samples.is_empty(), "Must visit Map 244 during War of the Magi prologue");
+    assert!(
+        map244_dx > 0 && map244_dy > 0,
+        "Map 244 ($CC/98CC object $30 queue) must pan diagonally on BOTH axes, got dx={map244_dx} dy={map244_dy}"
+    );
     assert!(saw_mode7_march && mode7_lit_ratio > 0.15, "Opcode $AA must render real ROM Mode 7 Magitek March");
     assert!(saw_map19_from_vm && map19_rom_tiles == 1024, "Map 19 must decode full 32x32 ROM BG1 tilemap");
     assert!(saw_first_battle_from_trigger, "Map 19 ROM trigger $CC/9B71 must launch First Magitek Battle");
     assert!(reached_victory, "First Magitek Armor Battle must complete to Victory");
 
-    // 5. Pixel / mean_rgb comparison against SNES9x golden PNG & manifest for `04_narshe_intro`
-    let rendered_fb = map19_best_fb.expect("must capture lit Map 19 framebuffer");
-    let rendered_rgb = mean_rgb(&rendered_fb);
+    // 5. Per-pixel RGB MAE comparison across ALL 5 SNES9x golden PNG keyframes
     let golden_kfs = golden["keyframes"].as_array().unwrap();
-    let kf_narshe = golden_kfs.iter().find(|k| k["name"] == "04_narshe_intro").unwrap();
-    let golden_rgb = [
-        kf_narshe["mean_rgb"][0].as_f64().unwrap(),
-        kf_narshe["mean_rgb"][1].as_f64().unwrap(),
-        kf_narshe["mean_rgb"][2].as_f64().unwrap(),
+    let captured_kfs: [(&str, Option<Vec<u8>>, f64); 5] = [
+        ("01_title_screen", Some(title_fb), 60.0),
+        ("02_prologue_opening", kf_map23_fb, 15.0),
+        ("03_narshe_cliff_map18", kf_map18_fb, 15.0),
+        ("04_narshe_intro", kf_map19_fade_fb, 15.0),
+        ("05_end_capture", kf_map19_lit_fb, 60.0),
     ];
-    let dist = rgb_distance(rendered_rgb, golden_rgb);
-    println!("Map 19 mean_rgb: rendered={rendered_rgb:?} snes9x_golden={golden_rgb:?} dist={dist:.1}");
-    assert!(
-        map19_best_ratio > 0.10 && dist < 140.0,
-        "Map 19 ROM-rendered frame must stay in bounded RGB/luminance range of SNES9x golden (ratio={map19_best_ratio:.2}, dist={dist:.1})"
-    );
-    let narshe_png = golden_png_path("04_narshe_intro");
-    if narshe_png.exists() {
-        let (_w, _h, gold_rgba) = decode_png_rgba(&narshe_png).unwrap();
-        let png_rgb = mean_rgb(&gold_rgba);
-        assert!(rgb_distance(png_rgb, golden_rgb) < 2.0, "Golden manifest mean_rgb must match decoded PNG");
+    for (name, fb_opt, max_mae) in &captured_kfs {
+        let fb = fb_opt.as_ref().unwrap_or_else(|| panic!("must capture keyframe {name}"));
+        let kf_json = golden_kfs.iter().find(|k| k["name"] == *name).unwrap();
+        let golden_rgb = [
+            kf_json["mean_rgb"][0].as_f64().unwrap(),
+            kf_json["mean_rgb"][1].as_f64().unwrap(),
+            kf_json["mean_rgb"][2].as_f64().unwrap(),
+        ];
+        let rendered_rgb = mean_rgb(fb);
+        let p = golden_png_path(name);
+        if p.exists() {
+            let (_w, _h, gold_rgba) = decode_png_rgba(&p).unwrap();
+            let mae = pixel_mae_rgb(fb, &gold_rgba);
+            println!("Keyframe {name}: per_pixel_MAE={mae:.2} (max={max_mae}) rendered_rgb={rendered_rgb:?} golden_rgb={golden_rgb:?}");
+            assert!(
+                mae <= *max_mae,
+                "Keyframe {name} per-pixel RGB MAE {mae:.2} exceeded bound {max_mae}"
+            );
+        } else {
+            let dist = rgb_distance(rendered_rgb, golden_rgb);
+            assert!(dist <= max_mae * 1.5, "Keyframe {name} mean RGB dist {dist:.1} exceeded bound");
+        }
     }
 }
 
@@ -341,7 +393,8 @@ fn native_sram_menus_shops_multilayer_dungeon_and_input_replay() {
     assert_eq!(blocked_ty, wy, "Solid ROM MapTileProp wall at ({wx},{}) must block movement", wy + 1);
     assert!(non_black_ratio(engine.framebuffer()) > 0.05);
 
-    // 2. Full Menu suite traversal via input replay (Main -> Items -> Skills)
+    // 2. Full Menu suite traversal via deterministic input replay across ALL 8 MenuScreens:
+    // Main -> Items -> Skills -> Equip -> Relics -> Status -> Config -> Save
     let mut press_x = Joypad::default();
     press_x.x = true;
     engine.tick(press_x);
@@ -354,17 +407,38 @@ fn native_sram_menus_shops_multilayer_dungeon_and_input_replay() {
     press_b.b = true;
     let mut press_down = Joypad::default();
     press_down.down = true;
+    let idle = Joypad::default();
 
-    engine.tick(press_a);
-    assert_eq!(engine.menu.screen, MenuScreen::Items);
-    engine.tick(press_b);
-    assert_eq!(engine.menu.screen, MenuScreen::Main);
-
-    engine.tick(press_down);
-    engine.tick(press_a);
-    assert_eq!(engine.menu.screen, MenuScreen::Skills);
-    engine.tick(press_b);
-    assert_eq!(engine.menu.screen, MenuScreen::Main);
+    let expected_submenus = [
+        MenuScreen::Items,
+        MenuScreen::Skills,
+        MenuScreen::Equip,
+        MenuScreen::Relics,
+        MenuScreen::Status,
+        MenuScreen::Config,
+        MenuScreen::Save,
+    ];
+    for (idx, expected_screen) in expected_submenus.iter().enumerate() {
+        for _ in 0..idx {
+            engine.tick(press_down);
+            engine.tick(idle);
+        }
+        engine.tick(press_a);
+        engine.tick(idle);
+        assert_eq!(
+            engine.menu.screen, *expected_screen,
+            "Menu cursor index {idx} must open {expected_screen:?}"
+        );
+        assert!(non_black_ratio(engine.framebuffer()) > 0.005, "{expected_screen:?} must render visible UI");
+        if *expected_screen == MenuScreen::Save {
+            // Confirming inside Save screen triggers native SRAM slot save
+            engine.tick(press_a);
+            engine.tick(idle);
+        }
+        engine.tick(press_b);
+        engine.tick(idle);
+        assert_eq!(engine.menu.screen, MenuScreen::Main);
+    }
 
     // 3. Shop purchase deducting real ROM ItemProp price
     engine.menu.open_shop(&engine.rom, 0);

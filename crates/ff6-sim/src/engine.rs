@@ -347,6 +347,8 @@ impl Ff6Engine {
             } else {
                 self.tick_field_walk_input();
             }
+        } else if let Some(cam) = self.event_vm.actors.get(0x30).filter(|a| a.is_busy()) {
+            self.field.center_camera_on(cam.x, cam.y);
         } else if let Some(lead) = self.event_vm.actors.first() {
             if lead.visible && (lead.x != 0.0 || lead.y != 0.0) {
                 self.field.center_camera_on(lead.x, lead.y);
@@ -456,6 +458,10 @@ impl Ff6Engine {
         match eff {
             VmEffect::LoadMap { map_id, x, y, facing, with_fade } => {
                 self.field.load_map(&self.rom, &mut self.ppu, map_id, x, y, facing);
+                if let Some(cam) = self.event_vm.actors.get_mut(0x30) {
+                    cam.x = x as f32 * 16.0;
+                    cam.y = y as f32 * 16.0;
+                }
                 if with_fade {
                     self.field.fade_level = 0;
                     self.field.fade_target = 15;
