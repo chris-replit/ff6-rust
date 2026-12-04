@@ -1,0 +1,10 @@
+/target/
+/vanilla/
+*.sfc
+*.smc
+*.srm
+/reference/
+/.dev/
+/unpacked/
+/goldens/raw/
+.DS_Store

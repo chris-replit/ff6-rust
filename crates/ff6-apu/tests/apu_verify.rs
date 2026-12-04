@@ -1,0 +1,187 @@
+use ff6_apu::{
+    AudioCommandLog, EnvMode, Ff6Apu, GLOBAL_COUNTER_PERIOD, SDsp, SpscRingBuffer,
+    brr_clamp_and_wrap15, gaussian_interpolate, lfsr_to_signed15,
+};
+use ff6_rom::Rom;
+
+fn load_vanilla_rom() -> Rom {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vanilla/ff3.sfc");
+    Rom::from_file(path).expect("failed to load vanilla/ff3.sfc")
+}
+
+#[test]
+fn fix1_brr_clamp_then_wrap15() {
+    assert_eq!(brr_clamp_and_wrap15(16383), 16383);
+    assert_eq!(brr_clamp_and_wrap15(16384), -16384);
+    assert_eq!(brr_clamp_and_wrap15(20000), -12768);
+    // Clamp to 32767 first, then wrap to signed 15-bit -> -1
+    assert_eq!(brr_clamp_and_wrap15(40000), -1);
+    // Clamp to -32768 first, then wrap to signed 15-bit -> 0
+    assert_eq!(brr_clamp_and_wrap15(-40000), 0);
+}
+
+#[test]
+fn fix2_global_counter_period_30720() {
+    assert_eq!(GLOBAL_COUNTER_PERIOD, 30720);
+    let mut dsp = SDsp::new();
+    let mut ram = [0u8; 65536];
+    dsp.global_counter = 0;
+    dsp.step_sample(&mut ram);
+    assert_eq!(dsp.global_counter, 30719);
+    dsp.step_sample(&mut ram);
+    assert_eq!(dsp.global_counter, 30718);
+}
+
+#[test]
+fn fix3_lfsr_noise_signed15() {
+    assert_eq!(lfsr_to_signed15(0x0000), 0);
+    assert_eq!(lfsr_to_signed15(0x3FFF), 32766);
+    assert_eq!(lfsr_to_signed15(0x4000), -32768);
+    assert_eq!(lfsr_to_signed15(0x7FFF), -2);
+}
+
+#[test]
+fn fix4_gaussian_wrap3_clamp_and_mask_even() {
+    // Result is always even (& !1) and matches hardware wrap-then-clamp
+    let out = gaussian_interpolate(0x80, 16000, 16000, 16000, 16000);
+    assert_eq!(out & 1, 0);
+    assert!(out > 14000 && out <= 16384);
+
+    // Extreme values must wrap first 3 terms to i16 before adding 4th term & clamping
+    let extreme = gaussian_interpolate(0x00, 32767, 32767, 32767, 32767);
+    assert_eq!(extreme & 1, 0);
+}
+
+#[test]
+fn fix5_non_looping_brr_drains_3_groups_before_silence() {
+    let mut dsp = SDsp::new();
+    let mut ram = [0u8; 65536];
+    dsp.write_reg(0x6C, 0x20); // unreset, unmute, echo write off
+    dsp.write_reg(0x5D, 0x02); // DIR = $0200
+    // Sample 0 at $0300
+    ram[0x0200] = 0x00;
+    ram[0x0201] = 0x03;
+    // 1-block BRR at $0300 with END=1, LOOP=0 (header = 0x01)
+    ram[0x0300] = 0x01;
+    for i in 1..9 {
+        ram[0x0300 + i] = 0x55;
+    }
+    dsp.write_reg(0x04, 0x00); // SRCN = 0
+    dsp.write_reg(0x02, 0x00); // PITCH lo
+    dsp.write_reg(0x03, 0x10); // PITCH = 0x1000 (1 sample/step)
+    dsp.write_reg(0x05, 0x00); // GAIN mode
+    dsp.write_reg(0x07, 0x7F); // Direct GAIN max
+    dsp.write_reg(0x4C, 0x01); // KON voice 0
+
+    // Step past KON delay (5 samples) + first 4 samples (hits END=1 on 4th group -> sets drain_groups = 3)
+    for _ in 0..10 {
+        dsp.step_sample(&mut ram);
+    }
+    assert_ne!(dsp.endx & 1, 0, "ENDX bit 0 should be set");
+    assert!(
+        dsp.voices[0].drain_groups > 0 || dsp.voices[0].env > 0,
+        "voice must still be draining its 12-sample ring buffer rather than instant-silencing"
+    );
+
+    // Step enough samples for all 3 drain groups (12 samples) to finish
+    for _ in 0..20 {
+        dsp.step_sample(&mut ram);
+    }
+    assert_eq!(dsp.voices[0].drain_groups, 0);
+    assert_eq!(dsp.voices[0].env_mode, EnvMode::Release);
+    assert_eq!(dsp.voices[0].env, 0);
+}
+
+#[test]
+fn fix6_kof_level_sensitive_and_flg_soft_reset() {
+    let mut dsp = SDsp::new();
+    let mut ram = [0u8; 65536];
+    dsp.write_reg(0x6C, 0x20); // unreset
+    dsp.write_reg(0x05, 0x00);
+    dsp.write_reg(0x07, 0x7F);
+    dsp.write_reg(0x4C, 0x01); // KON voice 0
+    dsp.write_reg(0x5C, 0x01); // KOF held high during KON delay
+
+    // During KON delay, voice starts in Attack; once KON delay finishes, level-sensitive KOF puts it in Release
+    for _ in 0..6 {
+        dsp.step_sample(&mut ram);
+    }
+    assert_eq!(dsp.voices[0].env_mode, EnvMode::Release);
+
+    // Clear KOF, re-KON, then trigger FLG bit 7 soft-reset
+    dsp.write_reg(0x5C, 0x00);
+    dsp.write_reg(0x4C, 0x01);
+    for _ in 0..6 {
+        dsp.step_sample(&mut ram);
+    }
+    assert_eq!(dsp.voices[0].env_mode, EnvMode::Attack);
+    dsp.write_reg(0x6C, 0xA0); // FLG bit 7 = soft reset
+    dsp.step_sample(&mut ram);
+    assert_eq!(dsp.voices[0].env_mode, EnvMode::Release);
+    assert_eq!(dsp.voices[0].env, 0);
+}
+
+#[test]
+fn fix7_adsr_decay_to_sustain_threshold() {
+    let mut dsp = SDsp::new();
+    let mut ram = [0u8; 65536];
+    dsp.write_reg(0x6C, 0x20);
+    dsp.write_reg(0x05, 0xFF); // ADSR enabled, AR=15, DR=7
+    dsp.write_reg(0x06, 0xA0); // SL = 5 (adsr2 >> 5 == 5), SR = 0
+    dsp.voices[0].env_mode = EnvMode::Decay;
+    dsp.voices[0].env = 0x0600; // (env >> 8) == 6 != 5
+    dsp.voices[0].kon_delay = 0;
+
+    // Step until (env >> 8) reaches 5
+    let mut transitioned = false;
+    for _ in 0..500 {
+        dsp.step_sample(&mut ram);
+        if dsp.voices[0].env_mode == EnvMode::Sustain {
+            assert_eq!(dsp.voices[0].env >> 8, 5);
+            transitioned = true;
+            break;
+        }
+    }
+    assert!(transitioned, "ADSR must transition from Decay to Sustain at (env >> 8) == (adsr2 >> 5)");
+}
+
+#[test]
+fn real_rom_akao_driver_renders_audible_pcm() {
+    let rom = load_vanilla_rom();
+    let mut apu = Ff6Apu::from_rom(&rom).unwrap();
+    // Play Song 23 (Omen — Narshe Cliffs / Magitek March)
+    apu.play_song(&rom, 23, 0xFF).unwrap();
+    assert_eq!(apu.current_song, Some(23));
+    assert!(apu.log.contains(&AudioCommandLog::PlaySong { song_id: 23, volume: 0xFF }));
+
+    // Render 0.5 seconds (16,000 stereo samples at 32 kHz) and verify non-silent audio
+    let mut pcm = vec![0i16; 16_000 * 2];
+    apu.render_i16(&mut pcm);
+    let peak = pcm.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+    assert!(peak > 100, "real SPC700+S-DSP AKAO driver should render audible PCM for Omen, got peak={peak}");
+
+    // Trigger menu SFX and battle SFX
+    apu.play_menu_sfx(0x20);
+    apu.play_sfx(0x9C, 0x80, 0xFF);
+    assert!(apu.log.contains(&AudioCommandLog::PlayMenuSfx { cmd: 0x20 }));
+    assert!(apu.log.contains(&AudioCommandLog::PlaySfx { sfx_id: 0x9C, pan: 0x80, volume: 0xFF }));
+}
+
+#[test]
+fn lock_free_spsc_ring_buffer_roundtrip() {
+    let rb = SpscRingBuffer::new(1024);
+    let src: Vec<f32> = (0..600).map(|i| i as f32 * 0.001).collect();
+    assert_eq!(rb.push_slice(&src), 600);
+    assert_eq!(rb.available_read(), 600);
+
+    let mut dst = vec![0.0f32; 400];
+    assert_eq!(rb.pop_slice(&mut dst), 400);
+    assert_eq!(&dst[..], &src[..400]);
+
+    // Push again to exercise wrap-around
+    assert_eq!(rb.push_slice(&src), 600);
+    let mut dst2 = vec![0.0f32; 800];
+    assert_eq!(rb.pop_slice(&mut dst2), 800);
+    assert_eq!(&dst2[..200], &src[400..600]);
+    assert_eq!(&dst2[200..800], &src[..600]);
+}

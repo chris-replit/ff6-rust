@@ -1,0 +1,9 @@
+[package]
+name = "ff6-apu"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ff6-rom = { path = "../ff6-rom" }
+thiserror.workspace = true

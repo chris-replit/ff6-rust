@@ -1,0 +1,778 @@
+use crate::{Result, Rom, RomError};
+use serde::{Deserialize, Serialize};
+
+pub const MONSTER_PROP_ADDR: u32 = 0xCF_0000;
+pub const MONSTER_COUNT: usize = 384;
+pub const MONSTER_PROP_SIZE: usize = 32;
+
+pub const MONSTER_ITEMS_ADDR: u32 = 0xCF_3000;
+pub const RANDOM_BATTLE_GROUP_ADDR: u32 = 0xCF_4800;
+pub const EVENT_BATTLE_GROUP_ADDR: u32 = 0xCF_5000;
+pub const WORLD_BATTLE_GROUP_ADDR: u32 = 0xCF_5400;
+pub const MAP_BATTLE_GROUP_ADDR: u32 = 0xCF_5600;
+
+pub const BATTLE_PROP_ADDR: u32 = 0xCF_5900;
+pub const BATTLE_MONSTERS_ADDR: u32 = 0xCF_6200;
+pub const BATTLE_FORMATION_COUNT: usize = 576;
+
+pub const BATTLE_MUSIC_TABLE_ADDR: u32 = 0xC2_BF3B;
+
+pub const ATTACK_PROP_ADDR: u32 = 0xC4_6AC0;
+pub const ATTACK_COUNT: usize = 256;
+pub const ATTACK_PROP_SIZE: usize = 14;
+
+pub const ATTACK_ANIM_PROP_ADDR: u32 = 0xD0_8000;
+pub const ATTACK_ANIM_SCRIPTS_ADDR: u32 = 0xD0_0000;
+pub const ATTACK_ANIM_SCRIPTS_LEN: usize = 0x7FB2;
+pub const ATTACK_ANIM_SCRIPT_PTRS_ADDR: u32 = 0xD1_EAD8;
+pub const ATTACK_ANIM_SCRIPT_COUNT: usize = 660;
+
+pub const MONSTER_AI_PTRS_ADDR: u32 = 0xCF_8400;
+pub const MONSTER_AI_SCRIPTS_ADDR: u32 = 0xCF_8700;
+
+pub const CHAR_PROP_ADDR: u32 = 0xED_7CA0;
+pub const CHAR_PROP_COUNT: usize = 64;
+pub const CHAR_PROP_SIZE: usize = 22;
+
+pub const ITEM_PROP_ADDR: u32 = 0xD8_5000;
+pub const ITEM_COUNT: usize = 256;
+pub const ITEM_PROP_SIZE: usize = 30;
+
+pub const ESPER_PROP_ADDR: u32 = 0xD8_6E00;
+pub const ESPER_COUNT: usize = 27;
+pub const ESPER_PROP_SIZE: usize = 11;
+
+pub const LEVEL_UP_EXP_ADDR: u32 = 0xED_8220;
+pub const HP_GROWTH_ADDR: u32 = 0xE6_F4A0;
+pub const MP_GROWTH_ADDR: u32 = 0xE6_F502;
+pub const LEVEL_GROWTH_COUNT: usize = 98;
+
+pub const NATURAL_MAGIC_ADDR: u32 = 0xEC_E3C0;
+
+/// 14-byte `AttackProp` (`$C4/6AC0`, 256 entries covering Magic, Espers, Blitz, Bushido, Lore, Tools, Dance, Magitek, Enemy skills).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttackProp {
+    pub id: u8,
+    pub targeting: u8,
+    pub element: u8,
+    pub flags: u32, // 24-bit flags
+    pub mp_cost: u8,
+    pub spell_power: u8,
+    pub misc_flags: u8,
+    pub hit_rate: u8,
+    pub special_effect: u8,
+    pub status12: u16,
+    pub status34: u16,
+}
+
+impl AttackProp {
+    pub fn decode(rom: &Rom, id: usize) -> Result<Self> {
+        if id >= ATTACK_COUNT {
+            return Err(RomError::IndexOutOfRange {
+                table: "AttackProp",
+                index: id,
+                count: ATTACK_COUNT,
+            });
+        }
+        let b = rom.hirom_slice(ATTACK_PROP_ADDR + (id * ATTACK_PROP_SIZE) as u32, ATTACK_PROP_SIZE)?;
+        Ok(Self {
+            id: id as u8,
+            targeting: b[0],
+            element: b[1],
+            flags: b[2] as u32 | ((b[3] as u32) << 8) | ((b[4] as u32) << 16),
+            mp_cost: b[5],
+            spell_power: b[6],
+            misc_flags: b[7],
+            hit_rate: b[8],
+            special_effect: b[9],
+            status12: u16::from_le_bytes([b[10], b[11]]),
+            status34: u16::from_le_bytes([b[12], b[13]]),
+        })
+    }
+
+    pub fn decode_all(rom: &Rom) -> Result<Vec<Self>> {
+        (0..ATTACK_COUNT).map(|i| Self::decode(rom, i)).collect()
+    }
+}
+
+/// 14-byte `AttackAnimProp` (`$D0/8000`, 256 entries in FF3 US 1.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttackAnimProp {
+    pub id: u8,
+    pub gfx1: u8,
+    pub gfx2: u8,
+    pub pal1: u8,
+    pub pal2: u8,
+    pub pal3: u8,
+    pub delay: u8,
+    pub script1: u16,
+    pub script2: u16,
+    pub script3: u16,
+    pub sfx1: u8,
+    pub sfx2: u8,
+}
+
+impl AttackAnimProp {
+    pub fn decode(rom: &Rom, id: usize) -> Result<Self> {
+        if id >= ATTACK_COUNT {
+            return Err(RomError::IndexOutOfRange {
+                table: "AttackAnimProp",
+                index: id,
+                count: ATTACK_COUNT,
+            });
+        }
+        let b = rom.hirom_slice(ATTACK_ANIM_PROP_ADDR + (id * 14) as u32, 14)?;
+        Ok(Self {
+            id: id as u8,
+            gfx1: b[0],
+            gfx2: b[1],
+            pal1: b[2],
+            pal2: b[3],
+            pal3: b[4],
+            delay: b[5],
+            script1: u16::from_le_bytes([b[6], b[7]]),
+            script2: u16::from_le_bytes([b[8], b[9]]),
+            script3: u16::from_le_bytes([b[10], b[11]]),
+            sfx1: b[12],
+            sfx2: b[13],
+        })
+    }
+
+    pub fn decode_all(rom: &Rom) -> Result<Vec<Self>> {
+        (0..ATTACK_COUNT).map(|i| Self::decode(rom, i)).collect()
+    }
+}
+
+/// 32-byte `MonsterProp` (`$CF/0000`, 384 entries, including `init_status`!).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonsterProp {
+    pub id: u16,
+    pub speed: u8,
+    pub attack_power: u8,
+    pub hit_rate: u8,
+    pub evade: u8,
+    pub mblock: u8,
+    pub defense: u8,
+    pub mag_def: u8,
+    pub mag_pwr: u8,
+    pub hp: u16,
+    pub mp: u16,
+    pub exp: u16,
+    pub gil: u16,
+    pub level: u8,
+    pub metamorph_items: u8,
+    pub metamorph_rate: u8,
+    pub monster_flags: u8,
+    /// Byte 19 (`_monster_prop_monster_status`): initial status flags (e.g., Whelk `#256` = `0xDF`).
+    pub init_status: u8,
+    pub immune_status: [u8; 3],
+    pub elem_absorb: u8,
+    pub elem_null: u8,
+    pub elem_weak: u8,
+    pub attack_anim: u8,
+    pub apply_status: [u8; 3],
+    pub retal_flags: u8,
+    pub special_attack: u8,
+}
+
+impl MonsterProp {
+    pub fn decode(rom: &Rom, id: usize) -> Result<Self> {
+        if id >= MONSTER_COUNT {
+            return Err(RomError::IndexOutOfRange {
+                table: "MonsterProp",
+                index: id,
+                count: MONSTER_COUNT,
+            });
+        }
+        let b = rom.hirom_slice(MONSTER_PROP_ADDR + (id * MONSTER_PROP_SIZE) as u32, MONSTER_PROP_SIZE)?;
+        Ok(Self {
+            id: id as u16,
+            speed: b[0],
+            attack_power: b[1],
+            hit_rate: b[2],
+            evade: b[3],
+            mblock: b[4],
+            defense: b[5],
+            mag_def: b[6],
+            mag_pwr: b[7],
+            hp: u16::from_le_bytes([b[8], b[9]]),
+            mp: u16::from_le_bytes([b[10], b[11]]),
+            exp: u16::from_le_bytes([b[12], b[13]]),
+            gil: u16::from_le_bytes([b[14], b[15]]),
+            level: b[16],
+            metamorph_items: b[17] & 0x1F,
+            metamorph_rate: b[17] >> 5,
+            monster_flags: b[18],
+            init_status: b[19],
+            immune_status: [b[20], b[21], b[22]],
+            elem_absorb: b[23],
+            elem_null: b[24],
+            elem_weak: b[25],
+            attack_anim: b[26],
+            apply_status: [b[27], b[28], b[29]],
+            retal_flags: b[30],
+            special_attack: b[31],
+        })
+    }
+
+    pub fn decode_all(rom: &Rom) -> Result<Vec<Self>> {
+        (0..MONSTER_COUNT).map(|i| Self::decode(rom, i)).collect()
+    }
+}
+
+/// 4-byte `MonsterItems` (`$CF/3000`, 384 entries: 2 steal slots + 2 drop slots).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonsterItems {
+    pub steal_rare: u8,
+    pub steal_common: u8,
+    pub drop_rare: u8,
+    pub drop_common: u8,
+}
+
+impl MonsterItems {
+    pub fn decode(rom: &Rom, id: usize) -> Result<Self> {
+        if id >= MONSTER_COUNT {
+            return Err(RomError::IndexOutOfRange {
+                table: "MonsterItems",
+                index: id,
+                count: MONSTER_COUNT,
+            });
+        }
+        let b = rom.hirom_slice(MONSTER_ITEMS_ADDR + (id * 4) as u32, 4)?;
+        Ok(Self {
+            steal_rare: b[0],
+            steal_common: b[1],
+            drop_rare: b[2],
+            drop_common: b[3],
+        })
+    }
+}
+
+/// 4-byte `BattleProp` (`$CF/5900`, 576 formations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BattleProp {
+    pub id: u16,
+    /// Flags word XORed with `0x00F0` as performed by `LoadBattleProp` (`init_2.asm @3133`).
+    pub flags: u16,
+    pub aux_flags: u16,
+    pub battle_event_id: u8,
+    pub has_battle_event: bool,
+    pub no_escape: bool,
+    pub no_fanfare: bool,
+    pub music_index: u8,
+}
+
+impl BattleProp {
+    pub fn decode(rom: &Rom, id: usize) -> Result<Self> {
+        if id >= BATTLE_FORMATION_COUNT {
+            return Err(RomError::IndexOutOfRange {
+                table: "BattleProp",
+                index: id,
+                count: BATTLE_FORMATION_COUNT,
+            });
+        }
+        let b = rom.hirom_slice(BATTLE_PROP_ADDR + (id * 4) as u32, 4)?;
+        let flags = u16::from_le_bytes([b[0], b[1]]) ^ 0x00F0;
+        let aux_flags = u16::from_le_bytes([b[2], b[3]]);
+        Ok(Self {
+            id: id as u16,
+            flags,
+            aux_flags,
+            battle_event_id: b[2],
+            has_battle_event: (b[1] & 0x80) != 0,
+            no_escape: (flags & 0x0001) != 0,
+            no_fanfare: (b[3] & 0x02) != 0,
+            music_index: (b[3] >> 2) & 0x07,
+        })
+    }
+
+    pub fn decode_all(rom: &Rom) -> Result<Vec<Self>> {
+        (0..BATTLE_FORMATION_COUNT).map(|i| Self::decode(rom, i)).collect()
+    }
+}
+
+/// 15-byte `BattleMonsters` (`$CF/6200`, 576 formations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BattleFormation {
+    pub id: u16,
+    pub vram_layout: u8,
+    pub present_mask: u8,
+    pub monster_ids: [u16; 6],
+    pub positions: [(u8, u8); 6],
+    pub boss_mask: u8,
+}
+
+impl BattleFormation {
+    pub fn decode(rom: &Rom, id: usize) -> Result<Self> {
+        if id >= BATTLE_FORMATION_COUNT {
+            return Err(RomError::IndexOutOfRange {
+                table: "BattleMonsters",
+                index: id,
+                count: BATTLE_FORMATION_COUNT,
+            });
+        }
+        let b = rom.hirom_slice(BATTLE_MONSTERS_ADDR + (id * 15) as u32, 15)?;
+        let msb = b[14];
+        let mut monster_ids = [0u16; 6];
+        let mut positions = [(0u8, 0u8); 6];
+        for i in 0..6 {
+            let hi = ((msb >> i) & 1) as u16;
+            monster_ids[i] = (b[2 + i] as u16) | (hi << 8);
+            let xy = b[8 + i];
+            positions[i] = ((xy >> 4) * 8, (xy & 0x0F) * 8);
+        }
+        Ok(Self {
+            id: id as u16,
+            vram_layout: b[0],
+            present_mask: b[1],
+            monster_ids,
+            positions,
+            boss_mask: msb >> 6,
+        })
+    }
+
+    pub fn decode_all(rom: &Rom) -> Result<Vec<Self>> {
+        (0..BATTLE_FORMATION_COUNT).map(|i| Self::decode(rom, i)).collect()
+    }
+}
+
+pub fn read_battle_music_table(rom: &Rom) -> Result<[u8; 8]> {
+    let b = rom.hirom_slice(BATTLE_MUSIC_TABLE_ADDR, 8)?;
+    let mut out = [0u8; 8];
+    out.copy_from_slice(b);
+    Ok(out)
+}
+
+pub fn read_random_battle_group(rom: &Rom, pack_id: usize) -> Result<[u16; 4]> {
+    if pack_id >= 256 {
+        return Err(RomError::IndexOutOfRange {
+            table: "RandomBattleGroup",
+            index: pack_id,
+            count: 256,
+        });
+    }
+    let b = rom.hirom_slice(RANDOM_BATTLE_GROUP_ADDR + (pack_id * 8) as u32, 8)?;
+    Ok([
+        u16::from_le_bytes([b[0], b[1]]),
+        u16::from_le_bytes([b[2], b[3]]),
+        u16::from_le_bytes([b[4], b[5]]),
+        u16::from_le_bytes([b[6], b[7]]),
+    ])
+}
+
+pub fn read_event_battle_group(rom: &Rom, pack_id: usize) -> Result<(u16, u16)> {
+    if pack_id >= 256 {
+        return Err(RomError::IndexOutOfRange {
+            table: "EventBattleGroup",
+            index: pack_id,
+            count: 256,
+        });
+    }
+    let b = rom.hirom_slice(EVENT_BATTLE_GROUP_ADDR + (pack_id * 4) as u32, 4)?;
+    Ok((u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]])))
+}
+
+/// 22-byte `CharProp` (`$ED/7CA0`, 64 entries).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharProp {
+    pub id: u8,
+    pub hp: u8,
+    pub mp: u8,
+    pub cmds: [u8; 4],
+    pub vigor: u8,
+    pub speed: u8,
+    pub stamina: u8,
+    pub mag_pwr: u8,
+    pub bat_pwr: u8,
+    pub defense: u8,
+    pub mag_def: u8,
+    pub evade: u8,
+    pub mblock: u8,
+    pub weapon: u8,
+    pub shield: u8,
+    pub helmet: u8,
+    pub armor: u8,
+    pub relic1: u8,
+    pub relic2: u8,
+    pub flags: u8,
+}
+
+impl CharProp {
+    pub fn decode(rom: &Rom, id: usize) -> Result<Self> {
+        if id >= CHAR_PROP_COUNT {
+            return Err(RomError::IndexOutOfRange {
+                table: "CharProp",
+                index: id,
+                count: CHAR_PROP_COUNT,
+            });
+        }
+        let b = rom.hirom_slice(CHAR_PROP_ADDR + (id * CHAR_PROP_SIZE) as u32, CHAR_PROP_SIZE)?;
+        Ok(Self {
+            id: id as u8,
+            hp: b[0],
+            mp: b[1],
+            cmds: [b[2], b[3], b[4], b[5]],
+            vigor: b[6],
+            speed: b[7],
+            stamina: b[8],
+            mag_pwr: b[9],
+            bat_pwr: b[10],
+            defense: b[11],
+            mag_def: b[12],
+            evade: b[13],
+            mblock: b[14],
+            weapon: b[15],
+            shield: b[16],
+            helmet: b[17],
+            armor: b[18],
+            relic1: b[19],
+            relic2: b[20],
+            flags: b[21],
+        })
+    }
+
+    pub fn decode_all(rom: &Rom) -> Result<Vec<Self>> {
+        (0..CHAR_PROP_COUNT).map(|i| Self::decode(rom, i)).collect()
+    }
+}
+
+/// 30-byte `ItemProp` (`$D8/5000`, 256 entries).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemProp {
+    pub id: u8,
+    pub item_type: u8,
+    pub usage: u8,
+    pub equip_chars: u16,
+    pub spell_rate: u8,
+    pub spell_learned: u8,
+    pub field_effect: u8,
+    pub immune_status: u16,
+    pub equip_status_hi: u8,
+    pub relic_effects: [u8; 5],
+    pub targeting: u8,
+    pub elem_attack: u8,
+    pub stat_bonuses_1: u8,
+    pub stat_bonuses_2: u8,
+    pub spell_cast: u8,
+    pub item_flags: u8,
+    pub power: u8,
+    pub hit_rate_or_mdef: u8,
+    pub elem_absorb: u8,
+    pub elem_null: u8,
+    pub elem_weak: u8,
+    pub equip_status_lo: u8,
+    pub evade_mblock: u8,
+    pub special: u8,
+    pub price: u16,
+}
+
+impl ItemProp {
+    pub fn decode(rom: &Rom, id: usize) -> Result<Self> {
+        if id >= ITEM_COUNT {
+            return Err(RomError::IndexOutOfRange {
+                table: "ItemProp",
+                index: id,
+                count: ITEM_COUNT,
+            });
+        }
+        let b = rom.hirom_slice(ITEM_PROP_ADDR + (id * ITEM_PROP_SIZE) as u32, ITEM_PROP_SIZE)?;
+        Ok(Self {
+            id: id as u8,
+            item_type: b[0] & 0x07,
+            usage: b[0] & 0xF8,
+            equip_chars: u16::from_le_bytes([b[1], b[2]]),
+            spell_rate: b[3],
+            spell_learned: b[4],
+            field_effect: b[5],
+            immune_status: u16::from_le_bytes([b[6], b[7]]),
+            equip_status_hi: b[8],
+            relic_effects: [b[9], b[10], b[11], b[12], b[13]],
+            targeting: b[14],
+            elem_attack: b[15],
+            stat_bonuses_1: b[16],
+            stat_bonuses_2: b[17],
+            spell_cast: b[18],
+            item_flags: b[19],
+            power: b[20],
+            hit_rate_or_mdef: b[21],
+            elem_absorb: b[22],
+            elem_null: b[23],
+            elem_weak: b[24],
+            equip_status_lo: b[25],
+            evade_mblock: b[26],
+            special: b[27],
+            price: u16::from_le_bytes([b[28], b[29]]),
+        })
+    }
+
+    pub fn decode_all(rom: &Rom) -> Result<Vec<Self>> {
+        (0..ITEM_COUNT).map(|i| Self::decode(rom, i)).collect()
+    }
+}
+
+/// 11-byte `EsperProp` (`$D8/6E00`, 27 entries).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EsperProp {
+    pub id: u8,
+    pub spells: [(u8, u8); 5], // (rate, spell_id)
+    pub level_bonus: u8,
+}
+
+impl EsperProp {
+    pub fn decode(rom: &Rom, id: usize) -> Result<Self> {
+        if id >= ESPER_COUNT {
+            return Err(RomError::IndexOutOfRange {
+                table: "EsperProp",
+                index: id,
+                count: ESPER_COUNT,
+            });
+        }
+        let b = rom.hirom_slice(ESPER_PROP_ADDR + (id * ESPER_PROP_SIZE) as u32, ESPER_PROP_SIZE)?;
+        Ok(Self {
+            id: id as u8,
+            spells: [
+                (b[0], b[1]),
+                (b[2], b[3]),
+                (b[4], b[5]),
+                (b[6], b[7]),
+                (b[8], b[9]),
+            ],
+            level_bonus: b[10],
+        })
+    }
+
+    pub fn decode_all(rom: &Rom) -> Result<Vec<Self>> {
+        (0..ESPER_COUNT).map(|i| Self::decode(rom, i)).collect()
+    }
+}
+
+pub fn read_level_up_tables(rom: &Rom) -> Result<(Vec<u16>, Vec<u8>, Vec<u8>)> {
+    let exp_raw = rom.hirom_slice(LEVEL_UP_EXP_ADDR, LEVEL_GROWTH_COUNT * 2)?;
+    let exp = exp_raw
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let hp = rom.hirom_slice(HP_GROWTH_ADDR, LEVEL_GROWTH_COUNT)?.to_vec();
+    let mp = rom.hirom_slice(MP_GROWTH_ADDR, LEVEL_GROWTH_COUNT)?.to_vec();
+    Ok((exp, hp, mp))
+}
+
+pub fn read_natural_magic(rom: &Rom) -> Result<([(u8, u8); 16], [(u8, u8); 16])> {
+    let b = rom.hirom_slice(NATURAL_MAGIC_ADDR, 64)?;
+    let mut terra = [(0u8, 0u8); 16];
+    let mut celes = [(0u8, 0u8); 16];
+    for i in 0..16 {
+        terra[i] = (b[i * 2], b[i * 2 + 1]);
+        celes[i] = (b[32 + i * 2], b[32 + i * 2 + 1]);
+    }
+    Ok((terra, celes))
+}
+
+/// Exact Monster AI command byte lengths from `AICmdSizeTbl` (`src/battle/ai_cmd.asm`) for `$F0..=$FF`.
+pub const AI_CMD_SIZES: [usize; 16] = [4, 2, 4, 3, 4, 4, 4, 2, 3, 4, 4, 3, 4, 1, 1, 1];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MonsterAiOp {
+    Attack(u8),
+    RandomAttack([u8; 3]),            // $F0 a b c
+    SetTarget(u8),                    // $F1 target
+    ChangeFormation(u8, u8, u8),      // $F2 a b c
+    DisplayMessage(u8, u8),           // $F3 a b
+    UseCommand(u8, u8, u8),           // $F4 a b c
+    ChangeEnemies(u8, u8, u8),        // $F5 a b c
+    UseItem(u8, u8, u8),              // $F6 a b c
+    BattleEvent(u8),                  // $F7 event_id
+    ModifyVar(u8, u8),                // $F8 var val
+    ModifyBits(u8, u8, u8),           // $F9 op var bits
+    Animation(u8, u8, u8),            // $FA a b c
+    Misc(u8, u8),                     // $FB a b
+    Condition(u8, u8, u8),            // $FC cond arg1 arg2
+    WaitTurn,                         // $FD
+    EndIfOrSection,                   // $FE
+    EndScript,                        // $FF
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonsterAiScript {
+    pub monster_id: u16,
+    pub main: Vec<MonsterAiOp>,
+    pub counter: Vec<MonsterAiOp>,
+}
+
+/// Decode one of the 384 `MonsterAI` scripts (`$CF/8400` ptrs, `$CF/8700` base).
+pub fn decode_monster_ai(rom: &Rom, monster_id: usize) -> Result<MonsterAiScript> {
+    if monster_id >= MONSTER_COUNT {
+        return Err(RomError::IndexOutOfRange {
+            table: "MonsterAI",
+            index: monster_id,
+            count: MONSTER_COUNT,
+        });
+    }
+    let ptr = rom.hirom_u16(MONSTER_AI_PTRS_ADDR + (monster_id * 2) as u32)? as u32;
+    let tail = rom.hirom_tail(MONSTER_AI_SCRIPTS_ADDR + ptr)?;
+
+    let mut pos = 0usize;
+    let mut main = Vec::new();
+    let mut counter = Vec::new();
+    let mut in_counter = false;
+
+    while pos < tail.len() {
+        let op = tail[pos];
+        if op < 0xF0 {
+            let inst = MonsterAiOp::Attack(op);
+            if in_counter { counter.push(inst); } else { main.push(inst); }
+            pos += 1;
+            continue;
+        }
+        let size = AI_CMD_SIZES[(op - 0xF0) as usize];
+        if pos + size > tail.len() {
+            break;
+        }
+        let inst = match op {
+            0xF0 => MonsterAiOp::RandomAttack([tail[pos + 1], tail[pos + 2], tail[pos + 3]]),
+            0xF1 => MonsterAiOp::SetTarget(tail[pos + 1]),
+            0xF2 => MonsterAiOp::ChangeFormation(tail[pos + 1], tail[pos + 2], tail[pos + 3]),
+            0xF3 => MonsterAiOp::DisplayMessage(tail[pos + 1], tail[pos + 2]),
+            0xF4 => MonsterAiOp::UseCommand(tail[pos + 1], tail[pos + 2], tail[pos + 3]),
+            0xF5 => MonsterAiOp::ChangeEnemies(tail[pos + 1], tail[pos + 2], tail[pos + 3]),
+            0xF6 => MonsterAiOp::UseItem(tail[pos + 1], tail[pos + 2], tail[pos + 3]),
+            0xF7 => MonsterAiOp::BattleEvent(tail[pos + 1]),
+            0xF8 => MonsterAiOp::ModifyVar(tail[pos + 1], tail[pos + 2]),
+            0xF9 => MonsterAiOp::ModifyBits(tail[pos + 1], tail[pos + 2], tail[pos + 3]),
+            0xFA => MonsterAiOp::Animation(tail[pos + 1], tail[pos + 2], tail[pos + 3]),
+            0xFB => MonsterAiOp::Misc(tail[pos + 1], tail[pos + 2]),
+            0xFC => MonsterAiOp::Condition(tail[pos + 1], tail[pos + 2], tail[pos + 3]),
+            0xFD => MonsterAiOp::WaitTurn,
+            0xFE => MonsterAiOp::EndIfOrSection,
+            0xFF => {
+                pos += 1;
+                if !in_counter {
+                    main.push(MonsterAiOp::EndScript);
+                    in_counter = true;
+                    continue;
+                } else {
+                    counter.push(MonsterAiOp::EndScript);
+                    break;
+                }
+            }
+            _ => unreachable!(),
+        };
+        if in_counter { counter.push(inst); } else { main.push(inst); }
+        pos += size;
+    }
+
+    Ok(MonsterAiScript {
+        monster_id: monster_id as u16,
+        main,
+        counter,
+    })
+}
+
+/// Decoded Battle Animation script instruction (`$D0/0000`, 660 scripts via `$D1/EAD8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnimInstruction {
+    pub offset: u16,
+    pub opcode: u8,
+    pub args: Vec<u8>,
+}
+
+/// Exact byte length (excluding opcode byte) for `$80 xx` extended animation opcodes (`src/btlgfx/anim_cmd.asm`).
+fn anim_cmd_80_arg_len(sub: u8) -> usize {
+    match sub {
+        0x1A | 0x26..=0x29 | 0x2B | 0x2C | 0x31 | 0x33 | 0x39 | 0x3A | 0x40 | 0x43 | 0x46 | 0x47
+        | 0x4B | 0x50 | 0x51 | 0x55 | 0x58 | 0x59 | 0x5F | 0x63 | 0x72 | 0x73 | 0x76 | 0x7D
+        | 0x82 | 0x85 | 0x89 => 2, // sub + 1 byte
+        0x2D => 3, // sub + 2 bytes (jump_battle_type)
+        0x2E => 4, // sub + 3 bytes (move_xy)
+        0x32 => 3, // sub + 2 bytes (jump_dir)
+        0x3E => 2, // mainscreen_layers
+        0x41 => 4, // mode7_move / zoom
+        0x45 | 0x57 => 2, // window
+        0x5E => 2, // mode7_rotate
+        0x8C..=0xFF => 2, // sfx pan + sfx id (SFX_PAN::pan >= $80 or similar)
+        _ => 1,    // just sub byte
+    }
+}
+
+/// Decode one of the 660 `AttackAnimScripts` from `$D0/0000` using pointer table `$D1/EAD8`.
+pub fn decode_attack_anim_script(rom: &Rom, script_id: usize) -> Result<Vec<AnimInstruction>> {
+    if script_id >= ATTACK_ANIM_SCRIPT_COUNT {
+        return Err(RomError::IndexOutOfRange {
+            table: "AttackAnimScripts",
+            index: script_id,
+            count: ATTACK_ANIM_SCRIPT_COUNT,
+        });
+    }
+    let rel_ptr = rom.hirom_u16(ATTACK_ANIM_SCRIPT_PTRS_ADDR + (script_id * 2) as u32)? as usize;
+    let buf = rom.hirom_slice(ATTACK_ANIM_SCRIPTS_ADDR, ATTACK_ANIM_SCRIPTS_LEN)?;
+    if rel_ptr >= buf.len() {
+        return Ok(Vec::new());
+    }
+
+    let mut pos = rel_ptr;
+    let mut out = Vec::new();
+    let max_ops = 512;
+
+    while pos < buf.len() && out.len() < max_ops {
+        let start = pos;
+        let op = buf[pos];
+        pos += 1;
+
+        if op < 0x80 {
+            // Frame index
+            out.push(AnimInstruction {
+                offset: start as u16,
+                opcode: op,
+                args: Vec::new(),
+            });
+            continue;
+        }
+
+        if op == 0xFF {
+            out.push(AnimInstruction {
+                offset: start as u16,
+                opcode: op,
+                args: Vec::new(),
+            });
+            break;
+        }
+
+        let arg_len = match op {
+            0x80 => {
+                if pos < buf.len() {
+                    anim_cmd_80_arg_len(buf[pos])
+                } else {
+                    0
+                }
+            }
+            0x81 | 0x82 | 0x9E | 0xBF | 0xD2 | 0xD8 | 0xDA | 0xDD | 0xE0 | 0xFA => 2,
+            0x83..=0x84 | 0x86..=0x89 | 0x8B | 0x8E | 0x90 | 0x92 | 0x93 | 0x96..=0x99 | 0x9B
+            | 0x9F..=0xA2 | 0xBD | 0xC1 | 0xC4 | 0xC6 | 0xC8..=0xCB | 0xD0 | 0xD1 | 0xD5 | 0xD7
+            | 0xD9 | 0xE1..=0xE3 | 0xE5 | 0xE6 | 0xEC..=0xEE | 0xF1 | 0xF4 | 0xF9 => 1,
+            0xC7 => {
+                // Event anim subcommand
+                if pos < buf.len() {
+                    match buf[pos] {
+                        0x0A..=0x0E => 2, // sound/show_char/sparkle
+                        _ => 1,
+                    }
+                } else {
+                    0
+                }
+            }
+            0xA5 | 0xA6 | 0xA9 | 0xAC | 0xAD | 0xAF..=0xBC | 0xBE | 0xD4 | 0xD6 | 0xEA => 2,
+            _ => 0,
+        };
+
+        let end = (pos + arg_len).min(buf.len());
+        let args = buf[pos..end].to_vec();
+        pos = end;
+        out.push(AnimInstruction {
+            offset: start as u16,
+            opcode: op,
+            args,
+        });
+    }
+
+    Ok(out)
+}

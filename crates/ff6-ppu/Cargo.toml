@@ -1,0 +1,9 @@
+[package]
+name = "ff6-ppu"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ff6-rom = { path = "../ff6-rom" }
+serde.workspace = true
