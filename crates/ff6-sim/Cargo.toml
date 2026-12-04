@@ -11,3 +11,6 @@ ff6-ppu = { path = "../ff6-ppu" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+png = "0.17"

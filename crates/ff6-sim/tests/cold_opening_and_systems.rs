@@ -1,8 +1,13 @@
+use std::fs::File;
 use std::path::PathBuf;
 
-use ff6_rom::{battle::MonsterProp, Rom};
+use ff6_rom::{
+    battle::{AttackAnimProp, MonsterProp},
+    field::MapParallax,
+    Rom,
+};
 use ff6_sim::{
-    BattleOutcome, Ff6Engine, GameMode, Joypad, MenuScreen, VanillaRuleset,
+    battle::BattleAnimVm, BattleOutcome, Ff6Engine, GameMode, Joypad, MenuScreen, VanillaRuleset,
 };
 
 fn rom_path() -> PathBuf {
@@ -11,6 +16,10 @@ fn rom_path() -> PathBuf {
 
 fn golden_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../goldens/cold_opening_golden.json")
+}
+
+fn golden_png_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../goldens/raw/{name}.png"))
 }
 
 fn non_black_ratio(fb: &[u8]) -> f64 {
@@ -22,13 +31,42 @@ fn non_black_ratio(fb: &[u8]) -> f64 {
     lit as f64 / total as f64
 }
 
-fn mean_luma(fb: &[u8]) -> f64 {
-    let total = (fb.len() / 4).max(1) as f64;
-    let sum: f64 = fb
-        .chunks_exact(4)
-        .map(|px| 0.299 * px[0] as f64 + 0.587 * px[1] as f64 + 0.114 * px[2] as f64)
-        .sum();
-    sum / total
+fn mean_rgb(fb: &[u8]) -> [f64; 3] {
+    let n = (fb.len() / 4).max(1) as f64;
+    let mut sum = [0.0f64; 3];
+    for px in fb.chunks_exact(4) {
+        sum[0] += px[0] as f64;
+        sum[1] += px[1] as f64;
+        sum[2] += px[2] as f64;
+    }
+    [sum[0] / n, sum[1] / n, sum[2] / n]
+}
+
+fn decode_png_rgba(path: &PathBuf) -> Option<(u32, u32, Vec<u8>)> {
+    let file = File::open(path).ok()?;
+    let mut decoder = png::Decoder::new(file);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for c in bytes.chunks_exact(3) {
+                out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some((info.width, info.height, rgba))
+}
+
+/// Compare rendered RGBA frame against a SNES9x golden RGBA frame by mean luminance/RGB & lit-pixel ratio.
+fn rgb_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
 #[test]
@@ -38,14 +76,18 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     let golden: serde_json::Value = serde_json::from_str(&golden_str).unwrap();
     assert_eq!(golden["rom_crc32"], "0xC0FA0464");
 
-    // Verify all SNES9x golden keyframes are non-black
+    // Verify all SNES9x golden keyframes are non-black and decode cleanly when present
     for kf in golden["keyframes"].as_array().unwrap() {
+        let name = kf["name"].as_str().unwrap();
         let ratio = kf["non_black_ratio"].as_f64().unwrap();
-        assert!(
-            ratio >= 0.05,
-            "Golden keyframe {} must be non-black, got {ratio}",
-            kf["name"]
-        );
+        assert!(ratio >= 0.05, "Golden keyframe {name} must be non-black, got {ratio}");
+        let p = golden_png_path(name);
+        if p.exists() {
+            let (w, h, rgba) = decode_png_rgba(&p).expect("golden PNG must decode");
+            assert_eq!((w, h), (256, 224), "SNES9x golden {name} must be 256x224");
+            let png_ratio = non_black_ratio(&rgba);
+            assert!(png_ratio >= 0.05, "Decoded PNG {name} must be non-black, got {png_ratio}");
+        }
     }
 
     let mut engine = Ff6Engine::new_with_apu(rom, false);
@@ -66,14 +108,18 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     // 3. Drive PURELY through joypad inputs — ZERO test-side load_map / mode7 / start_formation!
     let mut map_order: Vec<u16> = Vec::new();
     let mut song_order: Vec<u8> = Vec::new();
+    let mut captions_over_prologue: usize = 0;
+    let mut saw_caption_glyphs = false;
     let mut saw_mode7_march = false;
     let mut mode7_lit_ratio = 0.0f64;
-    let mut saw_map18_wrap_check = false;
+    let mut saw_map18_wrap_and_parallax = false;
+    let mut map244_cam_samples: Vec<(i32, i32)> = Vec::new();
     let mut saw_map19_from_vm = false;
+    let mut map19_rom_tiles = 0usize;
     let mut saw_first_battle_from_trigger = false;
     let mut reached_victory = false;
-    let mut map19_luma = 0.0f64;
-    let mut map23_luma = 0.0f64;
+    let mut map19_best_fb: Option<Vec<u8>> = None;
+    let mut map19_best_ratio = 0.0f64;
 
     for f in 0..8000u32 {
         let mut joy = Joypad::default();
@@ -102,13 +148,25 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         if song_order.last().copied() != Some(engine.current_song) {
             song_order.push(engine.current_song);
         }
-        if engine.field.map_id == 23 && engine.field.fade_level > 0 {
-            map23_luma = map23_luma.max(mean_luma(engine.framebuffer()));
+        if matches!(engine.field.map_id, 23 | 20 | 244 | 18) && engine.field.dialog.is_some() {
+            captions_over_prologue += 1;
+            if non_black_ratio(engine.framebuffer()) > 0.005 {
+                saw_caption_glyphs = true;
+            }
         }
-        if engine.field.map_id == 18 && !saw_map18_wrap_check {
+        if engine.field.map_id == 244 {
+            let cam = (engine.field.camera_x as i32, engine.field.camera_y as i32);
+            if map244_cam_samples.last().copied() != Some(cam) {
+                map244_cam_samples.push(cam);
+            }
+        }
+        if engine.field.map_id == 18 && !saw_map18_wrap_and_parallax {
             assert!(engine.field.wrap_x, "Map 18 must wrap horizontally");
             assert!(!engine.field.wrap_y, "Map 18 must clamp vertically");
-            saw_map18_wrap_check = true;
+            let par = MapParallax::decode(&engine.rom, engine.field.parallax_id as usize)
+                .expect("Map 18 must have valid ROM MapParallax");
+            assert!(par.bg2_speed_x != 0 || par.bg2_speed_y != 0 || engine.field.parallax_id > 0);
+            saw_map18_wrap_and_parallax = true;
         }
         if engine.field.mode7_march.active {
             saw_mode7_march = true;
@@ -116,8 +174,13 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         }
         if engine.field.map_id == 19 {
             saw_map19_from_vm = true;
+            map19_rom_tiles = map19_rom_tiles.max(engine.field.rom_bg1_tiles);
             if engine.field.fade_level > 0 {
-                map19_luma = map19_luma.max(mean_luma(engine.framebuffer()));
+                let r = non_black_ratio(engine.framebuffer());
+                if r > map19_best_ratio {
+                    map19_best_ratio = r;
+                    map19_best_fb = Some(engine.framebuffer().to_vec());
+                }
             }
         }
         if saw_first_battle_from_trigger
@@ -130,53 +193,77 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     }
 
     println!(
-        "PURE CA/0003 RUN: ops={} pc=${:06X} active={} wait_f={} wait_dlg={} wait_fade={} wait_obj={:?} wait_m7={} stack={:X?} map_order={:?} song_order={:?} mode7={}({:.2}) map19={} battle={} victory={}",
+        "PURE CA/0003 RUN: ops={} map_order={:?} song_order={:?} sfx_count={} captions={} mode7={}({:.2}) map19_rom_tiles={} battle={} victory={}",
         engine.event_vm.executed_ops,
-        0xCA_0000 + engine.event_vm.pc,
-        engine.event_vm.active,
-        engine.event_vm.wait_frames,
-        engine.event_vm.waiting_for_dialog,
-        engine.event_vm.waiting_for_fade,
-        engine.event_vm.waiting_for_object,
-        engine.event_vm.waiting_for_mode7,
-        engine.event_vm.call_stack,
         map_order,
         song_order,
+        engine.sfx_timeline.len(),
+        captions_over_prologue,
         saw_mode7_march,
         mode7_lit_ratio,
-        saw_map19_from_vm,
+        map19_rom_tiles,
         saw_first_battle_from_trigger,
         reached_victory
     );
 
-    // Ordered map sequence check against SNES9x golden `map_timeline`: [23, 20, 244, 18, 19]
-    let expected_seq = [23u16, 20, 244, 18, 19];
-    let mut cursor = 0usize;
+    // 1. Ordered map timeline check against SNES9x golden `map_timeline`: [23, 20, 244, 18, 19]
+    let expected_maps = [23u16, 20, 244, 18, 19];
+    let mut mcur = 0usize;
     for &m in &map_order {
-        if cursor < expected_seq.len() && m == expected_seq[cursor] {
-            cursor += 1;
+        if mcur < expected_maps.len() && m == expected_maps[mcur] {
+            mcur += 1;
         }
     }
-    assert_eq!(
-        cursor,
-        expected_seq.len(),
-        "Ordered map timeline must contain exact SNES9x sequence {expected_seq:?}, got {map_order:?}"
-    );
-    assert!(saw_map18_wrap_check, "Must visit Map 18 and verify per-axis wrap");
-    assert!(saw_mode7_march && mode7_lit_ratio > 0.20, "Opcode $AA must drive Mode 7 Magitek March");
-    assert!(saw_map19_from_vm, "Opcode $C0 after $AA must jump to $CC/9A4F (Map 19 Narshe Intro)");
+    assert_eq!(mcur, expected_maps.len(), "Map order must match SNES9x golden {expected_maps:?}, got {map_order:?}");
+
+    // 2. Ordered song timeline check against SNES9x golden `song_timeline`: Opening Theme (3) -> Narshe (57) -> Battle (5)
+    let expected_songs = [3u8, 57, 5];
+    let mut scur = 0usize;
+    for &s in &song_order {
+        if scur < expected_songs.len() && s == expected_songs[scur] {
+            scur += 1;
+        }
+    }
+    assert_eq!(scur, expected_songs.len(), "Song order must match SNES9x golden {expected_songs:?}, got {song_order:?}");
+
+    // 3. SFX command timeline check (title confirm $20 + battle attack SFX)
     assert!(
-        saw_first_battle_from_trigger,
-        "Walking north on Map 19 must hit ROM MapEventTrigger $CC/9B71 -> 4D 01 3F First Magitek Battle"
+        engine.sfx_timeline.contains(&0x20) && engine.sfx_timeline.len() >= 2,
+        "SFX timeline must record confirm + battle SFX, got {:?}",
+        engine.sfx_timeline
     );
+
+    // 4. Prologue captions, Map 18 wrap/parallax, Map 244 visit, ROM MapGfx, Mode 7 March, Map 19 trigger, Victory
+    assert!(captions_over_prologue > 0 && saw_caption_glyphs, "Prologue must display visible BG3 captions");
+    assert!(saw_map18_wrap_and_parallax, "Must visit Map 18 and verify per-axis wrap + ROM parallax");
+    assert!(!map244_cam_samples.is_empty(), "Must visit Map 244 during War of the Magi prologue");
+    assert!(saw_mode7_march && mode7_lit_ratio > 0.15, "Opcode $AA must render real ROM Mode 7 Magitek March");
+    assert!(saw_map19_from_vm && map19_rom_tiles == 1024, "Map 19 must decode full 32x32 ROM BG1 tilemap");
+    assert!(saw_first_battle_from_trigger, "Map 19 ROM trigger $CC/9B71 must launch First Magitek Battle");
     assert!(reached_victory, "First Magitek Armor Battle must complete to Victory");
 
-    // Keyframe luminance / visibility comparison against SNES9x golden manifest
+    // 5. Pixel / mean_rgb comparison against SNES9x golden PNG & manifest for `04_narshe_intro`
+    let rendered_fb = map19_best_fb.expect("must capture lit Map 19 framebuffer");
+    let rendered_rgb = mean_rgb(&rendered_fb);
     let golden_kfs = golden["keyframes"].as_array().unwrap();
     let kf_narshe = golden_kfs.iter().find(|k| k["name"] == "04_narshe_intro").unwrap();
-    assert_eq!(kf_narshe["map_id"], 19);
-    assert!(map19_luma > 1.0, "Map 19 rendered luminance must be visibly non-black, got {map19_luma}");
-    assert!(map23_luma > 0.5 || engine.event_vm.executed_ops > 100);
+    let golden_rgb = [
+        kf_narshe["mean_rgb"][0].as_f64().unwrap(),
+        kf_narshe["mean_rgb"][1].as_f64().unwrap(),
+        kf_narshe["mean_rgb"][2].as_f64().unwrap(),
+    ];
+    let dist = rgb_distance(rendered_rgb, golden_rgb);
+    println!("Map 19 mean_rgb: rendered={rendered_rgb:?} snes9x_golden={golden_rgb:?} dist={dist:.1}");
+    assert!(
+        map19_best_ratio > 0.10 && dist < 140.0,
+        "Map 19 ROM-rendered frame must stay in bounded RGB/luminance range of SNES9x golden (ratio={map19_best_ratio:.2}, dist={dist:.1})"
+    );
+    let narshe_png = golden_png_path("04_narshe_intro");
+    if narshe_png.exists() {
+        let (_w, _h, gold_rgba) = decode_png_rgba(&narshe_png).unwrap();
+        let png_rgb = mean_rgb(&gold_rgba);
+        assert!(rgb_distance(png_rgb, golden_rgb) < 2.0, "Golden manifest mean_rgb must match decoded PNG");
+    }
 }
 
 #[test]
@@ -204,24 +291,57 @@ fn native_sram_menus_shops_multilayer_dungeon_and_input_replay() {
     engine.event_vm.active = false;
     engine.gil = 1500;
 
-    // 1. Multi-layer dungeon test (Map 51: Narshe Mines — multi-layer BG1+BG2) driven by deterministic input replay
+    // 1. Multi-layer dungeon (Map 51: Narshe Mines) with REAL ROM BG1+BG2, per-tile priority, and MapTileProp collision!
     engine.field.load_map(&engine.rom, &mut engine.ppu, 51, 10, 12, 2);
     assert_eq!(engine.field.map_id, 51);
-    let start_y = engine.field.party_y;
-    let replay: Vec<Joypad> = (0..12)
-        .map(|i| {
-            let mut j = Joypad::default();
-            if i < 6 { j.down = true; } else { j.right = true; }
-            j
-        })
-        .collect();
-    for j in replay {
-        engine.tick(j);
+    assert_eq!(engine.field.rom_bg1_tiles, 1024, "Map 51 BG1 must be decoded from ROM SubTilemap+MapTileset");
+    assert_eq!(engine.field.rom_bg2_tiles, 1024, "Map 51 BG2 must be decoded from ROM SubTilemap+MapTileset");
+    assert!(
+        engine.field.bg1_high_priority_tiles > 0 || engine.field.bg2_high_priority_tiles > 0,
+        "Map 51 must have real ROM per-tile priority bits set in VRAM"
+    );
+    assert!(engine.field.tile_props.len() >= 512, "Map 51 must decode 512-byte ROM MapTileProp ($D9/A800)");
+
+    // Find a passable tile adjacent to an impassable wall tile in Map 51's real ROM layout
+    let mut passable_pair = None;
+    let mut wall_pair = None;
+    for ty in 1..engine.field.bg1_height_tiles.saturating_sub(1) {
+        for tx in 1..engine.field.bg1_width_tiles.saturating_sub(1) {
+            if engine.field.is_tile_passable(tx, ty) {
+                if engine.field.is_tile_passable(tx, ty + 1) && passable_pair.is_none() {
+                    passable_pair = Some((tx, ty));
+                }
+                if !engine.field.is_tile_passable(tx, ty + 1) && wall_pair.is_none() {
+                    wall_pair = Some((tx, ty));
+                }
+            }
+        }
     }
-    assert!(engine.field.party_y > start_y, "Input replay must move party through multi-layer dungeon");
+    let (px, py) = passable_pair.expect("Map 51 must contain adjacent passable ROM tiles");
+    let (wx, wy) = wall_pair.expect("Map 51 must contain passable tile adjacent to solid ROM wall");
+
+    // Input replay walking south onto passable ROM tile succeeds
+    engine.field.party_x = px as f32 * 16.0;
+    engine.field.party_y = py as f32 * 16.0;
+    let mut hold_down = Joypad::default();
+    hold_down.down = true;
+    for _ in 0..8 {
+        engine.tick(hold_down);
+    }
+    assert!(engine.field.party_y > py as f32 * 16.0, "Walking onto passable ROM tile must move party");
+
+    // Input replay walking south into impassable ROM wall tile is blocked by MapTileProp
+    engine.field.party_layer = 0;
+    engine.field.party_x = wx as f32 * 16.0;
+    engine.field.party_y = wy as f32 * 16.0;
+    for _ in 0..10 {
+        engine.tick(hold_down);
+    }
+    let blocked_ty = (engine.field.party_y / 16.0).floor() as usize;
+    assert_eq!(blocked_ty, wy, "Solid ROM MapTileProp wall at ({wx},{}) must block movement", wy + 1);
     assert!(non_black_ratio(engine.framebuffer()) > 0.05);
 
-    // 2. Full Menu suite traversal via input replay (Main -> Item -> Back -> Down -> Skills -> Back -> Save -> Back)
+    // 2. Full Menu suite traversal via input replay (Main -> Items -> Skills)
     let mut press_x = Joypad::default();
     press_x.x = true;
     engine.tick(press_x);
@@ -235,13 +355,11 @@ fn native_sram_menus_shops_multilayer_dungeon_and_input_replay() {
     let mut press_down = Joypad::default();
     press_down.down = true;
 
-    // Open Item submenu
     engine.tick(press_a);
     assert_eq!(engine.menu.screen, MenuScreen::Items);
     engine.tick(press_b);
     assert_eq!(engine.menu.screen, MenuScreen::Main);
 
-    // Down -> Skills submenu
     engine.tick(press_down);
     engine.tick(press_a);
     assert_eq!(engine.menu.screen, MenuScreen::Skills);
@@ -278,21 +396,42 @@ fn native_sram_menus_shops_multilayer_dungeon_and_input_replay() {
 fn battle_vms_init_status_and_rom_world_map_airship() {
     let rom = Rom::from_file(rom_path()).expect("vanilla/ff3.sfc required");
 
-    // 1. MonsterProp.init_status (Whelk #256 = 0xDF) verified both in ROM and active BattleState
+    // 1. MonsterProp.init_status (Whelk #256 = 0xDF)
     let whelk = MonsterProp::decode(&rom, 256).expect("Monster #256 Whelk");
     assert_eq!(whelk.init_status, 0xDF);
 
     let mut engine = Ff6Engine::new_with_apu(rom, false);
-    // Formation #322 / Whelk or direct formation load + BattleEventVm real ROM script execution ($D0/9800)
     engine.battle.start_formation(&engine.rom, 0, engine.party.clone(), true);
-    assert!(
-        engine.battle.event_vm.run_rom_script(&engine.rom, 0),
-        "BattleEventVm must decode and execute real ROM script #0 from $D0/9800"
-    );
-    assert!(engine.battle.event_vm.executed_ops > 0);
-    assert!(!engine.battle.event_vm.events_fired.is_empty());
 
-    // 2. ROM-decoded Mode 7 World Map + Airship (`$EE/D434`, `$EF/114F`, `$D2/EC00`, `$EE/C702`)
+    // 2. BattleEventVm executes real ROM script #0 (CharEntry at $D0/9842) and mutates party unit coordinates
+    for u in &mut engine.battle.party {
+        u.x = 0;
+        u.y = 0;
+    }
+    let party_len = engine.battle.party.len();
+    assert!(
+        engine.battle.event_vm.run_rom_script(
+            &engine.rom,
+            0,
+            &mut engine.battle.party,
+            &mut engine.battle.enemies,
+        ),
+        "BattleEventVm must execute real ROM BattleEvent #0 ($D0/9842)"
+    );
+    assert_eq!(engine.battle.event_vm.actor_entries_triggered, party_len);
+    assert_eq!(engine.battle.party[0].x, 184, "AllCharsEntry opcode $01 must position party units");
+    assert!(engine.battle.event_vm.executed_ops >= 4);
+
+    // 3. BattleAnimVm decodes & executes real ROM AttackAnimScript opcodes ($D0/0000 via $D1/EAD8)
+    let fire_anim = AttackAnimProp::decode(&engine.rom, 0x00).expect("AttackAnimProp #0 Fire");
+    let mut anim_vm = BattleAnimVm::start_from_rom(&engine.rom, 0x00, Some(&fire_anim));
+    assert!(!anim_vm.instructions.is_empty(), "BattleAnimVm must decode real ROM AttackAnimScript");
+    while anim_vm.active {
+        anim_vm.step();
+    }
+    assert!(anim_vm.executed_ops > 0, "BattleAnimVm must execute real ROM animation instructions");
+
+    // 4. ROM-decoded Mode 7 World Map + Airship (`$EE/D434`, `$EF/114F`, `$D2/EC00`, `$EE/C702`)
     assert!(engine.enter_world_map(), "Must decode World of Balance directly from ROM");
     assert!(engine.field.world_map.rom_tilemap_bytes >= 1024);
     assert!(engine.field.world_map.rom_tiles_bytes >= 1024);

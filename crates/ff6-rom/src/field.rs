@@ -333,3 +333,130 @@ impl WorldMapRomData {
         })
     }
 }
+
+pub const MAP_SPRITE_PAL_ADDR: u32 = 0xE6_8000;
+pub const MAP_GFX_BASE_ADDR: u32 = 0xDF_DB00;
+pub const MAP_TILESET_BASE_ADDR: u32 = 0xDE_0000;
+pub const SUB_TILEMAP_PTRS_ADDR: u32 = 0xD9_CD90;
+pub const SUB_TILEMAP_BASE_ADDR: u32 = 0xD9_D1B0;
+
+/// Decode a map's 128-color BGR555 BG palette from `MapPal` (`$ED/C480`, stride `$0100`).
+pub fn decode_map_palette(rom: &Rom, palette_index: u8) -> Result<[u16; 128]> {
+    let idx = (palette_index as usize) % MAP_PALETTE_COUNT;
+    let raw = rom.hirom_slice(MAP_PALETTE_ADDR + (idx * 0x100) as u32, 0x100)?;
+    let mut out = [0u16; 128];
+    for (i, chunk) in raw.chunks_exact(2).enumerate() {
+        out[i] = u16::from_le_bytes([chunk[0], chunk[1]]);
+    }
+    out[0] = 0; // Hardware LoadMapPal clears color 0
+    Ok(out)
+}
+
+/// Decode 8 map sprite palettes (128 BGR555 colors) from `MapSpritePal` (`$E6/8000`, stride `$20`).
+pub fn decode_map_sprite_palettes(rom: &Rom) -> Result<[u16; 128]> {
+    let raw = rom.hirom_slice(MAP_SPRITE_PAL_ADDR, 0x100)?;
+    let mut out = [0u16; 128];
+    for (i, chunk) in raw.chunks_exact(2).enumerate() {
+        out[i] = u16::from_le_bytes([chunk[0], chunk[1]]);
+    }
+    Ok(out)
+}
+
+/// Decode one uncompressed 4bpp `MapGfx` bank (`MapGfxPtrs` at `$DF/DA00`, relative to `MapGfx` at `$DF/DB00`).
+pub fn decode_map_gfx(rom: &Rom, gfx_id: u8, len: usize) -> Result<Vec<u8>> {
+    let ptr_addr = MAP_TILE_GFX_PTRS_ADDR + (gfx_id as u32) * 3;
+    let lo = rom.hirom_u8(ptr_addr)? as u32;
+    let mid = rom.hirom_u8(ptr_addr + 1)? as u32;
+    let hi = rom.hirom_u8(ptr_addr + 2)? as u32;
+    let rel = lo | (mid << 8) | (hi << 16);
+    let addr = MAP_GFX_BASE_ADDR + rel;
+    let avail = rom.hirom_tail(addr)?;
+    let take = len.min(avail.len());
+    let mut out = vec![0u8; len];
+    out[..take].copy_from_slice(&avail[..take]);
+    Ok(out)
+}
+
+/// Decode LZSS-compressed 16x16 metatile definition table (`MapTilesetPtrs` `$DF/BA00` -> `MapTileset` `$DE/0000`).
+pub fn decode_map_tileset(rom: &Rom, tileset_id: u8) -> Result<Vec<u8>> {
+    let ptr_addr = MAP_TILESET_PTRS_ADDR + (tileset_id as u32) * 3;
+    let lo = rom.hirom_u8(ptr_addr)? as u32;
+    let mid = rom.hirom_u8(ptr_addr + 1)? as u32;
+    let hi = rom.hirom_u8(ptr_addr + 2)? as u32;
+    let rel = lo | (mid << 8) | (hi << 16);
+    lzss::decompress(rom.hirom_tail(MAP_TILESET_BASE_ADDR + rel)?)
+}
+
+/// Decode LZSS-compressed BG sub-tilemap (`SubTilemapPtrs` `$D9/CD90` -> `SubTilemap` `$D9/D1B0`).
+pub fn decode_sub_tilemap(rom: &Rom, layout_id: u16) -> Result<Vec<u8>> {
+    let ptr_addr = SUB_TILEMAP_PTRS_ADDR + (layout_id as u32) * 3;
+    let lo = rom.hirom_u8(ptr_addr)? as u32;
+    let mid = rom.hirom_u8(ptr_addr + 1)? as u32;
+    let hi = rom.hirom_u8(ptr_addr + 2)? as u32;
+    let rel = lo | (mid << 8) | (hi << 16);
+    lzss::decompress(rom.hirom_tail(SUB_TILEMAP_BASE_ADDR + rel)?)
+}
+
+/// Complete ROM-decoded field map graphics, tilesets, layouts, palettes, and tile properties.
+#[derive(Debug, Clone)]
+pub struct DecodedMapAssets {
+    pub bg_palette: [u16; 128],
+    pub sprite_palettes: [u16; 128],
+    pub vram_gfx: Vec<u8>,
+    pub bg1_tileset: Vec<u8>,
+    pub bg2_tileset: Vec<u8>,
+    pub bg1_layout: Vec<u8>,
+    pub bg2_layout: Vec<u8>,
+    pub tile_props: Vec<u8>,
+}
+
+impl DecodedMapAssets {
+    pub fn decode(rom: &Rom, prop: &MapProp) -> Result<Self> {
+        let bg_palette = decode_map_palette(rom, prop.palette_index)?;
+        let sprite_palettes = decode_map_sprite_palettes(rom)?;
+
+        // Match LoadMapGfx (`src/field/map.asm:268d`): 4 banks into VRAM $0000..$5000 (bytes)
+        let mut vram_gfx = vec![0u8; 0x5000];
+        let g0 = decode_map_gfx(rom, prop.tile_gfx[0], 0x2000)?;
+        vram_gfx[0x0000..0x2000].copy_from_slice(&g0);
+        let g1 = decode_map_gfx(rom, prop.tile_gfx[1], 0x1000)?;
+        vram_gfx[0x2000..0x3000].copy_from_slice(&g1);
+        let g2 = decode_map_gfx(rom, prop.tile_gfx[2], 0x1000)?;
+        vram_gfx[0x3000..0x4000].copy_from_slice(&g2);
+        let g3 = decode_map_gfx(rom, prop.tile_gfx[3], 0x1000)?;
+        vram_gfx[0x4000..0x5000].copy_from_slice(&g3);
+
+        let bg1_tileset = decode_map_tileset(rom, prop.bg1_tileset).unwrap_or_default();
+        let bg2_tileset = decode_map_tileset(rom, prop.bg2_tileset).unwrap_or_default();
+        let bg1_layout = if prop.bg1_map > 0 {
+            decode_sub_tilemap(rom, prop.bg1_map).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let bg2_layout = if prop.bg2_map > 0 {
+            decode_sub_tilemap(rom, prop.bg2_map).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let tile_props = decode_map_tile_prop(rom, prop.tile_prop_index as usize).unwrap_or_default();
+
+        Ok(Self {
+            bg_palette,
+            sprite_palettes,
+            vram_gfx,
+            bg1_tileset,
+            bg2_tileset,
+            bg1_layout,
+            bg2_layout,
+            tile_props,
+        })
+    }
+
+    /// Return the 16-bit `(low, high)` tile property bytes for a metatile index.
+    pub fn tile_prop(&self, metatile: u8) -> (u8, u8) {
+        let idx = metatile as usize;
+        let lo = self.tile_props.get(idx).copied().unwrap_or(0xFF);
+        let hi = self.tile_props.get(idx + 256).copied().unwrap_or(0);
+        (lo, hi)
+    }
+}

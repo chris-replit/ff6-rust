@@ -80,6 +80,7 @@ pub struct Ff6Engine {
     pub sram: SramFile,
     pub mod_data: BTreeMap<String, serde_json::Value>,
     pub timeline: Vec<TimelineEvent>,
+    pub sfx_timeline: Vec<u8>,
     pub title_frames: u32,
 }
 
@@ -126,6 +127,7 @@ impl Ff6Engine {
             sram: SramFile::new_valid(),
             mod_data: BTreeMap::new(),
             timeline: Vec::new(),
+            sfx_timeline: Vec::new(),
             title_frames: 0,
         };
         engine.log("boot", "Title screen initialized (cold boot)");
@@ -155,6 +157,7 @@ impl Ff6Engine {
     }
 
     pub fn play_sfx(&mut self, sfx_id: u8) {
+        self.sfx_timeline.push(sfx_id);
         if let Some(apu) = &mut self.apu {
             if (0x20..=0x24).contains(&sfx_id) {
                 apu.play_menu_sfx(sfx_id);
@@ -353,28 +356,52 @@ impl Ff6Engine {
 
     fn tick_field_walk_input(&mut self) {
         let speed = 2.0f32;
+        let mut next_x = self.field.party_x;
+        let mut next_y = self.field.party_y;
         let mut moved = false;
         if self.input.held.up {
-            self.field.party_y -= speed;
+            next_y -= speed;
             self.field.party_facing = 0;
             moved = true;
         } else if self.input.held.down {
-            self.field.party_y += speed;
+            next_y += speed;
             self.field.party_facing = 2;
             moved = true;
         }
         if self.input.held.left {
-            self.field.party_x -= speed;
+            next_x -= speed;
             self.field.party_facing = 3;
             moved = true;
         } else if self.input.held.right {
-            self.field.party_x += speed;
+            next_x += speed;
             self.field.party_facing = 1;
             moved = true;
         }
         if moved {
-            self.steps += 1;
-            self.field.center_camera_on(self.field.party_x, self.field.party_y);
+            let tx = (next_x / 16.0).floor().max(0.0) as usize;
+            let ty = (next_y / 16.0).floor().max(0.0) as usize;
+            let cur_tx = (self.field.party_x / 16.0).floor().max(0.0) as usize;
+            let cur_ty = (self.field.party_y / 16.0).floor().max(0.0) as usize;
+            let is_trigger = self
+                .field
+                .triggers
+                .iter()
+                .any(|t| t.x as usize == tx && t.y as usize == ty);
+            // Enforce real ROM MapTileProp passability when entering a new metatile
+            let entered_new_tile = tx != cur_tx || ty != cur_ty;
+            if !entered_new_tile || is_trigger || self.field.is_tile_passable(tx, ty) {
+                self.field.party_x = next_x;
+                self.field.party_y = next_y;
+                if entered_new_tile {
+                    let (lo, _hi) = self.field.tile_prop_at(tx, ty);
+                    if (lo & 0x04) != 0 {
+                        // Bridge / Z-layer switch tile toggles between lower (0) and upper (1) Z-layer
+                        self.field.party_layer ^= 1;
+                    }
+                }
+                self.steps += 1;
+                self.field.center_camera_on(self.field.party_x, self.field.party_y);
+            }
             // Check real ROM MapEventTrigger tiles ($C4/0000) for current map
             let tx = (self.field.party_x / 16.0).round() as u8;
             let ty = (self.field.party_y / 16.0).round() as u8;
@@ -459,10 +486,8 @@ impl Ff6Engine {
                 self.log("battle_start", format!("group={battle_group} formation={form_id}"));
             }
             VmEffect::StartMode7March => {
-                self.field.mode7_march.active = true;
-                self.field.mode7_march.frame = 0;
-                self.field.mode7_march.scroll_y = 0.0;
-                self.log("mode7_start", "Mode 7 Magitek March started");
+                self.field.start_mode7_march(&self.rom, &mut self.ppu);
+                self.log("mode7_start", "Mode 7 Magitek March started (ROM WOB Mode 7)");
             }
             VmEffect::OpenShop { shop_id } => {
                 self.menu.open_shop(&self.rom, shop_id);

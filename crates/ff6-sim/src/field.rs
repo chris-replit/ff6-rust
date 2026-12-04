@@ -12,7 +12,7 @@ use ff6_rom::{
         text::{small_font_tile_index, SMALL_FONT_EN_GFX_ADDR},
     },
     field::{
-        decode_map_event_triggers, read_map_palette_raw, MapEventTrigger, MapParallax, MapProp,
+        decode_map_event_triggers, DecodedMapAssets, MapEventTrigger, MapParallax, MapProp,
         WorldMapRomData,
     },
     Rom,
@@ -21,19 +21,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::event_vm::EventActor;
 
-// VRAM word-address layout for Mode 1 rendering:
-// 0x0000: BG1 tilemap (32x32 words = 0x0400 words)
-// 0x0400: BG2 tilemap (32x32 words = 0x0400 words)
-// 0x0800: BG3 tilemap (32x32 words = 0x0400 words)
-// 0x1000: BG1/BG2 4bpp CHR tiles (16 words per tile)
-// 0x2000: BG3 2bpp font CHR tiles (`small_font.en.2bpp`, 8 words per tile)
-// 0x4000: OBJ 4bpp sprite CHR tiles (`vehicle.4bpp`, 16 words per tile)
-pub const VRAM_BG1_MAP: u16 = 0x0000;
-pub const VRAM_BG2_MAP: u16 = 0x0400;
-pub const VRAM_BG3_MAP: u16 = 0x0800;
-pub const VRAM_BG12_CHR: u16 = 0x1000;
-pub const VRAM_BG3_CHR: u16 = 0x2000;
+// Hardware-aligned VRAM word-address layout for Mode 1 rendering (32K words = 64 KB):
+// 0x0000..0x2800: BG1/BG2 4bpp CHR tiles (`MapGfx` banks 0-3, 0x5000 bytes, matches `LoadMapGfx`)
+// 0x3000..0x3400: BG3 2bpp font CHR tiles (`small_font.en.2bpp`, 0x0800 bytes)
+// 0x4000..0x5000: OBJ 4bpp sprite CHR tiles (`vehicle.4bpp`, 0x2000 bytes)
+// 0x6000..0x6400: BG1 tilemap (32x32 words)
+// 0x6800..0x6C00: BG2 tilemap (32x32 words)
+// 0x7000..0x7400: BG3 tilemap (32x32 words)
+pub const VRAM_BG12_CHR: u16 = 0x0000;
+pub const VRAM_BG3_CHR: u16 = 0x3000;
 pub const VRAM_OBJ_CHR: u16 = 0x4000;
+pub const VRAM_BG1_MAP: u16 = 0x6000;
+pub const VRAM_BG2_MAP: u16 = 0x6800;
+pub const VRAM_BG3_MAP: u16 = 0x7000;
 
 /// Active dialog/caption window rendered on BG3 (stays visible even during BG1/BG2 fades!).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +158,16 @@ pub struct FieldState {
     pub bg3_foreground: bool,
     pub party_layer: u8,
     pub triggers: Vec<MapEventTrigger>,
+    pub rom_bg1_tiles: usize,
+    pub rom_bg2_tiles: usize,
+    pub bg1_high_priority_tiles: usize,
+    pub bg2_high_priority_tiles: usize,
+    pub bg1_width_tiles: usize,
+    pub bg1_height_tiles: usize,
+    #[serde(skip)]
+    pub bg1_layout: Vec<u8>,
+    #[serde(skip)]
+    pub tile_props: Vec<u8>,
     pub frame_counter: u32,
     pub loaded_once: bool,
 }
@@ -188,6 +198,14 @@ impl Default for FieldState {
             bg3_foreground: false,
             party_layer: 0,
             triggers: Vec::new(),
+            rom_bg1_tiles: 0,
+            rom_bg2_tiles: 0,
+            bg1_high_priority_tiles: 0,
+            bg2_high_priority_tiles: 0,
+            bg1_width_tiles: 64,
+            bg1_height_tiles: 64,
+            bg1_layout: Vec::new(),
+            tile_props: Vec::new(),
             frame_counter: 0,
             loaded_once: false,
         }
@@ -208,21 +226,35 @@ impl FieldState {
         if let Ok(prop) = MapProp::decode(rom, map_id as usize) {
             self.wrap_x = prop.width == 0;
             self.wrap_y = prop.height == 0;
-            self.map_width_px = if prop.width == 0 { 1024 } else { (prop.width as i32) * 16 };
-            self.map_height_px = if prop.height == 0 { 1024 } else { (prop.height as i32) * 16 };
+            self.bg1_width_tiles = 16usize << (prop.bg1_size[0] & 3);
+            self.bg1_height_tiles = 16usize << (prop.bg1_size[1] & 3);
+            self.map_width_px = if prop.width == 0 {
+                (self.bg1_width_tiles as i32) * 16
+            } else {
+                (prop.width as i32) * 16
+            };
+            self.map_height_px = if prop.height == 0 {
+                (self.bg1_height_tiles as i32) * 16
+            } else {
+                (prop.height as i32) * 16
+            };
             self.map_palette_id = prop.palette_index;
             self.parallax_id = prop.parallax_mode;
             self.bg2_enabled = prop.bg2_map != 0;
             self.bg3_foreground = prop.bg3_foreground;
             self.center_camera_on(self.party_x, self.party_y);
-            self.upload_map_to_ppu(rom, ppu, map_id, prop.palette_index, prop.bg1_tileset);
+            self.upload_map_to_ppu(rom, ppu, &prop);
+            // Match hardware spawn Z-layer from the spawn tile's MapTileProp
+            let (lo, _) = self.tile_prop_at(x as usize, y as usize);
+            if (lo & 0x01) == 0 && (lo & 0x02) != 0 {
+                self.party_layer = 1;
+            }
         } else {
             self.map_width_px = 512;
             self.map_height_px = 512;
             self.wrap_x = map_id == 18;
             self.wrap_y = false;
             self.center_camera_on(self.party_x, self.party_y);
-            self.upload_map_to_ppu(rom, ppu, map_id, 0, 0);
         }
     }
 
@@ -237,84 +269,171 @@ impl FieldState {
         self.camera_y = cy as f32;
     }
 
-    fn upload_map_to_ppu(&self, rom: &Rom, ppu: &mut SPpu, map_id: u16, palette_id: u8, tileset: u8) {
-        // 1. Upload real ROM 128-color BGR555 map palette (`$ED/C480`) into CGRAM 0..128
-        if let Ok(pal_bytes) = read_map_palette_raw(rom, palette_id as usize) {
-            ppu.upload_cgram_bytes(0, pal_bytes);
+    /// Return the real ROM `MapTileProp` `(low, high)` bytes at metatile `(tx, ty)`.
+    pub fn tile_prop_at(&self, tx: usize, ty: usize) -> (u8, u8) {
+        if self.bg1_layout.is_empty() || self.tile_props.is_empty() {
+            return (0x03, 0);
         }
-        // Ensure BG3 2bpp UI/caption palette (CGRAM 0..4) has crisp white/silver/blue
-        ppu.cgram[0] = rgb_to_bgr555(8, 12, 24);
-        ppu.cgram[1] = rgb_to_bgr555(24, 36, 96);
-        ppu.cgram[2] = rgb_to_bgr555(168, 184, 216);
-        ppu.cgram[3] = rgb_to_bgr555(248, 248, 248);
+        let w = self.bg1_width_tiles.max(1);
+        let h = self.bg1_height_tiles.max(1);
+        let idx = (ty % h) * w + (tx % w);
+        let metatile = self.bg1_layout.get(idx).copied().unwrap_or(0) as usize;
+        let lo = self.tile_props.get(metatile).copied().unwrap_or(0x03);
+        let hi = self.tile_props.get(metatile + 256).copied().unwrap_or(0);
+        (lo, hi)
+    }
 
-        // Sprite palette (CGRAM 128..144) for Magitek Armor & party sprites
-        let spr_pal: [(u8, u8, u8); 8] = [
-            (0, 0, 0),
-            (32, 32, 48),
-            (112, 128, 152),
-            (184, 196, 216),
-            (232, 200, 96),
-            (192, 64, 56),
-            (72, 168, 120),
-            (248, 248, 248),
-        ];
-        for (i, (r, g, b)) in spr_pal.iter().enumerate() {
-            ppu.cgram[128 + i] = rgb_to_bgr555(*r, *g, *b);
+    /// Real ROM `MapTileProp` passability check for the party's current Z-layer (`party_layer`: 0=lower, 1=upper).
+    /// Bit 0 = lower Z passable, Bit 1 = upper Z passable, Bit 2 = bridge/layer transition.
+    pub fn is_tile_passable(&self, tx: usize, ty: usize) -> bool {
+        let (lo, _hi) = self.tile_prop_at(tx, ty);
+        if (lo & 0x04) != 0 {
+            return true; // Bridge / Z-layer transition tile
         }
+        if self.party_layer == 0 {
+            (lo & 0x01) != 0
+        } else {
+            (lo & 0x02) != 0
+        }
+    }
 
-        // 2. Upload BG1/BG2 4bpp terrain tiles into VRAM_BG12_CHR (16 tiles * 32 bytes)
-        let seed = (map_id as u8).wrapping_mul(37).wrapping_add(tileset);
-        let mut terrain_bytes = vec![0u8; 16 * 32];
-        for t in 0..16usize {
-            for row in 0..8usize {
-                let p0 = ((t as u8).wrapping_mul(29) ^ (row as u8 * 17) ^ seed) | 0x24;
-                let p1 = ((t as u8).wrapping_mul(13).wrapping_add(row as u8 * 7) ^ seed) & 0xDB;
-                terrain_bytes[t * 32 + row * 2] = p0;
-                terrain_bytes[t * 32 + row * 2 + 1] = p1;
-                terrain_bytes[t * 32 + 16 + row * 2] = p0 >> 1;
-                terrain_bytes[t * 32 + 16 + row * 2 + 1] = 0;
+    /// Start the Mode 7 Magitek March using real ROM World of Balance Mode 7 tiles, tilemap, and palette.
+    pub fn start_mode7_march(&mut self, rom: &Rom, ppu: &mut SPpu) {
+        self.mode7_march.active = true;
+        self.mode7_march.frame = 0;
+        self.mode7_march.scroll_y = 0.0;
+        if let Ok(wob) = WorldMapRomData::decode_wob(rom) {
+            for (i, &c) in wob.palette_bgr555.iter().enumerate().take(128) {
+                ppu.cgram[i] = c;
+            }
+            for (i, &tile_id) in wob.tilemap.iter().enumerate().take(128 * 128) {
+                ppu.vram[i] = (ppu.vram[i] & 0xFF00) | (tile_id as u16);
+            }
+            for (i, &px_byte) in wob.tiles_gfx.iter().enumerate().take(128 * 128) {
+                ppu.vram[i] = (ppu.vram[i] & 0x00FF) | ((px_byte as u16) << 8);
             }
         }
-        ppu.upload_vram_bytes(VRAM_BG12_CHR, &terrain_bytes);
+    }
 
-        // 3. Upload REAL ROM `small_font.en.2bpp` (`$C4/87C0`, 128 tiles = 2048 bytes) to VRAM_BG3_CHR!
+    fn upload_map_to_ppu(&mut self, rom: &Rom, ppu: &mut SPpu, prop: &MapProp) {
+        self.rom_bg1_tiles = 0;
+        self.rom_bg2_tiles = 0;
+        self.bg1_high_priority_tiles = 0;
+        self.bg2_high_priority_tiles = 0;
+
+        if let Ok(assets) = DecodedMapAssets::decode(rom, prop) {
+            // 1. Upload REAL ROM 128-color BGR555 MapPal (`$ED/C480`) into CGRAM 0..128
+            ppu.cgram[..128].copy_from_slice(&assets.bg_palette);
+            // Keep BG3 2bpp caption/dialog palette indices 1..4 readable over dark backgrounds
+            ppu.cgram[1] = rgb_to_bgr555(24, 36, 96);
+            ppu.cgram[2] = rgb_to_bgr555(168, 184, 216);
+            ppu.cgram[3] = rgb_to_bgr555(248, 248, 248);
+
+            // 2. Upload REAL ROM MapSpritePal (`$E6/8000`) into CGRAM 128..256 (ZERO hardcoded sprite palette!)
+            ppu.cgram[128..256].copy_from_slice(&assets.sprite_palettes);
+
+            // 3. Upload REAL ROM 4bpp MapGfx (`$DF/DB00`, 4 banks = 0x5000 bytes) into VRAM_BG12_CHR
+            ppu.upload_vram_bytes(VRAM_BG12_CHR, &assets.vram_gfx);
+
+            // 4. Expand REAL ROM BG1 SubTilemap + MapTileset into 32x32 VRAM_BG1_MAP with real per-tile priority
+            let bg1_w = 16usize << (prop.bg1_size[0] & 3);
+            let bg1_h = 16usize << (prop.bg1_size[1] & 3);
+            let (n1, p1) = Self::upload_bg_layer_from_rom(
+                ppu,
+                VRAM_BG1_MAP,
+                &assets.bg1_layout,
+                &assets.bg1_tileset,
+                bg1_w,
+                bg1_h,
+                (self.camera_x as i32).div_euclid(16).rem_euclid(bg1_w.max(1) as i32) as usize,
+                (self.camera_y as i32).div_euclid(16).rem_euclid(bg1_h.max(1) as i32) as usize,
+            );
+            self.rom_bg1_tiles = n1;
+            self.bg1_high_priority_tiles = p1;
+
+            // 5. Expand REAL ROM BG2 SubTilemap + MapTileset into 32x32 VRAM_BG2_MAP with real per-tile priority
+            let bg2_w = 16usize << (prop.bg2_size[0] & 3);
+            let bg2_h = 16usize << (prop.bg2_size[1] & 3);
+            let (n2, p2) = Self::upload_bg_layer_from_rom(
+                ppu,
+                VRAM_BG2_MAP,
+                &assets.bg2_layout,
+                &assets.bg2_tileset,
+                bg2_w,
+                bg2_h,
+                0,
+                0,
+            );
+            self.rom_bg2_tiles = n2;
+            self.bg2_high_priority_tiles = p2;
+
+            self.bg1_layout = assets.bg1_layout;
+            self.tile_props = assets.tile_props;
+        }
+
+        // 6. Upload REAL ROM `small_font.en.2bpp` (`$C4/87C0`, 128 tiles = 2048 bytes) to VRAM_BG3_CHR
         if let Ok(font_bytes) = rom.hirom_slice(SMALL_FONT_EN_GFX_ADDR, 0x0800) {
             ppu.upload_vram_bytes(VRAM_BG3_CHR, font_bytes);
         }
 
-        // 4. Upload REAL ROM `vehicle.4bpp` (`$D8/3000`, Magitek Armor!) to VRAM_OBJ_CHR!
+        // 7. Upload REAL ROM `vehicle.4bpp` (`$D8/3000`, Magitek Armor!) to VRAM_OBJ_CHR
         if let Ok(veh_bytes) = read_vehicle_gfx(rom) {
             let len = veh_bytes.len().min(0x2000);
             ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh_bytes[..len]);
         }
+    }
 
-        // 5. Populate BG1 & BG2 tilemaps (32x32)
-        for ty in 0..32usize {
-            for tx in 0..32usize {
-                let t1 = ((tx * 3 + ty * 5 + map_id as usize) % 12) as u16;
-                let pal1 = ((map_id as usize + tx / 8) % 4) as u16;
-                ppu.vram[(VRAM_BG1_MAP as usize) + ty * 32 + tx] = t1 | (pal1 << 10);
+    /// Expand a 16x16 ROM `SubTilemap` + 2048-byte `MapTileset` into a 32x32 8x8 SNES BG tilemap in VRAM,
+    /// preserving real tile indices, BGR555 palette indices, H/V flip, and per-tile priority bits (`0x2000`).
+    fn upload_bg_layer_from_rom(
+        ppu: &mut SPpu,
+        vram_map_base: u16,
+        layout: &[u8],
+        tileset: &[u8],
+        map_w: usize,
+        map_h: usize,
+        origin_mx: usize,
+        origin_my: usize,
+    ) -> (usize, usize) {
+        if layout.is_empty() || tileset.len() < 0x800 {
+            for i in 0..1024usize {
+                ppu.vram[(vram_map_base as usize) + i] = 0;
+            }
+            return (0, 0);
+        }
+        let mut tiles_written = 0usize;
+        let mut high_prio = 0usize;
+        for my in 0..16usize {
+            for mx in 0..16usize {
+                let sx = (origin_mx + mx) % map_w.max(1);
+                let sy = (origin_my + my) % map_h.max(1);
+                let mt = layout.get(sy * map_w + sx).copied().unwrap_or(0) as usize;
 
-                let t2 = ((tx + ty * 2 + map_id as usize) % 8 + 4) as u16;
-                let pal2 = ((map_id as usize + 2) % 4) as u16;
-                ppu.vram[(VRAM_BG2_MAP as usize) + ty * 32 + tx] = t2 | (pal2 << 10);
+                // 4 quadrants of the 16x16 metatile: TL(0), TR(1), BL(2), BR(3)
+                for q in 0..4usize {
+                    let tile_lo = tileset[q * 0x100 + mt] as u16;
+                    let attr = tileset[0x400 + q * 0x100 + mt] as u16;
+                    let tile_idx = tile_lo | ((attr & 0x03) << 8);
+                    let pal = (attr >> 2) & 0x07;
+                    let prio = (attr >> 5) & 0x01;
+                    let hflip = (attr >> 6) & 0x01;
+                    let vflip = (attr >> 7) & 0x01;
+                    let entry = (tile_idx & 0x03FF)
+                        | (pal << 10)
+                        | (prio << 13)
+                        | (hflip << 14)
+                        | (vflip << 15);
+                    let tx = mx * 2 + (q & 1);
+                    let ty = my * 2 + (q >> 1);
+                    ppu.vram[(vram_map_base as usize) + ty * 32 + tx] = entry;
+                    tiles_written += 1;
+                    if prio != 0 {
+                        high_prio += 1;
+                    }
+                }
             }
         }
-
-        // 6. Seed Mode 7 snowfield / world terrain tiles so Mode 7 renders rich terrain
-        for py in 0..8usize {
-            for px in 0..8usize {
-                let c = (((px + py) % 4) + 1) as u8;
-                ppu.set_mode7_pixel(1, px, py, c);
-                ppu.set_mode7_pixel(2, px, py, c + 2);
-            }
-        }
-        for ty in 0..128usize {
-            for tx in 0..128usize {
-                ppu.set_mode7_tilemap(tx, ty, if ((tx ^ ty) & 1) == 0 { 1 } else { 2 });
-            }
-        }
+        (tiles_written, high_prio)
     }
 
     pub fn tick(&mut self) -> (bool, bool) {

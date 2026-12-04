@@ -198,4 +198,24 @@ impl Ff6Apu {
             chunk[1] = (r as f32) / 32768.0;
         }
     }
+
+    /// Render stereo 32 kHz PCM samples with optional `ModAudioOverride` hooks for custom BGM and SFX mixing.
+    pub fn render_f32_with_override(
+        &mut self,
+        out: &mut [f32],
+        override_hook: Option<&mut dyn crate::ModAudioOverride>,
+    ) {
+        if let Some(hook) = override_hook {
+            let overridden = self
+                .current_song
+                .map(|song_id| hook.render_song_override(song_id, out))
+                .unwrap_or(false);
+            if !overridden {
+                self.render_f32(out);
+            }
+            hook.mix_sfx_overrides(out);
+        } else {
+            self.render_f32(out);
+        }
+    }
 }

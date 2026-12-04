@@ -779,6 +779,7 @@ dependencies = [
  "ff6-apu",
  "ff6-ppu",
  "ff6-rom",
+ "png",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

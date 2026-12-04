@@ -185,3 +185,54 @@ fn lock_free_spsc_ring_buffer_roundtrip() {
     assert_eq!(&dst2[..200], &src[400..600]);
     assert_eq!(&dst2[200..800], &src[..600]);
 }
+
+#[test]
+fn mod_audio_override_replaces_bgm_and_mixes_sfx() {
+    struct TestModAudio {
+        override_song: u8,
+        sfx_level: f32,
+        bgm_calls: usize,
+        sfx_calls: usize,
+    }
+    impl ff6_apu::ModAudioOverride for TestModAudio {
+        fn render_song_override(&mut self, song_id: u8, out: &mut [f32]) -> bool {
+            self.bgm_calls += 1;
+            if song_id == self.override_song {
+                out.fill(0.25);
+                true
+            } else {
+                false
+            }
+        }
+        fn mix_sfx_overrides(&mut self, out: &mut [f32]) {
+            self.sfx_calls += 1;
+            for s in out.iter_mut() {
+                *s = (*s + self.sfx_level).clamp(-1.0, 1.0);
+            }
+        }
+    }
+
+    let rom = load_vanilla_rom();
+    let mut apu = Ff6Apu::from_rom(&rom).unwrap();
+    let mut hook = TestModAudio {
+        override_song: 23,
+        sfx_level: 0.125,
+        bgm_calls: 0,
+        sfx_calls: 0,
+    };
+
+    // Overridden song ID 23: BGM replaced with 0.25, then +0.125 SFX mixed = 0.375
+    apu.play_song(&rom, 23, 0xFF).unwrap();
+    let mut buf = vec![0.0f32; 64];
+    apu.render_f32_with_override(&mut buf, Some(&mut hook));
+    assert_eq!(hook.bgm_calls, 1);
+    assert_eq!(hook.sfx_calls, 1);
+    assert!(buf.iter().all(|&s| (s - 0.375).abs() < 1e-6));
+
+    // Un-overridden song ID 5: falls back to native SPC700+S-DSP AKAO driver, still mixes SFX
+    apu.play_song(&rom, 5, 0xFF).unwrap();
+    let mut native_buf = vec![0.0f32; 64];
+    apu.render_f32_with_override(&mut native_buf, Some(&mut hook));
+    assert_eq!(hook.bgm_calls, 2);
+    assert_eq!(hook.sfx_calls, 2);
+}

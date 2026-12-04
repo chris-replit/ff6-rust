@@ -5,8 +5,8 @@
 use ff6_ppu::{OamEntry, SPpu, LAYER_BG1, LAYER_BG2, LAYER_BG3, LAYER_OBJ};
 use ff6_rom::{
     battle::{
-        decode_battle_event_script, decode_monster_ai, AttackAnimProp, AttackProp,
-        BattleFormation, MonsterAiOp, MonsterProp,
+        decode_attack_anim_script, decode_battle_event_script, decode_monster_ai, AnimInstruction,
+        AttackAnimProp, AttackProp, BattleFormation, MonsterAiOp, MonsterProp,
     },
     Rom,
 };
@@ -40,6 +40,17 @@ pub struct BattleAnimVm {
     pub sfx1: u8,
     pub sfx2: u8,
     pub script1: u16,
+    pub pc: usize,
+    pub current_frame: u8,
+    pub offset_x: i16,
+    pub offset_y: i16,
+    pub pal_flash: u8,
+    pub executed_ops: usize,
+    pub sfx_played: Vec<u8>,
+    #[serde(skip)]
+    pub instructions: Vec<AnimInstruction>,
+    #[serde(skip)]
+    pub loop_stack: Vec<(usize, u8)>,
 }
 
 impl Default for BattleAnimVm {
@@ -51,7 +62,125 @@ impl Default for BattleAnimVm {
             sfx1: 0,
             sfx2: 0,
             script1: 0,
+            pc: 0,
+            current_frame: 0,
+            offset_x: 0,
+            offset_y: 0,
+            pal_flash: 0,
+            executed_ops: 0,
+            sfx_played: Vec::new(),
+            instructions: Vec::new(),
+            loop_stack: Vec::new(),
         }
+    }
+}
+
+impl BattleAnimVm {
+    /// Decode and start a real ROM `AttackAnimScript` (`$D0/0000` via `$D1/EAD8`) for `attack_id`.
+    pub fn start_from_rom(rom: &Rom, attack_id: u8, anim_prop: Option<&AttackAnimProp>) -> Self {
+        let (sfx1, sfx2, script1) = anim_prop
+            .map(|a| (a.sfx1, a.sfx2, a.script1))
+            .unwrap_or((0x20, 0, 0));
+        let instructions = decode_attack_anim_script(rom, script1 as usize).unwrap_or_default();
+        let frames_left = instructions.len().clamp(4, 32) as u16;
+        Self {
+            active: true,
+            attack_id,
+            frames_left,
+            sfx1,
+            sfx2,
+            script1,
+            pc: 0,
+            current_frame: 0,
+            offset_x: 0,
+            offset_y: 0,
+            pal_flash: 0,
+            executed_ops: 0,
+            sfx_played: Vec::new(),
+            instructions,
+            loop_stack: Vec::new(),
+        }
+    }
+
+    /// Execute real ROM `AnimInstruction` opcodes until a frame display (`< 0x80`), wait, or `$FF` end.
+    pub fn step(&mut self) -> Option<u8> {
+        if !self.active {
+            return None;
+        }
+        let mut sfx_out = None;
+        let mut budget = 16usize;
+        while self.pc < self.instructions.len() && budget > 0 {
+            let instr = &self.instructions[self.pc];
+            let op = instr.opcode;
+            let args = instr.args.clone();
+            self.pc += 1;
+            self.executed_ops += 1;
+            budget -= 1;
+
+            match op {
+                // 0x00..=0x7F: display sprite/BG animation frame index and yield 1 video frame
+                0x00..=0x7F => {
+                    self.current_frame = op;
+                    break;
+                }
+                // 0x80: extended animation command (sub-op in args[0])
+                0x80 => {
+                    let sub = args.first().copied().unwrap_or(0);
+                    match sub {
+                        0x00..=0x1F => self.pal_flash = sub,
+                        0x8C..=0xFF => {
+                            let sfx = args.get(1).copied().unwrap_or(self.sfx1);
+                            self.sfx_played.push(sfx);
+                            sfx_out = Some(sfx);
+                        }
+                        _ => {}
+                    }
+                }
+                // 0x81: loop start (count in args[0])
+                0x81 => {
+                    let count = args.first().copied().unwrap_or(1).min(8);
+                    if count > 1 {
+                        self.loop_stack.push((self.pc, count - 1));
+                    }
+                }
+                // 0x82: loop end
+                0x82 => {
+                    if let Some((target, rem)) = self.loop_stack.last_mut() {
+                        if *rem > 0 {
+                            *rem -= 1;
+                            self.pc = *target;
+                        } else {
+                            self.loop_stack.pop();
+                        }
+                    }
+                }
+                // 0x83..=0x89: directional motion commands
+                0x83 => self.offset_y -= args.first().copied().unwrap_or(1) as i16,
+                0x84 => self.offset_y += args.first().copied().unwrap_or(1) as i16,
+                0x86 => self.offset_x -= args.first().copied().unwrap_or(1) as i16,
+                0x87 => self.offset_x += args.first().copied().unwrap_or(1) as i16,
+                // 0xC9: play animation SFX
+                0xC9 => {
+                    let sfx = args.first().copied().filter(|&s| s != 0).unwrap_or(self.sfx1);
+                    self.sfx_played.push(sfx);
+                    sfx_out = Some(sfx);
+                }
+                // 0xFF: end animation script
+                0xFF => {
+                    self.active = false;
+                    self.frames_left = 0;
+                    return sfx_out;
+                }
+                _ => {}
+            }
+        }
+        if self.frames_left > 0 {
+            self.frames_left -= 1;
+        }
+        if self.pc >= self.instructions.len() || self.frames_left == 0 {
+            self.active = false;
+        }
+        sfx_out
     }
 }
 
@@ -59,6 +188,9 @@ impl Default for BattleAnimVm {
 pub struct BattleEventVm {
     pub turn_counter: u32,
     pub executed_ops: usize,
+    pub actor_entries_triggered: usize,
+    pub char_menu_mask: u8,
+    pub dialog_queue: Vec<u16>,
     pub events_fired: Vec<String>,
 }
 
@@ -67,14 +199,24 @@ impl Default for BattleEventVm {
         Self {
             turn_counter: 0,
             executed_ops: 0,
+            actor_entries_triggered: 0,
+            char_menu_mask: 0x0F,
+            dialog_queue: Vec::new(),
             events_fired: Vec::new(),
         }
     }
 }
 
 impl BattleEventVm {
-    /// Decode and execute a real ROM battle event script (`0..33`) from `$D0/9800` (`BattleEventScriptPtrs`).
-    pub fn run_rom_script(&mut self, rom: &Rom, script_id: usize) -> bool {
+    /// Decode and execute a real ROM battle event script (`0..33`) from `$D0/9800` (`BattleEventScriptPtrs`),
+    /// honoring real `BattleEventCmdTbl` opcode lengths and mutating battle state.
+    pub fn run_rom_script(
+        &mut self,
+        rom: &Rom,
+        script_id: usize,
+        party: &mut [BattleUnit],
+        _enemies: &mut [BattleUnit],
+    ) -> bool {
         let Ok(bytes) = decode_battle_event_script(rom, script_id) else {
             return false;
         };
@@ -82,22 +224,62 @@ impl BattleEventVm {
         let mut ops = 0usize;
         while idx < bytes.len() && ops < 128 {
             let op = bytes[idx];
+            idx += 1;
             ops += 1;
             match op {
+                // $0E: reset_event_anim
+                0x0E => {
+                    self.events_fired.push(format!("BattleEvent#{script_id}:ResetEventAnim"));
+                }
+                // $12: all_chars_event_anim (followed by 24 16-bit character entry pointers = 48 bytes)
+                0x12 => {
+                    idx = (idx + 48).min(bytes.len());
+                    for (slot, unit) in party.iter_mut().enumerate() {
+                        unit.x = 184 + (slot as i16) * 8;
+                        unit.y = 72 + (slot as i16) * 24;
+                    }
+                    self.actor_entries_triggered += party.len();
+                    self.events_fired.push(format!("BattleEvent#{script_id}:AllCharsEntry"));
+                }
+                // $0F: exec_event_anim
+                0x0F => {
+                    self.events_fired.push(format!("BattleEvent#{script_id}:ExecEventAnim"));
+                }
+                // $03..=$06: single-actor anim / camera op (2-byte pointer arg)
+                0x03..=0x06 => {
+                    idx = (idx + 2).min(bytes.len());
+                    self.events_fired.push(format!("BattleEvent#{script_id}:ActorAnim(${op:02X})"));
+                }
+                // $07 / $08: display battle dialog (1-byte dialog ID)
+                0x07 | 0x08 => {
+                    let dlg = bytes.get(idx).copied().unwrap_or(0) as u16;
+                    idx = (idx + 1).min(bytes.len());
+                    self.dialog_queue.push(dlg);
+                    self.events_fired.push(format!("BattleEvent#{script_id}:Dialog({dlg})"));
+                }
+                // $13: add/remove character targetability (1-byte bitmask)
+                0x13 => {
+                    let mask = bytes.get(idx).copied().unwrap_or(0x0F);
+                    idx = (idx + 1).min(bytes.len());
+                    for (i, u) in party.iter_mut().enumerate() {
+                        u.alive = u.alive && ((mask & (1 << i)) != 0);
+                    }
+                    self.events_fired.push(format!("BattleEvent#{script_id}:SetCharTargets({mask:#04X})"));
+                }
+                // $14: show/hide character top menu (1-byte bitmask)
+                0x14 => {
+                    let mask = bytes.get(idx).copied().unwrap_or(0x0F);
+                    idx = (idx + 1).min(bytes.len());
+                    self.char_menu_mask = mask;
+                    self.events_fired.push(format!("BattleEvent#{script_id}:ShowCharMenu({mask:#04X})"));
+                }
+                // $FF: end_battle_event
                 0xFF => {
                     self.events_fired.push(format!("BattleEvent#{script_id}:End"));
                     break;
                 }
-                0x00..=0x03 => {
-                    self.events_fired.push(format!("BattleEvent#{script_id}:ActorOp(${op:02X})"));
-                    idx += 2;
-                }
-                0x04..=0x0F => {
-                    self.events_fired.push(format!("BattleEvent#{script_id}:Cmd(${op:02X})"));
-                    idx += 2;
-                }
                 _ => {
-                    idx += 1;
+                    idx = (idx + 1).min(bytes.len());
                 }
             }
         }
@@ -239,11 +421,8 @@ impl BattleState {
         }
 
         if self.anim_vm.active {
-            if self.anim_vm.frames_left > 0 {
-                self.anim_vm.frames_left -= 1;
-            }
-            if self.anim_vm.frames_left == 0 {
-                self.anim_vm.active = false;
+            if let Some(sfx) = self.anim_vm.step() {
+                self.last_sfx = Some(sfx);
             }
             return self.last_sfx;
         }
@@ -420,18 +599,8 @@ impl BattleState {
             }
         }
 
-        let (sfx1, sfx2, script1) = anim_prop
-            .map(|a| (a.sfx1, a.sfx2, a.script1))
-            .unwrap_or((0x20, 0, 0));
-        self.anim_vm = BattleAnimVm {
-            active: true,
-            attack_id,
-            frames_left: 12,
-            sfx1,
-            sfx2,
-            script1,
-        };
-        self.last_sfx = Some(sfx1);
+        self.anim_vm = BattleAnimVm::start_from_rom(rom, attack_id, anim_prop.as_ref());
+        self.last_sfx = Some(self.anim_vm.sfx1);
 
         let note = if outcome.log_note.is_empty() {
             format!(
