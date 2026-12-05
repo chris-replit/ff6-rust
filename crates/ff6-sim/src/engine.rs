@@ -136,7 +136,9 @@ impl Ff6Engine {
             title_assets,
         };
         engine.log("boot", "Title screen initialized (cold boot)");
-        engine.play_song(0x02);
+        if let Some(song) = engine.title_assets.as_ref().map(|a| a.title_song) {
+            engine.play_song(song);
+        }
         engine
     }
 
@@ -273,12 +275,20 @@ impl Ff6Engine {
             }
             GameMode::Field => {
                 self.tick_field();
-                self.field.render(
-                    &self.rom,
-                    &mut self.ppu,
-                    &mut self.framebuffer,
-                    &self.event_vm.actors,
-                );
+                match self.mode {
+                    GameMode::Field => {
+                        self.field.render(
+                            &self.rom,
+                            &mut self.ppu,
+                            &mut self.framebuffer,
+                            &self.event_vm.actors,
+                        );
+                    }
+                    GameMode::Battle => {
+                        self.battle.render(&mut self.ppu, &mut self.framebuffer);
+                    }
+                    _ => {}
+                }
             }
             GameMode::Battle => {
                 let sfx = self.battle.tick(&self.rom, &self.input, self.ruleset.as_ref());
@@ -526,37 +536,35 @@ impl Ff6Engine {
         }
     }
 
-    /// Render the real ROM FF6 Title Screen decoded from `$D8/F000` (`TitleOpeningGfx`)
-    /// and `$C2/686C` (`CutsceneProg` palettes) through `SPpu` — zero hardcoded text boxes.
+    /// Render the real ROM FF6 Title Screen using exact `LoadTitleGfx` (`cutscene_main.asm:1225-1390`),
+    /// `InitHWRegs` (`1032-1060`), and `TitleState_03` (`title.asm`) VRAM/CGRAM/PPU state.
     fn render_title(&mut self) {
         self.ppu.clear_oam();
         self.ppu.clear_hdma();
-        clear_bg3(&mut self.ppu);
         self.ppu.bg_mode = 1;
         self.ppu.bg3_top_priority = false;
-        self.ppu.tm = LAYER_BG1;
         self.ppu.brightness = 15;
-        self.ppu.bg[0].map_base = VRAM_BG1_MAP;
-        self.ppu.bg[0].chr_base = VRAM_BG12_CHR;
+        // Exact InitHWRegs: BG1SC=$03 (screen 1 at $0400 has FF6 logo), BG2SC=$11 ($1000 flames),
+        // BG3SC=$19 ($1800 flames), BG12NBA=$23 (BG1 chr=$3000, BG2 chr=$2000), BG34NBA=$22 (BG3 chr=$2000)
+        self.ppu.tm = ff6_ppu::LAYER_BG1 | ff6_ppu::LAYER_BG2 | ff6_ppu::LAYER_BG3;
+        self.ppu.ts = ff6_ppu::LAYER_BG3;
+        self.ppu.bg[0].map_base = 0x0400; // Screen 1 ($0500 = FF6 Logo)
+        self.ppu.bg[0].chr_base = 0x3000;
         self.ppu.bg[0].hofs = 0;
         self.ppu.bg[0].vofs = 0;
+        self.ppu.bg[1].map_base = 0x1000; // Flames BG2 ($1100)
+        self.ppu.bg[1].chr_base = 0x2000;
+        self.ppu.bg[1].hofs = 0;
+        self.ppu.bg[1].vofs = 0;
+        self.ppu.bg[2].map_base = 0x1800; // Flames BG3 ($1900)
+        self.ppu.bg[2].chr_base = 0x2000;
+        self.ppu.bg[2].hofs = 0;
+        self.ppu.bg[2].vofs = 0;
         if let Some(assets) = &self.title_assets {
-            self.ppu.upload_vram_bytes(VRAM_BG12_CHR, &assets.bg1_gfx);
-            let map_base = VRAM_BG1_MAP as usize;
-            // Upload first 32x32 screen from the 0x1800-byte ROM title tilemap ($1BC0)
-            let screen_off = 0x0000usize;
-            for i in 0..1024usize {
-                let o = screen_off + i * 2;
-                if o + 1 < assets.bg1_tilemap.len() {
-                    self.ppu.vram[map_base + i] =
-                        u16::from_le_bytes([assets.bg1_tilemap[o], assets.bg1_tilemap[o + 1]]);
-                }
-            }
+            self.ppu.vram.copy_from_slice(&assets.vram);
             for i in 0..128usize {
                 self.ppu.cgram[i] = assets.bg_cgram[i];
             }
-            // TitleState_00 fades clouds in from black (SNES9x golden @ f=420 is mid-cloud-fade)
-            self.ppu.brightness = 8;
         }
         self.ppu.render_frame(&mut self.framebuffer);
     }
@@ -571,24 +579,24 @@ fn build_opening_party(rom: &Rom) -> Vec<CombatantStats> {
     entries
         .iter()
         .map(|&(id, fallback)| {
-            let c = CharProp::decode(rom, id).ok();
+            let c = CharProp::decode(rom, id).expect("valid ROM CharProp for opening party");
             CombatantStats {
                 name: fallback.to_string(),
                 is_monster: false,
-                level: 3,
-                hp: c.as_ref().map(|x| x.hp.max(40) as i32).unwrap_or(55),
-                max_hp: c.as_ref().map(|x| x.hp.max(40) as i32).unwrap_or(55),
-                mp: c.as_ref().map(|x| x.mp.max(16) as i32).unwrap_or(20),
-                max_mp: c.as_ref().map(|x| x.mp.max(16) as i32).unwrap_or(20),
-                vigor: c.as_ref().map(|x| x.vigor.max(31)).unwrap_or(31),
-                speed: c.as_ref().map(|x| x.speed.max(33)).unwrap_or(33),
-                stamina: c.as_ref().map(|x| x.stamina.max(28)).unwrap_or(28),
-                mag_pwr: c.as_ref().map(|x| x.mag_pwr.max(39)).unwrap_or(39),
-                bat_pwr: c.as_ref().map(|x| x.bat_pwr.max(24)).unwrap_or(24),
-                defense: c.as_ref().map(|x| x.defense.max(42)).unwrap_or(42),
-                mag_def: c.as_ref().map(|x| x.mag_def.max(33)).unwrap_or(33),
-                evade: c.as_ref().map(|x| x.evade).unwrap_or(5),
-                mblock: c.as_ref().map(|x| x.mblock).unwrap_or(7),
+                level: 3 + ((c.flags >> 2) & 3),
+                hp: c.hp as i32,
+                max_hp: c.hp as i32,
+                mp: c.mp as i32,
+                max_mp: c.mp as i32,
+                vigor: c.vigor,
+                speed: c.speed,
+                stamina: c.stamina,
+                mag_pwr: c.mag_pwr,
+                bat_pwr: c.bat_pwr,
+                defense: c.defense,
+                mag_def: c.mag_def,
+                evade: c.evade,
+                mblock: c.mblock,
                 elem_absorb: 0,
                 elem_null: 0,
                 elem_weak: 0,

@@ -126,4 +126,5 @@ pub struct ScanlineHdma {
     pub brightness: Option<u8>,
     pub mode7: Option<Mode7State>,
     pub window_clip: Option<(u8, u8)>, // optional (left, right) inclusive clip
+    pub cgram_write: Option<(u8, u16)>, // HDMA $2121/$2122 per-scanline CGRAM override (index, bgr555)
 }

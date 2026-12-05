@@ -203,8 +203,8 @@ def main():
                     song_timeline.append({"frame": frame, "song_id": last_song})
 
     frame = 0
-    # 1. Boot past Square Soft splash to the real FF6 Title Screen (~960 frames)
-    step(960)
+    # 1. Boot to full FINAL FANTASY III Title Screen (logo + flames + clouds, TitleState_03+ @ f=1950)
+    step(1950)
     keyframes.append(capture("01_title_screen", frame))
 
     # Press Start / A to enter New Game menu and start New Game (CA/0003)

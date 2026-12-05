@@ -1,7 +1,7 @@
 {
   "emulator": "libretro-snes9x",
   "rom_crc32": "0xC0FA0464",
-  "total_frames": 9800,
+  "total_frames": 10840,
   "map_timeline": [
     {
       "frame": 15,
@@ -12,23 +12,23 @@
       "map_id": 3
     },
     {
-      "frame": 990,
+      "frame": 1995,
       "map_id": 23
     },
     {
-      "frame": 1785,
+      "frame": 2775,
       "map_id": 20
     },
     {
-      "frame": 2700,
+      "frame": 3690,
       "map_id": 244
     },
     {
-      "frame": 4005,
+      "frame": 4995,
       "map_id": 18
     },
     {
-      "frame": 8580,
+      "frame": 9585,
       "map_id": 19
     }
   ],
@@ -46,45 +46,45 @@
       "song_id": 2
     },
     {
-      "frame": 990,
+      "frame": 1980,
       "song_id": 0
     },
     {
-      "frame": 1170,
+      "frame": 2175,
       "song_id": 3
     },
     {
-      "frame": 5235,
+      "frame": 6225,
       "song_id": 57
     },
     {
-      "frame": 8340,
+      "frame": 9330,
       "song_id": 4
     },
     {
-      "frame": 8580,
+      "frame": 9585,
       "song_id": 255
     },
     {
-      "frame": 8625,
+      "frame": 9615,
       "song_id": 57
     },
     {
-      "frame": 9615,
+      "frame": 10650,
       "song_id": 36
     }
   ],
   "keyframes": [
     {
       "name": "01_title_screen",
-      "frame": 960,
+      "frame": 1950,
       "width": 256,
       "height": 224,
-      "non_black_ratio": 0.9999,
+      "non_black_ratio": 1.0,
       "mean_rgb": [
-        29.38,
-        27.58,
-        37.92
+        33.12,
+        27.15,
+        32.31
       ],
       "map_id": 3,
       "song_id": 2,
@@ -92,18 +92,18 @@
         8,
         7
       ],
-      "event_pc": "$7E0033"
+      "event_pc": "$400033"
     },
     {
       "name": "02_prologue_opening",
-      "frame": 1220,
+      "frame": 2210,
       "width": 256,
       "height": 224,
-      "non_black_ratio": 0.2183,
+      "non_black_ratio": 0.2173,
       "mean_rgb": [
-        4.84,
-        6.25,
-        8.49
+        4.79,
+        6.19,
+        8.44
       ],
       "map_id": 23,
       "song_id": 3,
@@ -115,14 +115,14 @@
     },
     {
       "name": "03_narshe_cliff_map18",
-      "frame": 4160,
+      "frame": 5160,
       "width": 256,
       "height": 224,
-      "non_black_ratio": 0.0837,
+      "non_black_ratio": 0.2486,
       "mean_rgb": [
-        4.73,
-        4.55,
-        5.54
+        5.77,
+        7.4,
+        9.51
       ],
       "map_id": 18,
       "song_id": 3,
@@ -134,7 +134,7 @@
     },
     {
       "name": "04_mode7_march",
-      "frame": 8480,
+      "frame": 9480,
       "width": 256,
       "height": 224,
       "non_black_ratio": 0.3697,
@@ -153,14 +153,14 @@
     },
     {
       "name": "05_narshe_intro",
-      "frame": 8780,
+      "frame": 9780,
       "width": 256,
       "height": 224,
-      "non_black_ratio": 0.8247,
+      "non_black_ratio": 0.8246,
       "mean_rgb": [
-        45.88,
-        57.51,
-        65.53
+        45.68,
+        57.13,
+        64.97
       ],
       "map_id": 19,
       "song_id": 57,
@@ -172,14 +172,14 @@
     },
     {
       "name": "06_first_battle",
-      "frame": 9800,
+      "frame": 10840,
       "width": 256,
       "height": 224,
       "non_black_ratio": 0.8688,
       "mean_rgb": [
-        47.75,
-        48.72,
-        74.68
+        47.74,
+        48.75,
+        74.74
       ],
       "map_id": 19,
       "song_id": 36,

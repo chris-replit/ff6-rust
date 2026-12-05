@@ -207,9 +207,13 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         if engine.field.map_id == 19 {
             saw_map19_from_vm = true;
             map19_rom_tiles = map19_rom_tiles.max(engine.field.rom_bg1_tiles);
-            if engine.field.fade_level >= 14 {
+            if kf_map19_lit_fb.is_none()
+                && engine.mode == GameMode::Field
+                && engine.field.fade_level >= 15
+                && engine.field.party_y <= 55.0 * 16.0
+            {
                 let r = non_black_ratio(engine.framebuffer());
-                if r > map19_best_ratio {
+                if r > 0.2 {
                     map19_best_ratio = r;
                     kf_map19_lit_fb = Some(engine.framebuffer().to_vec());
                 }
@@ -309,12 +313,12 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     // 5. Per-pixel RGB MAE comparison across ALL 6 SNES9x golden PNG keyframes (Title -> First Battle)
     let golden_kfs = golden["keyframes"].as_array().unwrap();
     let captured_kfs: [(&str, Option<Vec<u8>>, f64); 6] = [
-        ("01_title_screen", Some(title_fb), 30.0),
-        ("02_prologue_opening", kf_map23_fb, 15.0),
-        ("03_narshe_cliff_map18", kf_map18_fb, 15.0),
-        ("04_mode7_march", kf_mode7_fb, 15.0),
-        ("05_narshe_intro", kf_map19_lit_fb, 45.0),
-        ("06_first_battle", kf_battle_fb, 40.0),
+        ("01_title_screen", Some(title_fb), 5.0),
+        ("02_prologue_opening", kf_map23_fb, 10.0),
+        ("03_narshe_cliff_map18", kf_map18_fb, 10.0),
+        ("04_mode7_march", kf_mode7_fb, 10.0),
+        ("05_narshe_intro", kf_map19_lit_fb, 18.0),
+        ("06_first_battle", kf_battle_fb, 28.0),
     ];
     for (name, fb_opt, max_mae) in &captured_kfs {
         let fb = fb_opt.as_ref().unwrap_or_else(|| panic!("must capture keyframe {name}"));

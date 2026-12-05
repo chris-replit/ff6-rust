@@ -165,10 +165,22 @@ pub struct FieldState {
     pub bg2_high_priority_tiles: usize,
     pub bg1_width_tiles: usize,
     pub bg1_height_tiles: usize,
+    pub bg2_width_tiles: usize,
+    pub bg2_height_tiles: usize,
     #[serde(skip)]
     pub bg1_layout: Vec<u8>,
     #[serde(skip)]
+    pub bg1_tileset: Vec<u8>,
+    #[serde(skip)]
+    pub bg2_layout: Vec<u8>,
+    #[serde(skip)]
+    pub bg2_tileset: Vec<u8>,
+    #[serde(skip)]
     pub tile_props: Vec<u8>,
+    #[serde(skip)]
+    pub last_bg1_origin: Option<(usize, usize)>,
+    #[serde(skip)]
+    pub last_bg2_origin: Option<(usize, usize)>,
     pub frame_counter: u32,
     pub loaded_once: bool,
 }
@@ -206,8 +218,15 @@ impl Default for FieldState {
             bg2_high_priority_tiles: 0,
             bg1_width_tiles: 64,
             bg1_height_tiles: 64,
+            bg2_width_tiles: 64,
+            bg2_height_tiles: 64,
             bg1_layout: Vec::new(),
+            bg1_tileset: Vec::new(),
+            bg2_layout: Vec::new(),
+            bg2_tileset: Vec::new(),
             tile_props: Vec::new(),
+            last_bg1_origin: None,
+            last_bg2_origin: None,
             frame_counter: 0,
             loaded_once: false,
         }
@@ -261,10 +280,11 @@ impl FieldState {
         }
     }
 
-    /// Independent per-axis camera wrapping/clamping via `SPpu::clamp_camera_per_axis`.
+    /// Independent per-axis camera wrapping/clamping matching `InitScrollPos` + `UpdateBGScroll`:
+    /// Centers the 16x24 party sprite on the 256x224 SNES screen (`BG1HOFS = party_x - 120`, `BG1VOFS = party_y - 135`).
     pub fn center_camera_on(&mut self, target_x: f32, target_y: f32) {
-        let raw_x = (target_x - (SCREEN_WIDTH as f32) * 0.5).round() as i32;
-        let raw_y = (target_y - (SCREEN_HEIGHT as f32) * 0.5).round() as i32;
+        let raw_x = (target_x - 120.0).round() as i32;
+        let raw_y = (target_y - 135.0).round() as i32;
         let w_tiles = if self.wrap_x { 0 } else { (self.map_width_px / 16).clamp(16, 255) as u8 };
         let h_tiles = if self.wrap_y { 0 } else { (self.map_height_px / 16).clamp(14, 255) as u8 };
         let (cx, cy) = SPpu::clamp_camera_per_axis(raw_x, raw_y, w_tiles, h_tiles);
@@ -327,10 +347,7 @@ impl FieldState {
         if let Ok(assets) = DecodedMapAssets::decode(rom, prop) {
             // 1. Upload REAL ROM 128-color BGR555 MapPal (`$ED/C480`) into CGRAM 0..128
             ppu.cgram[..128].copy_from_slice(&assets.bg_palette);
-            // Keep BG3 2bpp caption/dialog palette indices 1..4 readable over dark backgrounds
-            ppu.cgram[1] = rgb_to_bgr555(24, 36, 96);
-            ppu.cgram[2] = rgb_to_bgr555(168, 184, 216);
-            ppu.cgram[3] = rgb_to_bgr555(248, 248, 248);
+            ppu.cgram[0] = 0x0000; // Hardware backdrop color 0 is black on field maps
 
             // 2. Upload REAL ROM MapSpritePal (`$E6/8000`) into CGRAM 128..256 (ZERO hardcoded sprite palette!)
             ppu.cgram[128..256].copy_from_slice(&assets.sprite_palettes);
@@ -354,9 +371,28 @@ impl FieldState {
             self.rom_bg1_tiles = n1;
             self.bg1_high_priority_tiles = p1;
 
-            // 5. Expand REAL ROM BG2 SubTilemap + MapTileset into 32x32 VRAM_BG2_MAP with real per-tile priority
+            // 5. Expand REAL ROM BG2 SubTilemap + MapTileset into 32x32 VRAM_BG2_MAP at exact BG2 scroll origin
             let bg2_w = 16usize << (prop.bg2_size[0] & 3);
             let bg2_h = 16usize << (prop.bg2_size[1] & 3);
+            let (bg2_ox, bg2_oy) = if let Ok(par) = MapParallax::decode(rom, prop.parallax_mode as usize) {
+                ppu.apply_map_parallax(
+                    self.camera_x as i32,
+                    self.camera_y as i32,
+                    &par,
+                    [0, 0],
+                    [0, 0],
+                    0,
+                );
+                (
+                    ppu.bg[1].hofs.div_euclid(16).rem_euclid(bg2_w.max(1) as i32) as usize,
+                    ppu.bg[1].vofs.div_euclid(16).rem_euclid(bg2_h.max(1) as i32) as usize,
+                )
+            } else {
+                (
+                    (self.camera_x as i32).div_euclid(16).rem_euclid(bg2_w.max(1) as i32) as usize,
+                    (self.camera_y as i32).div_euclid(16).rem_euclid(bg2_h.max(1) as i32) as usize,
+                )
+            };
             let (n2, p2) = Self::upload_bg_layer_from_rom(
                 ppu,
                 VRAM_BG2_MAP,
@@ -364,14 +400,24 @@ impl FieldState {
                 &assets.bg2_tileset,
                 bg2_w,
                 bg2_h,
-                0,
-                0,
+                bg2_ox,
+                bg2_oy,
             );
             self.rom_bg2_tiles = n2;
             self.bg2_high_priority_tiles = p2;
+            self.bg2_width_tiles = bg2_w;
+            self.bg2_height_tiles = bg2_h;
 
             self.bg1_layout = assets.bg1_layout;
+            self.bg1_tileset = assets.bg1_tileset;
+            self.bg2_layout = assets.bg2_layout;
+            self.bg2_tileset = assets.bg2_tileset;
             self.tile_props = assets.tile_props;
+            self.last_bg1_origin = Some((
+                (self.camera_x as i32).div_euclid(16).rem_euclid(bg1_w.max(1) as i32) as usize,
+                (self.camera_y as i32).div_euclid(16).rem_euclid(bg1_h.max(1) as i32) as usize,
+            ));
+            self.last_bg2_origin = Some((bg2_ox, bg2_oy));
         }
 
         // 6. Upload REAL ROM `small_font.en.2bpp` (`$C4/87C0`, 128 tiles = 2048 bytes) to VRAM_BG3_CHR
@@ -474,7 +520,7 @@ impl FieldState {
         (fade_finished, mode7_finished)
     }
 
-    pub fn render(&self, rom: &Rom, ppu: &mut SPpu, fb: &mut [u8], actors: &[EventActor]) {
+    pub fn render(&mut self, rom: &Rom, ppu: &mut SPpu, fb: &mut [u8], actors: &[EventActor]) {
         ppu.clear_oam();
         ppu.clear_hdma();
 
@@ -508,6 +554,42 @@ impl FieldState {
         } else {
             ppu.bg[1].hofs = self.camera_x as i32 / 2;
             ppu.bg[1].vofs = self.camera_y as i32 / 2;
+        }
+
+        // Stream visible 16x16 metatiles into 32x32 VRAM ring buffers when scroll origin changes (`UpdateBG1`/`UpdateBG2`)
+        if !self.bg1_layout.is_empty() && self.bg1_tileset.len() >= 0x800 {
+            let ox1 = ppu.bg[0].hofs.div_euclid(16).rem_euclid(self.bg1_width_tiles.max(1) as i32) as usize;
+            let oy1 = ppu.bg[0].vofs.div_euclid(16).rem_euclid(self.bg1_height_tiles.max(1) as i32) as usize;
+            if self.last_bg1_origin != Some((ox1, oy1)) {
+                Self::upload_bg_layer_from_rom(
+                    ppu,
+                    VRAM_BG1_MAP,
+                    &self.bg1_layout,
+                    &self.bg1_tileset,
+                    self.bg1_width_tiles,
+                    self.bg1_height_tiles,
+                    ox1,
+                    oy1,
+                );
+                self.last_bg1_origin = Some((ox1, oy1));
+            }
+        }
+        if self.bg2_enabled && !self.bg2_layout.is_empty() && self.bg2_tileset.len() >= 0x800 {
+            let ox2 = ppu.bg[1].hofs.div_euclid(16).rem_euclid(self.bg2_width_tiles.max(1) as i32) as usize;
+            let oy2 = ppu.bg[1].vofs.div_euclid(16).rem_euclid(self.bg2_height_tiles.max(1) as i32) as usize;
+            if self.last_bg2_origin != Some((ox2, oy2)) {
+                Self::upload_bg_layer_from_rom(
+                    ppu,
+                    VRAM_BG2_MAP,
+                    &self.bg2_layout,
+                    &self.bg2_tileset,
+                    self.bg2_width_tiles,
+                    self.bg2_height_tiles,
+                    ox2,
+                    oy2,
+                );
+                self.last_bg2_origin = Some((ox2, oy2));
+            }
         }
 
         ppu.bg[2].map_base = VRAM_BG3_MAP;

@@ -469,14 +469,13 @@ pub const BATTLE_BG_PAL_ADDR: u32 = 0xE7_0150;
 pub const BATTLE_BG_GFX_PTRS_ADDR: u32 = 0xE7_1650;
 pub const BATTLE_BG_TILES_PTRS_ADDR: u32 = 0xE7_1848;
 
-/// Decoded real-ROM FF6 Title Screen & Opening Cutscene assets (`$D8/F000` + `$C2/686C`).
+/// Decoded real-ROM FF6 Title Screen & Opening Cutscene assets (`$D8/F000` + `$C2/686C` + `MapGfx::SEALED_GATE_1`).
+/// Exact port of `LoadTitleGfx` (`src/cutscene/cutscene_main.asm:1225-1390`) and `TitleState_00..03` (`title.asm`).
 #[derive(Debug, Clone)]
 pub struct TitleScreenAssets {
-    /// BG1 4bpp tile graphics (`$7F/33C0`, `0x4200` bytes).
-    pub bg1_gfx: Vec<u8>,
-    /// BG1 tilemap (`$7F/1BC0`, `0x1800` bytes = three 32x32 screens).
-    pub bg1_tilemap: Vec<u8>,
-    /// Full 128-entry BG CGRAM palettes decoded from `CutsceneProg` (`$C2/686C`).
+    /// Complete 64 KiB (32,768 words) VRAM image populated by `LoadTitleGfx` exact `TfrVRAM` transfers.
+    pub vram: Vec<u16>,
+    /// Full 128-entry BG CGRAM palettes decoded from `CutsceneProg` (`$C2/686C`) for `TitleState_03` (logo + flames + clouds).
     pub bg_cgram: [u16; 128],
     /// Song ID played on Title Screen (`PlayTitleSong` immediate in `CutsceneProg`).
     pub title_song: u8,
@@ -489,8 +488,42 @@ impl TitleScreenAssets {
         let gfx_buf = lzss::decompress(rom.hirom_tail(TITLE_OPENING_GFX_ADDR)?)?;
         let cut_buf = lzss::decompress(rom.hirom_tail(CUTSCENE_PROG_ADDR)?)?;
 
-        let bg1_tilemap = gfx_buf.get(0x1BC0..0x33C0).unwrap_or(&[]).to_vec();
-        let bg1_gfx = gfx_buf.get(0x33C0..0x75C0).unwrap_or(&[]).to_vec();
+        let mut vram = vec![0u16; 32768];
+        let tfr_vram = |dst_vram: &mut [u16], src: &[u8], src_off: usize, size_bytes: usize, dst_word: usize, add_const: u16| {
+            let words = size_bytes / 2;
+            for i in 0..words {
+                let o = src_off + i * 2;
+                if o + 1 < src.len() && dst_word + i < dst_vram.len() {
+                    let w = u16::from_le_bytes([src[o], src[o + 1]]);
+                    dst_vram[dst_word + i] = w.wrapping_add(add_const);
+                }
+            }
+        };
+
+        // Exact `LoadTitleGfx` (`LANG_EN`) VRAM transfers (`cutscene_main.asm:1225-1390`):
+        tfr_vram(&mut vram, &gfx_buf, 0x7930, 0x0200, 0x1900, 0x1400); // BG3 flames tilemap (pal 5)
+        tfr_vram(&mut vram, &gfx_buf, 0x7B30, 0x06B0, 0x2000, 0x0000); // BG3 flames 2bpp gfx
+        tfr_vram(&mut vram, &gfx_buf, 0x81E0, 0x0200, 0x1100, 0x0080); // BG2 flames tilemap
+        tfr_vram(&mut vram, &gfx_buf, 0x1BC0, 0x1800, 0x0000, 0x0000); // BG1 intro/clouds tilemap (3 screens)
+        tfr_vram(&mut vram, &gfx_buf, 0x33C0, 0x4200, 0x4000, 0x0000); // BG1 intro 4bpp gfx (tiles $100+)
+
+        // MapGfx::SEALED_GATE_1 (index 0x4B = 75) -> VRAM $3000 (BG1 tiles $000..$0FF)
+        let sg_ptr_addr = MAP_TILE_GFX_PTRS_ADDR + 0x4B * 3;
+        let sg_lo = rom.hirom_u8(sg_ptr_addr)? as u32;
+        let sg_mid = rom.hirom_u8(sg_ptr_addr + 1)? as u32;
+        let sg_hi = rom.hirom_u8(sg_ptr_addr + 2)? as u32;
+        let sg_rel = sg_lo | (sg_mid << 8) | (sg_hi << 16);
+        if let Ok(sg_bytes) = rom.hirom_slice(MAP_GFX_BASE_ADDR + sg_rel, 0x2000) {
+            tfr_vram(&mut vram, sg_bytes, 0, 0x2000, 0x3000, 0x0000);
+        }
+
+        tfr_vram(&mut vram, &gfx_buf, 0x83E0, 0x0800, 0x2800, 0x0000); // BG2 flames 4bpp gfx (tiles $80+)
+        // _7e7a33 clears VRAM $0400..$0800 and $0C00..$1000
+        for w in &mut vram[0x0400..0x0800] { *w = 0; }
+        for w in &mut vram[0x0C00..0x1000] { *w = 0; }
+        tfr_vram(&mut vram, &gfx_buf, 0x8BE0, 0x0200, 0x0500, 0x0777); // BG1 FF6 logo tilemap (screen 1, pal 1)
+        tfr_vram(&mut vram, &gfx_buf, 0x8DE0, 0x1110, 0x6770, 0x0000); // BG1 FF6 logo 4bpp gfx (tiles $377+)
+        tfr_vram(&mut vram, &gfx_buf, 0x9EF0, 0x0FB8, 0x7000, 0x0000); // OBJ title sprites
 
         let mut bg_cgram = [0u16; 128];
         let load_pal = |dst: &mut [u16; 128], pal_idx: usize, cut_offset: usize| {
@@ -500,12 +533,13 @@ impl TitleScreenAssets {
                 }
             }
         };
-        // Exact TitleState_00 palette assignments (`src/cutscene/title.asm:275-326`)
-        load_pal(&mut bg_cgram, 1, 0x2BC3); // _7e7bc3
+        // Exact TitleState_00..03 palette assignments (`src/cutscene/title.asm:275-415`)
+        load_pal(&mut bg_cgram, 0, 0x2B83); // FlamesPal (BG2 flames + backdrop $1063)
+        load_pal(&mut bg_cgram, 1, 0x2BA3); // _7e7ba3 (BG1 logo + BG3 flames pal 5)
         load_pal(&mut bg_cgram, 2, 0x2C23); // _7e7c23 (lower clouds)
         load_pal(&mut bg_cgram, 3, 0x2C23); // _7e7c23
         load_pal(&mut bg_cgram, 5, 0x2BE3); // _7e7be3 (upper clouds)
-        load_pal(&mut bg_cgram, 6, 0x2C03); // _7e7c03 (logo/clouds)
+        load_pal(&mut bg_cgram, 6, 0x2C03); // _7e7c03 (clouds)
         load_pal(&mut bg_cgram, 7, 0x2C43); // TownPal1
 
         // Read PlaySong immediates (`A9 <song> 8F 01 13 00`) directly from CutsceneProg
@@ -513,8 +547,7 @@ impl TitleScreenAssets {
         let march_song = cut_buf.get(0x0826).copied().unwrap_or(0x04);
 
         Ok(Self {
-            bg1_gfx,
-            bg1_tilemap,
+            vram,
             bg_cgram,
             title_song,
             march_song,
@@ -533,11 +566,17 @@ pub struct BattleBgAssets {
 }
 
 impl BattleBgAssets {
+    /// Exact port of `LoadBattleBG` + `TfrBattleBGGfx` (`src/btlgfx/battle_bg.asm:40-65, 170-250`):
+    /// - `gfx_0` -> VRAM `$1000` (offset `0x0000` relative to `BG1 chr_base = $1000`)
+    /// - `gfx_1` -> VRAM `$1800` (offset `0x1000` bytes)
+    /// - `gfx_2` -> VRAM `$4800` (offset `0x7000` bytes)
+    /// - `tiles_0` -> VRAM `$6000` (`BattleBGTilesPtrs`, `$E7/1848`)
+    /// - `pal_id` -> `BattleBGPal` (`$E7/0150`, CGRAM palettes 5, 6, 7)
     pub fn decode(rom: &Rom, bg_id: u8) -> Result<Self> {
         let prop = rom.hirom_slice(BATTLE_BG_PROP_ADDR + (bg_id as u32) * 6, 6)?;
         let gfx_ids = [prop[0], prop[1], prop[2]];
         let tilemap_id = prop[3];
-        let pal_id = prop[5];
+        let pal_id = prop[5] & 0x7F;
 
         // 3 palettes * 32 bytes = 96 bytes at BattleBGPal ($E7/0150)
         let mut palettes = [0u16; 48];
@@ -547,22 +586,30 @@ impl BattleBgAssets {
             }
         }
 
-        // Decompress up to 3 4bpp graphics chunks into a 0x6000-byte tile bank
-        let mut vram_gfx = vec![0u8; 0x6000];
-        let dest_offsets = [0x0000usize, 0x1000usize, 0x3000usize];
+        // 0x9000 bytes spanning VRAM words $1000..$5800 (exact LoadBattleBG layout)
+        let mut vram_gfx = vec![0u8; 0x9000];
+        let dest_offsets = [0x0000usize, 0x1000usize, 0x7000usize];
         for (slot, &gid) in gfx_ids.iter().enumerate() {
             if gid == 0xFF {
                 continue;
             }
-            if let Ok(pb) = rom.hirom_slice(BATTLE_BG_GFX_PTRS_ADDR + (gid as u32) * 3, 3) {
-                let raw = (pb[0] as u32) | ((pb[1] as u32) << 8) | ((pb[2] as u32) << 16);
-                let hirom = if raw >= 0xC0_0000 { raw } else { 0xC0_0000 + raw };
-                if let Ok(tail) = rom.hirom_tail(hirom) {
-                    if let Ok(dec) = lzss::decompress(tail) {
-                        let dst = dest_offsets[slot];
-                        let len = dec.len().min(vram_gfx.len().saturating_sub(dst));
-                        vram_gfx[dst..dst + len].copy_from_slice(&dec[..len]);
-                    }
+            let idx = (gid & 0x7F) as u32;
+            let mut size = if (gid & 0x80) != 0 { 0x2000usize } else { 0x1000usize };
+            if slot == 2 {
+                size = size.saturating_sub(0x20);
+            }
+            if let Ok(pb) = rom.hirom_slice(BATTLE_BG_GFX_PTRS_ADDR + idx * 3, 3) {
+                let hirom = (pb[0] as u32) | ((pb[1] as u32) << 8) | ((pb[2] as u32) << 16);
+                let bank = pb[2];
+                let decoded = if bank < 0xE7 {
+                    rom.hirom_slice(hirom, 0x2000).ok().map(|s| s.to_vec())
+                } else {
+                    rom.hirom_tail(hirom).ok().and_then(|t| lzss::decompress(t).ok())
+                };
+                if let Some(dec) = decoded {
+                    let dst = dest_offsets[slot];
+                    let len = dec.len().min(size).min(vram_gfx.len().saturating_sub(dst));
+                    vram_gfx[dst..dst + len].copy_from_slice(&dec[..len]);
                 }
             }
         }

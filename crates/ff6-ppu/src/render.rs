@@ -265,6 +265,16 @@ impl SPpu {
         }
     }
 
+    #[inline]
+    fn cgram_rgba(&self, idx: u8, hdma: &ScanlineHdma) -> [u8; 4] {
+        let color = if let Some((hi, hc)) = hdma.cgram_write {
+            if hi == idx { hc } else { self.cgram[idx as usize] }
+        } else {
+            self.cgram[idx as usize]
+        };
+        bgr555_to_rgba(color)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_pixel(
         &self,
@@ -284,15 +294,15 @@ impl SPpu {
                 (0, 0)
             };
             if obj_c != 0 && obj_p >= 2 {
-                return (bgr555_to_rgba(self.cgram[obj_c as usize]), LAYER_OBJ);
+                return (self.cgram_rgba(obj_c, hdma), LAYER_OBJ);
             }
             if (layer_mask & LAYER_BG1) != 0 {
                 if let Some(c) = self.sample_mode7_pixel(x, y, m7) {
-                    return (bgr555_to_rgba(self.cgram[c as usize]), LAYER_BG1);
+                    return (self.cgram_rgba(c, hdma), LAYER_BG1);
                 }
             }
             if obj_c != 0 {
-                return (bgr555_to_rgba(self.cgram[obj_c as usize]), LAYER_OBJ);
+                return (self.cgram_rgba(obj_c, hdma), LAYER_OBJ);
             }
             return (backdrop, 0x20);
         }
@@ -323,50 +333,50 @@ impl SPpu {
         // 1. BG3 prio 1 (when bg3_top_priority is set)
         if self.bg3_top_priority {
             if let Some((c, true)) = bg3 {
-                return (bgr555_to_rgba(self.cgram[c as usize]), LAYER_BG3);
+                return (self.cgram_rgba(c, hdma), LAYER_BG3);
             }
         }
         // 2. OBJ prio 3
         if obj_c != 0 && obj_p == 3 {
-            return (bgr555_to_rgba(self.cgram[obj_c as usize]), LAYER_OBJ);
+            return (self.cgram_rgba(obj_c, hdma), LAYER_OBJ);
         }
         // 3. BG1 prio 1
         if let Some((c, true)) = bg1 {
-            return (bgr555_to_rgba(self.cgram[c as usize]), LAYER_BG1);
+            return (self.cgram_rgba(c, hdma), LAYER_BG1);
         }
         // 4. BG2 prio 1
         if let Some((c, true)) = bg2 {
-            return (bgr555_to_rgba(self.cgram[c as usize]), LAYER_BG2);
+            return (self.cgram_rgba(c, hdma), LAYER_BG2);
         }
         // 5. OBJ prio 2
         if obj_c != 0 && obj_p == 2 {
-            return (bgr555_to_rgba(self.cgram[obj_c as usize]), LAYER_OBJ);
+            return (self.cgram_rgba(obj_c, hdma), LAYER_OBJ);
         }
         // 6. BG1 prio 0
         if let Some((c, false)) = bg1 {
-            return (bgr555_to_rgba(self.cgram[c as usize]), LAYER_BG1);
+            return (self.cgram_rgba(c, hdma), LAYER_BG1);
         }
         // 7. BG2 prio 0
         if let Some((c, false)) = bg2 {
-            return (bgr555_to_rgba(self.cgram[c as usize]), LAYER_BG2);
+            return (self.cgram_rgba(c, hdma), LAYER_BG2);
         }
         // 8. OBJ prio 1
         if obj_c != 0 && obj_p == 1 {
-            return (bgr555_to_rgba(self.cgram[obj_c as usize]), LAYER_OBJ);
+            return (self.cgram_rgba(obj_c, hdma), LAYER_OBJ);
         }
         // 9. BG3 prio 1 (when !bg3_top_priority)
         if !self.bg3_top_priority {
             if let Some((c, true)) = bg3 {
-                return (bgr555_to_rgba(self.cgram[c as usize]), LAYER_BG3);
+                return (self.cgram_rgba(c, hdma), LAYER_BG3);
             }
         }
         // 10. BG3 prio 0
         if let Some((c, false)) = bg3 {
-            return (bgr555_to_rgba(self.cgram[c as usize]), LAYER_BG3);
+            return (self.cgram_rgba(c, hdma), LAYER_BG3);
         }
         // 11. OBJ prio 0
         if obj_c != 0 {
-            return (bgr555_to_rgba(self.cgram[obj_c as usize]), LAYER_OBJ);
+            return (self.cgram_rgba(obj_c, hdma), LAYER_OBJ);
         }
         // 12. Backdrop (color 0)
         (backdrop, 0x20)

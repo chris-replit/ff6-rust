@@ -504,17 +504,27 @@ impl EventVm {
                     self.waiting_for_battle = true;
                     break;
                 }
-                // $59: Fade out to black
+                // $59: Fade in from black (`EventCmd_59`: $4a = speed, bit 7 clear = fade in)
                 0x59 => {
+                    let speed = self.read_u8(rom, self.pc + 1).max(1);
+                    self.pc += 2;
+                    effects.push(VmEffect::SetFade { target: 15, speed });
+                }
+                // $5A: Fade out to black (`EventCmd_5a`: $4a = speed | $80, bit 7 set = fade out)
+                0x5A => {
                     let speed = self.read_u8(rom, self.pc + 1).max(1);
                     self.pc += 2;
                     effects.push(VmEffect::SetFade { target: 0, speed });
                 }
-                // $5A: Fade in from black
-                0x5A => {
-                    let speed = self.read_u8(rom, self.pc + 1).max(1);
-                    self.pc += 2;
-                    effects.push(VmEffect::SetFade { target: 15, speed });
+                // $96: Fast fade in (`EventCmd_96`: $4a = $10)
+                0x96 => {
+                    self.pc += 1;
+                    effects.push(VmEffect::SetFade { target: 15, speed: 16 });
+                }
+                // $97: Fast fade out (`EventCmd_97`: $4a = $90)
+                0x97 => {
+                    self.pc += 1;
+                    effects.push(VmEffect::SetFade { target: 0, speed: 16 });
                 }
                 // $5C: Wait for fade to complete
                 0x5C => {

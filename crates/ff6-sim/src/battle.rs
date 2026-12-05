@@ -619,10 +619,12 @@ impl BattleState {
     }
 
     /// Upload real ROM `BattleBGProp` (`$E7/0000`), `BattleBGPal` (`$E7/0150`), `BattleBGGfxPtrs` (`$E7/1650`),
-    /// and `BattleBGTilesPtrs` (`$E7/1848`) into `SPpu` VRAM & CGRAM.
-    pub fn upload_battle_bg(&self, rom: &Rom, ppu: &mut SPpu, bg_id: u8) {
+    /// `BattleBGTilesPtrs` (`$E7/1848`), and `WindowPal` (`$ED/1C00`) into `SPpu` VRAM & CGRAM.
+    pub fn upload_battle_bg(&mut self, rom: &Rom, ppu: &mut SPpu, bg_id: u8) {
+        const VRAM_BATTLE_BG1_CHR: u16 = 0x1000;
+        const VRAM_BATTLE_BG3_CHR: u16 = 0x5800;
         if let Ok(bg) = BattleBgAssets::decode(rom, bg_id) {
-            ppu.upload_vram_bytes(crate::field::VRAM_BG12_CHR, &bg.vram_gfx);
+            ppu.upload_vram_bytes(VRAM_BATTLE_BG1_CHR, &bg.vram_gfx);
             let map_base = crate::field::VRAM_BG1_MAP as usize;
             for (i, &entry) in bg.tilemap.iter().enumerate().take(1024) {
                 ppu.vram[map_base + i] = entry;
@@ -631,11 +633,31 @@ impl BattleState {
             for (i, &c) in bg.palettes.iter().enumerate().take(48) {
                 ppu.cgram[80 + i] = c;
             }
-            ppu.cgram[0] = bg.palettes[0];
+            ppu.cgram[0] = 0x0000;
+            // Upload small_font.en.2bpp to VRAM $5800 (non-overlapping with $1000..$5800 battle BG1 CHR)
+            if let Ok(font_bytes) = rom.hirom_slice(ff6_rom::codec::text::SMALL_FONT_EN_GFX_ADDR, 0x0800) {
+                ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR, font_bytes);
+            }
+            // Solid 2bpp tile 0x7F (color index 1) for the BG3 battle menu window background
+            let solid_word = (VRAM_BATTLE_BG3_CHR as usize) + 0x7F * 8;
+            for r in 0..8 {
+                ppu.vram[solid_word + r] = 0x00FF;
+            }
+            // Read default FF6 WindowPal[0] directly from ROM ($ED/1C00)
+            if let Ok(wpal) = rom.hirom_slice(0xED_1C00, 32) {
+                let c_top = u16::from_le_bytes([wpal[12], wpal[13]]); // WindowPal[0][6]: top blue
+                let c_border = u16::from_le_bytes([wpal[2], wpal[3]]); // WindowPal[0][1]: border silver
+                ppu.cgram[1] = c_top;
+                ppu.cgram[2] = c_border;
+                ppu.cgram[3] = 0x7FFF;
+            }
         }
     }
 
     pub fn render(&self, ppu: &mut SPpu, fb: &mut [u8]) {
+        const VRAM_BATTLE_BG1_CHR: u16 = 0x1000;
+        const VRAM_BATTLE_BG3_CHR: u16 = 0x5800;
+        const VRAM_BATTLE_OBJ_CHR: u16 = 0x6800;
         ppu.clear_oam();
         ppu.clear_hdma();
         clear_bg3(ppu);
@@ -645,12 +667,49 @@ impl BattleState {
         ppu.tm = LAYER_BG1 | LAYER_BG3 | LAYER_OBJ;
         ppu.brightness = 15;
         ppu.bg[0].map_base = crate::field::VRAM_BG1_MAP;
-        ppu.bg[0].chr_base = crate::field::VRAM_BG12_CHR;
+        ppu.bg[0].chr_base = VRAM_BATTLE_BG1_CHR;
         ppu.bg[0].hofs = 0;
         ppu.bg[0].vofs = 0;
-        ppu.obj_chr_base = VRAM_OBJ_CHR;
+        ppu.obj_chr_base = VRAM_BATTLE_OBJ_CHR;
         ppu.bg[2].map_base = VRAM_BG3_MAP;
-        ppu.bg[2].chr_base = VRAM_BG3_CHR;
+        ppu.bg[2].chr_base = VRAM_BATTLE_BG3_CHR;
+        ppu.bg[2].hofs = 0;
+        ppu.bg[2].vofs = 0;
+
+        // Exact SNES FF6 battle 8px top/bottom letterbox blanking (scanlines 0..8 and 216..224)
+        for y in 0..8 {
+            ppu.hdma[y].brightness = Some(0);
+        }
+        for y in 216..224 {
+            ppu.hdma[y].brightness = Some(0);
+        }
+
+        // Exact SNES FF6 battle window HDMA blue gradient (scanlines 152..216) derived from WindowPal[0]
+        let top_c = ppu.cgram[1];
+        let border_c = ppu.cgram[2];
+        let r0 = (top_c & 31) as i32;
+        let g0 = ((top_c >> 5) & 31) as i32;
+        let b0 = ((top_c >> 10) & 31) as i32;
+        for y in 152..216usize {
+            let color = if y < 155 {
+                border_c
+            } else {
+                let t = (y - 155) as i32; // 0..60
+                let r = (r0 * (60 - t) / 60).clamp(0, 31) as u16;
+                let g = (g0 * (60 - t) / 60).clamp(0, 31) as u16;
+                let b = (b0 * (60 - t * 3 / 4) / 60).clamp(4, 31) as u16;
+                r | (g << 5) | (b << 10)
+            };
+            ppu.hdma[y].cgram_write = Some((1, color));
+        }
+
+        // Fill BG3 bottom battle menu window (tile rows 19..27 = scanlines 152..215)
+        let bg3_base = VRAM_BG3_MAP as usize;
+        for ty in 19..27usize {
+            for tx in 0..32usize {
+                ppu.vram[bg3_base + ty * 32 + tx] = 0x207F; // tile 0x7F, pal 0, high prio
+            }
+        }
 
         let mut oam_i = 0usize;
         for e in &self.enemies {

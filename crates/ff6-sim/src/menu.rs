@@ -184,6 +184,14 @@ impl MenuState {
         ppu.brightness = 15;
         ppu.bg[2].map_base = VRAM_BG3_MAP;
         ppu.bg[2].chr_base = VRAM_BG3_CHR;
+        ppu.bg[2].hofs = 0;
+        ppu.bg[2].vofs = 0;
+        if let Ok(wpal) = rom.hirom_slice(0xED_1C00, 32) {
+            ppu.cgram[0] = u16::from_le_bytes([wpal[12], wpal[13]]);
+            ppu.cgram[1] = u16::from_le_bytes([wpal[10], wpal[11]]);
+            ppu.cgram[2] = u16::from_le_bytes([wpal[2], wpal[3]]);
+            ppu.cgram[3] = 0x7FFF;
+        }
 
         match self.screen {
             MenuScreen::Main => {
