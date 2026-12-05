@@ -325,6 +325,9 @@ impl Ff6Engine {
     }
 
     fn tick_field(&mut self) {
+        if self.field.mode7_march.active && self.input.just_pressed_start() {
+            self.field.request_skip_mode7_march();
+        }
         let (fade_done, mode7_done) = self.field.tick();
         if fade_done || (self.event_vm.waiting_for_fade && self.field.fade_level == self.field.fade_target) {
             self.event_vm.on_fade_complete();

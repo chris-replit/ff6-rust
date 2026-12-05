@@ -117,6 +117,16 @@ fn verify_battle_tables_against_vanilla_rom() {
     assert_eq!(bforms.len(), 576);
     let _ = read_battle_music_table(&rom).unwrap();
 
+    // ROM DTE table ($C0/DFA0, 128 pairs) & Mode 7 OpeningMarchAssets (CutsceneProg)
+    let dte = ff6_rom::codec::text::decode_dte_table(&rom).unwrap();
+    assert_eq!(dte[0], [0x3E, 0x7F]); // "e "
+    assert_eq!(dte[3], [0x4D, 0x41]); // "th"
+    assert_eq!(ff6_rom::codec::text::decode_dialog_en(&rom, &[0x83, 0x80, 0x00]), "the ");
+    let march = ff6_rom::field::OpeningMarchAssets::decode(&rom).unwrap();
+    assert_eq!(march.intro_frames, 202);
+    assert_eq!(march.march_frames, 3300);
+    assert!(march.cgram[0x11] != 0 && march.cgram[0x81] != 0);
+
     // CharProp: 64 entries
     let chars = CharProp::decode_all(&rom).unwrap();
     assert_eq!(chars.len(), 64);

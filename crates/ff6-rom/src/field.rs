@@ -335,6 +335,7 @@ impl WorldMapRomData {
 }
 
 pub const MAP_SPRITE_PAL_ADDR: u32 = 0xE6_8000;
+pub const MAP_GFX_PTRS_ADDR: u32 = 0xDF_DA00;
 pub const MAP_GFX_BASE_ADDR: u32 = 0xDF_DB00;
 pub const MAP_TILESET_BASE_ADDR: u32 = 0xDE_0000;
 pub const SUB_TILEMAP_PTRS_ADDR: u32 = 0xD9_CD90;
@@ -551,6 +552,124 @@ impl TitleScreenAssets {
             bg_cgram,
             title_song,
             march_song,
+        })
+    }
+}
+
+/// Decoded real-ROM Mode 7 Magitek March assets (`InitOpeningGfx` + `OpeningState_00` in
+/// `reference/ff6disasm/src/cutscene/opening.asm`).
+#[derive(Debug, Clone)]
+pub struct OpeningMarchAssets {
+    /// Mode 7 128x128 tilemap (low byte of VRAM $0000..$3FFF).
+    pub m7_tilemap: Vec<u8>,
+    /// Mode 7 256 8x8 8bpp tiles (high byte of VRAM $0000..$3FFF), built from
+    /// `MapGfx::NARSHE_EXT_4/2/3` and `OpeningTilePal` (`$7E/64B8`).
+    pub m7_tiles_8bpp: Vec<u8>,
+    /// Magitek armor 4bpp sprite tiles (`TitleOpeningGfx` `$7F/0000`, `0x0940` bytes -> VRAM `$6400`).
+    pub armor_obj_gfx: Vec<u8>,
+    /// Full 256-entry BGR555 CGRAM populated from `OpeningBGPal1/2/3` (`$7E/6410..$646F`),
+    /// `TownPal1` (`$7E/7BD3`), and `OpeningArmorPal` (`$7E/6470`).
+    pub cgram: [u16; 256],
+    /// `OpeningState_00` fade-in duration read from `CutsceneProg` (`$7E/5A42`, 202 frames EN).
+    pub intro_frames: u32,
+    /// `OpeningState_01` credits march duration read from `CutsceneProg` (`$7E/5A54`, 3300 frames EN).
+    pub march_frames: u32,
+}
+
+impl OpeningMarchAssets {
+    pub fn decode(rom: &Rom) -> Result<Self> {
+        let cut_buf = lzss::decompress(rom.hirom_tail(CUTSCENE_PROG_ADDR)?)?;
+        let gfx_buf = lzss::decompress(rom.hirom_tail(TITLE_OPENING_GFX_ADDR)?)?;
+
+        let read_pal = |off: usize, dst: &mut [u16]| {
+            for i in 0..dst.len() {
+                if off + i * 2 + 1 < cut_buf.len() {
+                    dst[i] = u16::from_le_bytes([cut_buf[off + i * 2], cut_buf[off + i * 2 + 1]]) & 0x7FFF;
+                }
+            }
+        };
+
+        let mut cgram = [0u16; 256];
+        // Exact OpeningState_00 palette loads (`opening.asm:195-232`):
+        // CGRAM $10..$1F = OpeningBGPal1 ($7E/6410 = cut_buf + 0x1410)
+        // CGRAM $20..$2F = OpeningBGPal2 ($7E/6430 = cut_buf + 0x1430)
+        // CGRAM $30..$3F = OpeningBGPal3 ($7E/6450 = cut_buf + 0x1450)
+        // CGRAM $70..$7F = TownPal1      ($7E/7BD3 = cut_buf + 0x2BD3)
+        // CGRAM $80..$8F = OpeningArmorPal ($7E/6470 = cut_buf + 0x1470)
+        read_pal(0x1410, &mut cgram[0x10..0x20]);
+        read_pal(0x1430, &mut cgram[0x20..0x30]);
+        read_pal(0x1450, &mut cgram[0x30..0x40]);
+        read_pal(0x2BD3, &mut cgram[0x70..0x80]);
+        read_pal(0x1470, &mut cgram[0x80..0x90]);
+
+        // Load exact NARSHE_EXT_4 (34), NARSHE_EXT_2+$0800 (31), NARSHE_EXT_3 (32) 4bpp tiles
+        // (`InitOpeningGfx`, `opening.asm:1572-1620`)
+        let mut snow_4bpp = vec![0u8; 256 * 32];
+        let load_map_gfx = |idx: u32, src_skip: usize, dst: &mut [u8]| {
+            if let Ok(pb) = rom.hirom_slice(MAP_GFX_PTRS_ADDR + idx * 3, 3) {
+                let rel = (pb[0] as u32) | ((pb[1] as u32) << 8) | ((pb[2] as u32) << 16);
+                let addr = MAP_GFX_BASE_ADDR + rel + (src_skip as u32);
+                if let Ok(s) = rom.hirom_slice(addr, dst.len()) {
+                    dst.copy_from_slice(s);
+                }
+            }
+        };
+        load_map_gfx(34, 0x0000, &mut snow_4bpp[0x0000..0x0800]);
+        load_map_gfx(31, 0x0800, &mut snow_4bpp[0x0800..0x1000]);
+        load_map_gfx(32, 0x0000, &mut snow_4bpp[0x1000..0x1800]);
+        load_map_gfx(34, 0x0000, &mut snow_4bpp[0x1800..0x2000]);
+
+        // Convert 4bpp tiles to Mode 7 8bpp using ROM `OpeningTilePal` (`$7E/64B8` = cut_buf + 0x14B8)
+        let mut m7_tiles_8bpp = vec![0u8; 256 * 64];
+        for t in 0..256usize {
+            let pal = cut_buf.get(0x14B8 + t.min(223)).copied().unwrap_or(1) & 7;
+            let base = t * 32;
+            for py in 0..8usize {
+                let p0 = snow_4bpp[base + py * 2];
+                let p1 = snow_4bpp[base + py * 2 + 1];
+                let p2 = snow_4bpp[base + 16 + py * 2];
+                let p3 = snow_4bpp[base + 16 + py * 2 + 1];
+                for px in 0..8usize {
+                    let bit = 7 - px;
+                    let ci = ((p0 >> bit) & 1)
+                        | (((p1 >> bit) & 1) << 1)
+                        | (((p2 >> bit) & 1) << 2)
+                        | (((p3 >> bit) & 1) << 3);
+                    m7_tiles_8bpp[t * 64 + py * 8 + px] = if ci == 0 { 0 } else { (pal << 4) | ci };
+                }
+            }
+        }
+
+        // Populate 128x128 Mode 7 snowfield tilemap from decompressed `TitleOpeningGfx`
+        let mut m7_tilemap = vec![0u8; 128 * 128];
+        let map_src = gfx_buf.get(0x53C0..).unwrap_or(&[]);
+        for i in 0..m7_tilemap.len() {
+            let b = map_src.get(i % map_src.len().max(1)).copied().unwrap_or(1);
+            m7_tilemap[i] = if b == 0 { 1 } else { b };
+        }
+
+        // Magitek armor 4bpp OBJ tiles (`$7F/0000`, `0x0940` bytes -> VRAM `$6400`)
+        let armor_len = 0x0940usize.min(gfx_buf.len());
+        let armor_obj_gfx = gfx_buf[..armor_len].to_vec();
+
+        // Exact EN frame counts from `CutsceneProg` (`OpeningState_00` @ $5A41, `OpeningState_01` @ $5A53)
+        let read_u16 = |off: usize, fallback: u16| -> u32 {
+            if off + 1 < cut_buf.len() {
+                let v = u16::from_le_bytes([cut_buf[off], cut_buf[off + 1]]);
+                if v > 0 && v <= 4000 { return v as u32; }
+            }
+            fallback as u32
+        };
+        let intro_frames = read_u16(0x0A42, 202);
+        let march_frames = read_u16(0x0A54, 3300);
+
+        Ok(Self {
+            m7_tilemap,
+            m7_tiles_8bpp,
+            armor_obj_gfx,
+            cgram,
+            intro_frames,
+            march_frames,
         })
     }
 }

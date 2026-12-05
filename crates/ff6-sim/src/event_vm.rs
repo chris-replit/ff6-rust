@@ -795,5 +795,5 @@ pub fn decode_dialog(rom: &Rom, dialog_id: u16) -> String {
         return String::new();
     };
     let end = raw.iter().position(|&b| b == 0x00).unwrap_or(raw.len());
-    ff6_rom::codec::text::decode_dialog_en(&raw[..end])
+    ff6_rom::codec::text::decode_dialog_en(rom, &raw[..end])
 }

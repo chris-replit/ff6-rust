@@ -7,20 +7,20 @@ pub const SMALL_FONT_GFX_ADDR: u32 = 0xC4_7FC0;
 /// English small font 2bpp tiles start at tile 0x80 (`$C4/87C0`, 128 tiles = 2048 bytes).
 pub const SMALL_FONT_EN_GFX_ADDR: u32 = 0xC4_87C0;
 pub const SMALL_FONT_GFX_LEN: usize = 0x1000; // $C4/7FC0-$C4/8FBF = 256 2bpp tiles (4096 bytes)
+/// ROM English DTE (Dual Tile Encoding) table (`DTETbl` in `src/text/dlg.asm`, 128 x 2 bytes = 256 bytes).
+pub const DTE_TABLE_ADDR: u32 = 0xC0_DFA0;
 
-/// Verified English DTE (Dual Tile Encoding) table for bytes `0x80..=0xFF` (`tools/char_table/dte.json`).
-pub const DTE_TABLE: [&str; 128] = [
-    "e ", " t", ": ", "th", "t ", "he", "s ", "er", " a", "re", "in", "ou", "d ", " w", " s", "an",
-    "o ", " h", " o", "r ", "n ", "at", "to", " i", ", ", "ve", "ng", "ha", " m", "Th", "st", "on",
-    "yo", " b", "me", "y ", "en", "it", "ar", "ll", "ea", "I ", "ed", " f", " y", "hi", "is", "es",
-    "or", "l ", " c", "ne", "'s", "nd", "le", "se", " I", "a ", "te", " l", "pe", "as", "ur", "u ",
-    "al", " p", "g ", "om", " d", "f ", " g", "ow", "rs", "be", "ro", "us", "ri", "wa", "we", "Wh",
-    "et", " r", "nt", "m ", "ma", "I'", "li", "ho", "of", "Yo", "h ", " n", "ee", "de", "so", "gh",
-    "ca", "ra", "n'", "ta", "ut", "el", "! ", "fo", "ti", "We", "lo", "e!", "ld", "no", "ac", "ce",
-    "k ", " u", "oo", "ke", "ay", "w ", "!!", "ag", "il", "ly", "co", ". ", "ch", "go", "ge", "e…",
-];
+/// Decode the 128-entry DTE byte-pair table directly from ROM `$C0/DFA0` (`DTETbl`).
+pub fn decode_dte_table(rom: &Rom) -> Result<[[u8; 2]; 128]> {
+    let raw = rom.hirom_slice(DTE_TABLE_ADDR, 256)?;
+    let mut table = [[0u8; 2]; 128];
+    for i in 0..128 {
+        table[i] = [raw[i * 2], raw[i * 2 + 1]];
+    }
+    Ok(table)
+}
 
-/// Verified English dialog single-byte table for bytes `0x20..=0x7F` (`tools/char_table/dialog_en.json`).
+/// Verified English dialog single-byte glyph encoding (`0x20..=0x7F` font tile indices).
 pub const DIALOG_EN_TABLE: [&str; 96] = [
     "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
     "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "a", "b", "c", "d", "e", "f",
@@ -36,8 +36,9 @@ const CHAR_NAME_ESCAPES: [&str; 14] = [
     "{strago}", "{relm}", "{setzer}", "{mog}", "{gau}", "{gogo}", "{umaro}",
 ];
 
-/// Decode a null-terminated DTE-encoded English dialog byte sequence into readable text with control escapes.
-pub fn decode_dialog_en(bytes: &[u8]) -> String {
+/// Decode a null-terminated DTE-encoded English dialog byte sequence using ROM `DTETbl` (`$C0/DFA0`).
+pub fn decode_dialog_en(rom: &Rom, bytes: &[u8]) -> String {
+    let dte_raw = rom.hirom_slice(DTE_TABLE_ADDR, 256).ok();
     let mut out = String::new();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -74,7 +75,16 @@ pub fn decode_dialog_en(bytes: &[u8]) -> String {
             }
             0x17..=0x1F => out.push_str(&format!("{{ctrl:{b:02X}}}")),
             0x20..=0x7F => out.push_str(DIALOG_EN_TABLE[(b - 0x20) as usize]),
-            0x80..=0xFF => out.push_str(DTE_TABLE[(b - 0x80) as usize]),
+            0x80..=0xFF => {
+                if let Some(tbl) = dte_raw {
+                    let idx = ((b - 0x80) as usize) * 2;
+                    for &ch in &[tbl[idx], tbl[idx + 1]] {
+                        if (0x20..=0x7F).contains(&ch) {
+                            out.push_str(DIALOG_EN_TABLE[(ch - 0x20) as usize]);
+                        }
+                    }
+                }
+            }
         }
     }
     out

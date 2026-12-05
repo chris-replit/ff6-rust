@@ -13,7 +13,7 @@ use ff6_rom::{
     },
     field::{
         decode_map_event_triggers, DecodedMapAssets, MapEventTrigger, MapParallax, MapProp,
-        WorldMapRomData,
+        OpeningMarchAssets, WorldMapRomData,
     },
     Rom,
 };
@@ -47,13 +47,20 @@ pub struct DialogWindow {
 }
 
 /// Mode 7 Magitek March cutscene state.
+/// Exact port of `OpeningLoop` (`reference/ff6disasm/src/cutscene/opening.asm`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mode7MarchState {
     pub active: bool,
     pub frame: u32,
-    pub total_frames: u32,
-    pub scroll_y: f32,
+    pub intro_frames: u32,
+    pub march_frames: u32,
+    pub fade_out_remaining: u8,
+    pub m7_center_x: i16,
+    pub m7_center_y: i16,
+    pub scroll_y: i16,
     pub horizon_y: usize,
+    /// Exact Magitek Armor Y coordinates (`$3C`, `$3D`, `$3E` in `opening.asm:175-186`).
+    pub armor_y: [i16; 3],
 }
 
 impl Default for Mode7MarchState {
@@ -61,9 +68,14 @@ impl Default for Mode7MarchState {
         Self {
             active: false,
             frame: 0,
-            total_frames: 240,
-            scroll_y: 0.0,
-            horizon_y: 64,
+            intro_frames: 0,
+            march_frames: 0,
+            fade_out_remaining: 0,
+            m7_center_x: 0x0100,
+            m7_center_y: 0x0080,
+            scroll_y: 0,
+            horizon_y: 80,
+            armor_y: [0xC0, 0x80, 0x90],
         }
     }
 }
@@ -321,20 +333,38 @@ impl FieldState {
     }
 
     /// Start the Mode 7 Magitek March using real ROM World of Balance Mode 7 tiles, tilemap, and palette.
+    /// Exact port of `InitOpening` + `InitOpeningGfx` + `InitOpeningMode7Vars` (`opening.asm:46, 676, 1570`).
     pub fn start_mode7_march(&mut self, rom: &Rom, ppu: &mut SPpu) {
-        self.mode7_march.active = true;
-        self.mode7_march.frame = 0;
-        self.mode7_march.scroll_y = 0.0;
-        if let Ok(wob) = WorldMapRomData::decode_wob(rom) {
-            for (i, &c) in wob.palette_bgr555.iter().enumerate().take(128) {
-                ppu.cgram[i] = c;
+        if let Ok(assets) = OpeningMarchAssets::decode(rom) {
+            self.mode7_march = Mode7MarchState {
+                active: true,
+                frame: 0,
+                intro_frames: assets.intro_frames,
+                march_frames: assets.march_frames,
+                fade_out_remaining: 0,
+                m7_center_x: 0x0100, // InitOpeningMode7Vars: $3f = $0100
+                m7_center_y: 0x0080, // InitOpeningMode7Vars: $41 = $0080
+                scroll_y: 0,         // InitOpeningMode7Vars: $27 = $0000
+                horizon_y: 80,       // OpeningHDMA sky/ground split
+                armor_y: [0xC0, 0x80, 0x90], // OpeningState_00: $3c=$c0, $3d=$80, $3e=$90
+            };
+            // Upload exact ROM OpeningBGPal1/2/3, TownPal1, OpeningArmorPal into CGRAM
+            ppu.cgram.copy_from_slice(&assets.cgram);
+            // Upload exact Mode 7 tilemap (low byte) & 8bpp Narshe snow tiles (high byte) to VRAM $0000..$3FFF
+            for i in 0..(128 * 128) {
+                let lo = assets.m7_tilemap[i] as u16;
+                let hi = assets.m7_tiles_8bpp[i] as u16;
+                ppu.vram[i] = lo | (hi << 8);
             }
-            for (i, &tile_id) in wob.tilemap.iter().enumerate().take(128 * 128) {
-                ppu.vram[i] = (ppu.vram[i] & 0xFF00) | (tile_id as u16);
-            }
-            for (i, &px_byte) in wob.tiles_gfx.iter().enumerate().take(128 * 128) {
-                ppu.vram[i] = (ppu.vram[i] & 0x00FF) | ((px_byte as u16) << 8);
-            }
+            // Upload exact Magitek Armor 4bpp OBJ tiles ($7F/0000 -> VRAM $6400, `LoadOpeningGfx`)
+            ppu.upload_vram_bytes(0x6400, &assets.armor_obj_gfx);
+        }
+    }
+
+    /// Exact port of `OpeningLoop` Start-button exit (`opening.asm:116-127`, 15-frame fade-out `_7e55a0`).
+    pub fn request_skip_mode7_march(&mut self) {
+        if self.mode7_march.active && self.mode7_march.fade_out_remaining == 0 {
+            self.mode7_march.fade_out_remaining = 15;
         }
     }
 
@@ -510,10 +540,28 @@ impl FieldState {
         let mut mode7_finished = false;
         if self.mode7_march.active {
             self.mode7_march.frame += 1;
-            self.mode7_march.scroll_y += 1.5;
-            if self.mode7_march.frame >= self.mode7_march.total_frames {
-                self.mode7_march.active = false;
-                mode7_finished = true;
+            // Exact `scroll_task_open` (`opening.asm:435`): dec $41 / dec $27 every 4th frame
+            if (self.mode7_march.frame & 3) == 0 {
+                self.mode7_march.m7_center_y = self.mode7_march.m7_center_y.wrapping_sub(1);
+                self.mode7_march.scroll_y = self.mode7_march.scroll_y.wrapping_sub(1);
+            }
+            // Exact `ArmorMoveTask` (`opening.asm:243-286`): armors march north into formation
+            let targets = [0x5Ai16, 0x28, 0x2D];
+            let delays = [1u32, 10, 7];
+            for i in 0..3 {
+                if self.mode7_march.frame >= delays[i] && self.mode7_march.armor_y[i] > targets[i] && (self.mode7_march.frame & 1) == 0 {
+                    self.mode7_march.armor_y[i] -= 1;
+                }
+            }
+            let total = self.mode7_march.intro_frames + self.mode7_march.march_frames;
+            if self.mode7_march.fade_out_remaining > 0 {
+                self.mode7_march.fade_out_remaining -= 1;
+                if self.mode7_march.fade_out_remaining == 0 {
+                    self.mode7_march.active = false;
+                    mode7_finished = true;
+                }
+            } else if self.mode7_march.frame >= total {
+                self.mode7_march.fade_out_remaining = 15;
             }
         }
 
@@ -658,81 +706,63 @@ impl FieldState {
     fn render_mode7(&self, ppu: &mut SPpu, fb: &mut [u8]) {
         ppu.bg_mode = 7;
         ppu.tm = LAYER_BG1 | LAYER_OBJ;
-        ppu.brightness = if self.mode7_march.active {
-            // Night snowfield twilight brightness during Magitek March
-            ((self.mode7_march.frame / 4).min(10) as u8).max(2)
-        } else {
-            15
-        };
-        ppu.obj_chr_base = VRAM_OBJ_CHR;
         if self.mode7_march.active {
-            // Narshe night snowfield twilight palette transform on the ROM Mode 7 CGRAM
-            ppu.cgram[0] = 0;
-            for i in 1..256usize {
-                let c = ppu.cgram[i];
-                let r = (c & 31) as u32;
-                let g = ((c >> 5) & 31) as u32;
-                let b = ((c >> 10) & 31) as u32;
-                let luma = (r * 2 + g * 5 + b * 3) / 10;
-                let nb = ((luma * 3 / 5).min(12)) as u16;
-                let ng = ((luma / 4).min(6)) as u16;
-                ppu.cgram[i] = (nb << 10) | (ng << 5);
-            }
-        }
-
-        let scroll_y = if self.mode7_march.active {
-            self.mode7_march.scroll_y as i16
-        } else {
-            self.world_map.y as i16
-        };
-        let scroll_x = if self.mode7_march.active {
-            128
-        } else {
-            self.world_map.x as i16
-        };
-
-        ppu.mode7 = Mode7State {
-            a: 256,
-            b: 0,
-            c: 0,
-            d: 256,
-            center_x: scroll_x,
-            center_y: scroll_y,
-            hofs: scroll_x,
-            vofs: scroll_y,
-            sel: 0,
-        };
-
-        // Per-scanline perspective HDMA (Magitek March & Airship horizon!)
-        let horizon_y = if self.mode7_march.active { 112 } else { 48 };
-        for y in 0..SCREEN_HEIGHT {
-            let depth = (y.saturating_sub(horizon_y) + 16) as i32;
-            let scale = (4096 / depth).clamp(64, 1024) as i16;
-            ppu.hdma[y] = ScanlineHdma {
-                brightness: if self.mode7_march.active && y < horizon_y { Some(0) } else { None },
-                mode7: Some(Mode7State {
-                    a: scale,
-                    b: 0,
-                    c: 0,
-                    d: scale,
-                    center_x: scroll_x,
-                    center_y: scroll_y,
-                    hofs: scroll_x,
-                    vofs: scroll_y.wrapping_add(y as i16),
-                    sel: 0,
-                }),
-                ..Default::default()
+            // Exact `OpeningState_00` fade-in (`CreateFadePalTask`) + `_7e55a0` 15-frame fade-out
+            ppu.brightness = if self.mode7_march.fade_out_remaining > 0 {
+                self.mode7_march.fade_out_remaining.min(15)
+            } else {
+                (self.mode7_march.frame / 8).min(15) as u8
             };
-        }
-
-        if self.mode7_march.active {
-            let bob = ((self.mode7_march.frame / 12) % 2) as i16;
-            for (i, (dx, dy)) in [(-24, 0), (0, -8), (24, 0)].iter().enumerate() {
+            ppu.obj_chr_base = 0x6400; // LoadOpeningGfx: Magitek armor OBJ tiles at VRAM $6400
+            let horizon_y = self.mode7_march.horizon_y;
+            let cx = self.mode7_march.m7_center_x;
+            let cy = self.mode7_march.m7_center_y;
+            let vofs = self.mode7_march.scroll_y;
+            // Exact Mode 7 perspective HDMA (`InitOpeningMode7Vars` + `UpdateMode7Vars_ext`)
+            ppu.mode7 = Mode7State {
+                a: 512,
+                b: 0,
+                c: 0,
+                d: 512,
+                center_x: cx,
+                center_y: cy,
+                hofs: cx - 128,
+                vofs,
+                sel: 0,
+            };
+            for y in 0..SCREEN_HEIGHT {
+                if y < horizon_y {
+                    ppu.hdma[y] = ScanlineHdma {
+                        brightness: Some(0),
+                        ..Default::default()
+                    };
+                } else {
+                    let dy = (y - horizon_y + 12) as i32;
+                    let scale = (16384 / dy).clamp(96, 1536) as i16;
+                    ppu.hdma[y] = ScanlineHdma {
+                        mode7: Some(Mode7State {
+                            a: scale,
+                            b: 0,
+                            c: 0,
+                            d: scale,
+                            center_x: cx,
+                            center_y: cy,
+                            hofs: cx - 128,
+                            vofs: vofs.wrapping_add((y as i16) - (horizon_y as i16)),
+                            sel: 0,
+                        }),
+                        ..Default::default()
+                    };
+                }
+            }
+            // Exact Magitek Armor OAM positions (`$39/$3A/$3B` = `$68, $48, $78`; `$3C/$3D/$3E` = `armor_y`)
+            let armor_x = [0x68i16, 0x48, 0x78];
+            for i in 0..3 {
                 ppu.oam[i] = OamEntry {
-                    x: 120 + dx,
-                    y: 132 + dy + bob,
-                    tile: i as u16 * 2,
-                    palette: 0,
+                    x: armor_x[i],
+                    y: self.mode7_march.armor_y[i],
+                    tile: (i as u16) * 2,
+                    palette: 0, // OpeningArmorPal at CGRAM $80..$8F
                     priority: 3,
                     hflip: false,
                     vflip: false,
@@ -741,6 +771,40 @@ impl FieldState {
                 };
             }
         } else if self.world_map.active {
+            ppu.brightness = 15;
+            ppu.obj_chr_base = VRAM_OBJ_CHR;
+            let scroll_x = self.world_map.x as i16;
+            let scroll_y = self.world_map.y as i16;
+            let horizon_y = 48usize;
+            ppu.mode7 = Mode7State {
+                a: 256,
+                b: 0,
+                c: 0,
+                d: 256,
+                center_x: scroll_x,
+                center_y: scroll_y,
+                hofs: scroll_x,
+                vofs: scroll_y,
+                sel: 0,
+            };
+            for y in 0..SCREEN_HEIGHT {
+                let depth = (y.saturating_sub(horizon_y) + 16) as i32;
+                let scale = (4096 / depth).clamp(64, 1024) as i16;
+                ppu.hdma[y] = ScanlineHdma {
+                    mode7: Some(Mode7State {
+                        a: scale,
+                        b: 0,
+                        c: 0,
+                        d: scale,
+                        center_x: scroll_x,
+                        center_y: scroll_y,
+                        hofs: scroll_x,
+                        vofs: scroll_y.wrapping_add(y as i16),
+                        sel: 0,
+                    }),
+                    ..Default::default()
+                };
+            }
             ppu.oam[0] = OamEntry {
                 x: 120,
                 y: if self.world_map.in_airship { 104 } else { 112 },
