@@ -112,12 +112,12 @@ impl EventActor {
             let cmd = self.queue[self.queue_idx];
             self.queue_idx += 1;
             match cmd {
-                // Speed presets ($C0..$C5)
-                0xC0 => self.speed = 0.5,
-                0xC1 => self.speed = 1.0,
-                0xC2 => self.speed = 2.0,
-                0xC3 => self.speed = 4.0,
-                0xC4 => self.speed = 1.5,
+                // Exact SNES `field/obj.asm` speed presets ($C0..$C4: 0.25, 0.5, 1.0, 2.0, 4.0 px/frame)
+                0xC0 => self.speed = 0.25,
+                0xC1 => self.speed = 0.5,
+                0xC2 => self.speed = 1.0,
+                0xC3 => self.speed = 2.0,
+                0xC4 => self.speed = 4.0,
                 0xC5 => self.speed = 0.25,
                 // Facing ($CC..$CF)
                 0xCC => self.facing = 0,
@@ -546,7 +546,8 @@ impl EventVm {
                         x,
                         y,
                         facing: facing as u8,
-                        with_fade: op == 0x6A || (flags & 0x80) == 0,
+                        // Exact EventCmd_6B: bit 6 ($40) of flags disables auto fade-in
+                        with_fade: op == 0x6A || (flags & 0x40) == 0,
                     });
                     self.wait_frames = 2;
                     break;

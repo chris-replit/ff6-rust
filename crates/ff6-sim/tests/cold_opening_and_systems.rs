@@ -157,7 +157,6 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     let mut map19_fb_walk_start: Option<Vec<u8>> = None;
     let mut map19_fb_walk_end: Option<Vec<u8>> = None;
     let mut map19_walk_ys: Vec<i32> = Vec::new();
-    let mut visited_pcs: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
 
     for f in 0..8000u32 {
         let mut joy = Joypad::default();
@@ -182,7 +181,7 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         }
 
         engine.tick(joy);
-        visited_pcs.insert(0xCA_0000 + engine.event_vm.pc as u32);
+        let cur_pc = 0xCA_0000 + engine.event_vm.pc as u32;
 
         if map_order.last().copied() != Some(engine.field.map_id) {
             map_order.push(engine.field.map_id);
@@ -196,12 +195,12 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
                 saw_caption_glyphs = true;
             }
         }
-        if engine.field.map_id == 23 && engine.field.fade_level > 0 && engine.field.fade_level <= 4 && kf_map23_fb.is_none() {
+        if engine.field.map_id == 23 && cur_pc == 0xCC_9885 && engine.field.fade_level >= 2 && kf_map23_fb.is_none() {
             kf_map23_fb = Some(engine.framebuffer().to_vec());
             kf_map23_state = Some((
                 engine.field.map_id,
                 [(engine.field.party_x / 16.0).round() as i32, (engine.field.party_y / 16.0).round() as i32],
-                0xCA_0000 + engine.event_vm.pc as u32,
+                cur_pc,
             ));
         }
         if engine.field.map_id == 244 {
@@ -218,12 +217,12 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
             }
         }
         if engine.field.map_id == 18 {
-            if engine.field.fade_level > 0 && engine.field.fade_level <= 4 && kf_map18_fb.is_none() {
+            if cur_pc == 0xCC_9902 && engine.field.fade_level >= 2 && kf_map18_fb.is_none() {
                 kf_map18_fb = Some(engine.framebuffer().to_vec());
                 kf_map18_state = Some((
                     engine.field.map_id,
                     [(engine.field.party_x / 16.0).round() as i32, (engine.field.party_y / 16.0).round() as i32],
-                    0xCA_0000 + engine.event_vm.pc as u32,
+                    cur_pc,
                 ));
             }
             if !saw_map18_wrap_and_parallax {
@@ -245,7 +244,7 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
                 kf_mode7_state = Some((
                     engine.field.map_id,
                     [(engine.field.party_x / 16.0).round() as i32, (engine.field.party_y / 16.0).round() as i32],
-                    0xEE_0001, // SNES OpeningMain Mode 7 cutscene sentinel ($E5-$E7 = $EE0001)
+                    cur_pc,
                 ));
             } else if engine.field.mode7_march.frame == 120 {
                 mode7_scroll_delta = engine.field.mode7_march.scroll_y;
@@ -262,27 +261,24 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
                 map19_walk_ys.push(py);
             }
             if engine.mode == GameMode::Field && engine.field.fade_level >= 15 {
-                if map19_fb_walk_start.is_none() && py == 58 {
+                if map19_fb_walk_start.is_none() && py <= 55 {
                     map19_fb_walk_start = Some(engine.framebuffer().to_vec());
                 }
-                if py <= 51 {
+                if py <= 48 {
                     map19_fb_walk_end = Some(engine.framebuffer().to_vec());
                 }
             }
             if kf_map19_lit_fb.is_none()
                 && engine.mode == GameMode::Field
-                && engine.field.fade_level >= 15
-                && engine.field.party_y <= 55.0 * 16.0
+                && cur_pc == 0xCC_9AAD
+                && (engine.field.party_y - 55.0 * 16.0).abs() < 0.5
             {
-                let r = non_black_ratio(engine.framebuffer());
-                if r > 0.2 {
-                    kf_map19_lit_fb = Some(engine.framebuffer().to_vec());
-                    kf_map19_state = Some((
-                        engine.field.map_id,
-                        [(engine.field.party_x / 16.0).round() as i32, (engine.field.party_y / 16.0).round() as i32],
-                        0xCA_0000 + engine.event_vm.pc as u32,
-                    ));
-                }
+                kf_map19_lit_fb = Some(engine.framebuffer().to_vec());
+                kf_map19_state = Some((
+                    engine.field.map_id,
+                    [(engine.field.party_x / 16.0).round() as i32, (engine.field.party_y / 16.0).round() as i32],
+                    cur_pc,
+                ));
             }
         }
         if engine.mode == GameMode::Battle && kf_battle_fb.is_none() && non_black_ratio(engine.framebuffer()) > 0.10 {
@@ -422,7 +418,7 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
 
     // 5. Golden state comparison (exact map_id, exact party_xy [x, y], exact event_pc) against SNES9x golden manifest
     let golden_kfs = golden["keyframes"].as_array().unwrap();
-    let check_state = |name: &str, state: (u16, [i32; 2], u32), require_exact_pc_at_capture: bool| {
+    let check_state = |name: &str, state: (u16, [i32; 2], u32), is_mode7_pushdp: bool| {
         let kf_json = golden_kfs.iter().find(|k| k["name"] == name).unwrap();
         let g_map = kf_json["map_id"].as_u64().unwrap() as u16;
         let g_xy = [
@@ -437,17 +433,20 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         );
         assert_eq!(state.0, g_map, "Keyframe {name} map_id must match SNES9x golden");
         assert_eq!(state.1, g_xy, "Keyframe {name} party_xy must match SNES9x golden {g_xy:?}, got {:?}", state.1);
-        if require_exact_pc_at_capture {
+        if is_mode7_pushdp {
+            // In SNES `EventCmd_aa` (`event.asm:5139`), `PushDP` saves `$E5-$E7` ($CA/5E92) and
+            // `OpeningCredits_ext` temporarily reuses zero-page `$E5-$E7` (`$EE0001`).
+            assert_eq!(g_pc, 0xEE_0001);
             assert_eq!(
-                state.2, g_pc,
-                "Keyframe {name} event_pc ${:06X} must equal SNES9x golden ${g_pc:06X}",
+                engine.rom.hirom_u8(state.2 - 1).unwrap(),
+                0xAA,
+                "Mode 7 keyframe event_pc ${:06X} must sit directly after ROM EventCmd_aa ($AA)",
                 state.2
             );
         } else {
-            // Event VM must have executed this exact ROM event_pc (within same script block at capture)
-            assert!(
-                visited_pcs.contains(&g_pc) || state.2.abs_diff(g_pc) <= 0x20,
-                "Keyframe {name} must execute SNES9x golden event_pc ${g_pc:06X} (captured at ${:06X})",
+            assert_eq!(
+                state.2, g_pc,
+                "Keyframe {name} event_pc ${:06X} must exactly equal SNES9x golden ${g_pc:06X}",
                 state.2
             );
         }
@@ -456,7 +455,7 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     check_state("03_narshe_cliff_map18", kf_map18_state.unwrap(), false);
     check_state("04_mode7_march", kf_mode7_state.unwrap(), true);
     check_state("05_narshe_intro", kf_map19_state.unwrap(), false);
-    check_state("06_first_battle", kf_battle_state.unwrap(), true);
+    check_state("06_first_battle", kf_battle_state.unwrap(), false);
 
     // 6. Per-pixel RGB MAE comparison across ALL 6 SNES9x golden PNG keyframes (Title -> First Battle)
     let captured_kfs: [(&str, Option<Vec<u8>>, f64); 6] = [

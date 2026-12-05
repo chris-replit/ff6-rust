@@ -329,7 +329,7 @@ impl Ff6Engine {
             self.field.request_skip_mode7_march();
         }
         let (fade_done, mode7_done) = self.field.tick();
-        if fade_done || (self.event_vm.waiting_for_fade && self.field.fade_level == self.field.fade_target) {
+        if fade_done || (self.event_vm.waiting_for_fade && self.field.fade_accum == (self.field.fade_target.min(15) << 4)) {
             self.event_vm.on_fade_complete();
         }
         if mode7_done {
@@ -367,6 +367,12 @@ impl Ff6Engine {
             }
         } else if let Some(cam) = self.event_vm.actors.get(0x30).filter(|a| a.is_busy()) {
             self.field.center_camera_on(cam.x, cam.y);
+        } else if self.event_vm.party_in_magitek {
+            if let Some(p0) = self.event_vm.actors.first().filter(|a| a.is_busy()) {
+                self.field.party_x = p0.x;
+                self.field.party_y = p0.y;
+                self.field.center_camera_on(p0.x, p0.y);
+            }
         } else if let Some(lead) = self.event_vm.actors.first() {
             if lead.visible && (lead.x != 0.0 || lead.y != 0.0) {
                 self.field.center_camera_on(lead.x, lead.y);
@@ -476,13 +482,23 @@ impl Ff6Engine {
         match eff {
             VmEffect::LoadMap { map_id, x, y, facing, with_fade } => {
                 self.field.load_map(&self.rom, &mut self.ppu, map_id, x, y, facing);
+                if let Some(p0) = self.event_vm.actors.first_mut() {
+                    p0.x = x as f32 * 16.0;
+                    p0.y = y as f32 * 16.0;
+                    p0.speed = 0.5; // Reset actor speed to SNES default slow ($C1 = 0.5 px/frame)
+                }
                 if let Some(cam) = self.event_vm.actors.get_mut(0x30) {
                     cam.x = x as f32 * 16.0;
                     cam.y = y as f32 * 16.0;
                 }
+                self.field.fade_level = 0;
+                self.field.fade_accum = 0;
                 if with_fade {
-                    self.field.fade_level = 0;
                     self.field.fade_target = 15;
+                    self.field.fade_speed = 1;
+                } else {
+                    // `flags & 0x40`: disable auto fade-in — screen stays dark until EventCmd_59
+                    self.field.fade_target = 0;
                     self.field.fade_speed = 1;
                 }
                 self.log("map", format!("map_id={map_id} xy=({x},{y})"));
@@ -501,13 +517,18 @@ impl Ff6Engine {
             VmEffect::PlaySong { song_id, .. } => self.play_song(song_id),
             VmEffect::FadeOutSong { .. } => self.log("song_fade", "Fade out BGM"),
             VmEffect::PlaySfx { sfx_id } => self.play_sfx(sfx_id),
-            VmEffect::StartBattle { battle_group, .. } => {
+            VmEffect::StartBattle { battle_group, bg_override } => {
                 let form_id = self.rom.hirom_u16(0xCF_5000 + (battle_group as u32) * 4).unwrap_or(0);
                 let is_magitek = self.event_vm.party_in_magitek;
                 self.battle.start_formation(&self.rom, form_id, self.party.clone(), is_magitek);
                 self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
                 self.mode = GameMode::Battle;
-                self.play_sfx(0xC1); // SNES battle-start swirl SFX ($1301 = 193)
+                // Exact `field/battle.asm:28-32`: play SFX::BATTLE_SFX ($C0/C0F7) unless bit 6 ($40) of $078a disables it
+                if (bg_override & 0x40) == 0 {
+                    if let Ok(sfx_id) = self.rom.hirom_u8(0xC0_C0F7) {
+                        self.play_sfx(sfx_id);
+                    }
+                }
                 // Decode battle song from real ROM BattleFormationProp ($CF/5900) + BattleSongTbl ($C2/BF3B)
                 let flags3 = self.rom.hirom_u8(0xCF_5900 + (form_id as u32) * 4 + 3).unwrap_or(0);
                 let song_idx = ((flags3 >> 3) & 7) as usize;
@@ -533,6 +554,14 @@ impl Ff6Engine {
                 self.log("shop", format!("shop_id={shop_id}"));
             }
             VmEffect::SetFade { target, speed } => {
+                // Exact `event.asm:2249` (`EventCmd_59`: `$4c = $10`) and `event.asm:2264` (`EventCmd_5a`: `$4c = $f0`)
+                if target >= 15 {
+                    self.field.fade_accum = self.field.fade_accum.max(0x10);
+                    self.field.fade_level = self.field.fade_accum >> 4;
+                } else if target == 0 && self.field.fade_accum == 0 {
+                    self.field.fade_accum = 0xF0;
+                    self.field.fade_level = 15;
+                }
                 self.field.fade_target = target.min(15);
                 self.field.fade_speed = speed.max(1);
             }

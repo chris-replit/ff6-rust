@@ -167,6 +167,7 @@ pub struct FieldState {
     pub party_facing: u8,
     pub parallax_id: u8,
     pub fade_level: u8,
+    pub fade_accum: u8,
     pub fade_target: u8,
     pub fade_speed: u8,
     pub mosaic_reg: u8, // $2106
@@ -220,6 +221,7 @@ impl Default for FieldState {
             party_facing: 2,
             parallax_id: 0,
             fade_level: 15,
+            fade_accum: 0xF0,
             fade_target: 15,
             fade_speed: 1,
             mosaic_reg: 0,
@@ -528,14 +530,16 @@ impl FieldState {
     pub fn tick(&mut self) -> (bool, bool) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let mut fade_finished = false;
-        if self.fade_level != self.fade_target {
+        let target_accum = self.fade_target.min(15) << 4;
+        if self.fade_accum != target_accum {
             let step = self.fade_speed.max(1);
-            if self.fade_level < self.fade_target {
-                self.fade_level = self.fade_level.saturating_add(step).min(self.fade_target);
+            if self.fade_accum < target_accum {
+                self.fade_accum = self.fade_accum.saturating_add(step).min(target_accum);
             } else {
-                self.fade_level = self.fade_level.saturating_sub(step).max(self.fade_target);
+                self.fade_accum = self.fade_accum.saturating_sub(step).max(target_accum);
             }
-            if self.fade_level == self.fade_target {
+            self.fade_level = self.fade_accum >> 4;
+            if self.fade_accum == target_accum {
                 fade_finished = true;
             }
         }
