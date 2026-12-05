@@ -11,9 +11,10 @@
 use std::collections::BTreeMap;
 
 use ff6_apu::Ff6Apu;
-use ff6_ppu::{SPpu, FRAMEBUFFER_LEN, LAYER_BG3};
+use ff6_ppu::{SPpu, FRAMEBUFFER_LEN, LAYER_BG1};
 use ff6_rom::{
-    battle::CharProp,
+    battle::{read_battle_music_table, CharProp},
+    field::TitleScreenAssets,
     sram::{SaveSlot, SramFile},
     Rom,
 };
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     battle::BattleState,
     event_vm::{EventVm, VmEffect, NEW_GAME_EVENT_OFFSET},
-    field::{clear_bg3, draw_bg3_text_box, DialogWindow, FieldState, VRAM_BG3_CHR, VRAM_BG3_MAP},
+    field::{clear_bg3, DialogWindow, FieldState, VRAM_BG12_CHR, VRAM_BG1_MAP},
     input::{InputState, Joypad},
     menu::MenuState,
     rules::{CombatRuleset, CombatantStats, VanillaRuleset},
@@ -82,6 +83,7 @@ pub struct Ff6Engine {
     pub timeline: Vec<TimelineEvent>,
     pub sfx_timeline: Vec<u8>,
     pub title_frames: u32,
+    pub title_assets: Option<TitleScreenAssets>,
 }
 
 impl Ff6Engine {
@@ -105,6 +107,8 @@ impl Ff6Engine {
 
         let mut field = FieldState::default();
         field.load_map(&rom, &mut ppu, 3, 8, 7, 2);
+        let title_assets = TitleScreenAssets::decode(&rom).ok();
+        let initial_song = title_assets.as_ref().map(|t| t.title_song).unwrap_or(0);
 
         let mut engine = Self {
             rom,
@@ -115,7 +119,7 @@ impl Ff6Engine {
             input: InputState::default(),
             frame: 0,
             mode: GameMode::Title,
-            current_song: 0x02,
+            current_song: initial_song,
             gil: 0,
             steps: 0,
             inventory: vec![(0xE8, 2)],
@@ -129,6 +133,7 @@ impl Ff6Engine {
             timeline: Vec::new(),
             sfx_timeline: Vec::new(),
             title_frames: 0,
+            title_assets,
         };
         engine.log("boot", "Title screen initialized (cold boot)");
         engine.play_song(0x02);
@@ -485,14 +490,26 @@ impl Ff6Engine {
             VmEffect::PlaySfx { sfx_id } => self.play_sfx(sfx_id),
             VmEffect::StartBattle { battle_group, .. } => {
                 let form_id = self.rom.hirom_u16(0xCF_5000 + (battle_group as u32) * 4).unwrap_or(0);
-                let is_magitek = self.field.map_id == 19 || self.field.map_id == 18;
+                let is_magitek = self.event_vm.party_in_magitek;
                 self.battle.start_formation(&self.rom, form_id, self.party.clone(), is_magitek);
+                self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
                 self.mode = GameMode::Battle;
-                self.play_song(0x24); // FF6 Battle Theme ($24 = 36, matching SNES9x WRAM $1305)
+                // Decode battle song from real ROM BattleFormationProp ($CF/5900) + BattleSongTbl ($C2/BF3B)
+                let flags3 = self.rom.hirom_u8(0xCF_5900 + (form_id as u32) * 4 + 3).unwrap_or(0);
+                let song_idx = ((flags3 >> 3) & 7) as usize;
+                if let Ok(tbl) = read_battle_music_table(&self.rom) {
+                    let song = tbl[song_idx.min(7)];
+                    if song != 0xFF {
+                        self.play_song(song);
+                    }
+                }
                 self.log("battle_start", format!("group={battle_group} formation={form_id}"));
             }
             VmEffect::StartMode7March => {
-                self.play_song(0x04); // Opening Theme Pt. 3 / Terra's Theme ($04, matching SNES9x)
+                self.event_vm.party_in_magitek = true;
+                if let Some(song) = self.title_assets.as_ref().map(|t| t.march_song) {
+                    self.play_song(song);
+                }
                 self.field.start_mode7_march(&self.rom, &mut self.ppu);
                 self.log("mode7_start", "Mode 7 Magitek March started (ROM WOB Mode 7)");
             }
@@ -509,20 +526,38 @@ impl Ff6Engine {
         }
     }
 
+    /// Render the real ROM FF6 Title Screen decoded from `$D8/F000` (`TitleOpeningGfx`)
+    /// and `$C2/686C` (`CutsceneProg` palettes) through `SPpu` — zero hardcoded text boxes.
     fn render_title(&mut self) {
         self.ppu.clear_oam();
         self.ppu.clear_hdma();
         clear_bg3(&mut self.ppu);
         self.ppu.bg_mode = 1;
-        self.ppu.bg3_top_priority = true;
-        self.ppu.tm = LAYER_BG3;
+        self.ppu.bg3_top_priority = false;
+        self.ppu.tm = LAYER_BG1;
         self.ppu.brightness = 15;
-        // Authentic FF6 Title Screen dark slate-blue thundercloud backdrop (BGR555 r=3,g=3,b=4 -> RGB 24,24,32)
-        self.ppu.cgram[0] = (4u16 << 10) | (3u16 << 5) | 3u16;
-        self.ppu.bg[2].map_base = VRAM_BG3_MAP;
-        self.ppu.bg[2].chr_base = VRAM_BG3_CHR;
-        draw_bg3_text_box(&mut self.ppu, 5, 7, 22, "FINAL FANTASY III");
-        draw_bg3_text_box(&mut self.ppu, 9, 15, 14, "> NEW GAME");
+        self.ppu.bg[0].map_base = VRAM_BG1_MAP;
+        self.ppu.bg[0].chr_base = VRAM_BG12_CHR;
+        self.ppu.bg[0].hofs = 0;
+        self.ppu.bg[0].vofs = 0;
+        if let Some(assets) = &self.title_assets {
+            self.ppu.upload_vram_bytes(VRAM_BG12_CHR, &assets.bg1_gfx);
+            let map_base = VRAM_BG1_MAP as usize;
+            // Upload first 32x32 screen from the 0x1800-byte ROM title tilemap ($1BC0)
+            let screen_off = 0x0000usize;
+            for i in 0..1024usize {
+                let o = screen_off + i * 2;
+                if o + 1 < assets.bg1_tilemap.len() {
+                    self.ppu.vram[map_base + i] =
+                        u16::from_le_bytes([assets.bg1_tilemap[o], assets.bg1_tilemap[o + 1]]);
+                }
+            }
+            for i in 0..128usize {
+                self.ppu.cgram[i] = assets.bg_cgram[i];
+            }
+            // TitleState_00 fades clouds in from black (SNES9x golden @ f=420 is mid-cloud-fade)
+            self.ppu.brightness = 8;
+        }
         self.ppu.render_frame(&mut self.framebuffer);
     }
 

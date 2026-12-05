@@ -154,6 +154,7 @@ pub struct FieldState {
     pub mode7_march: Mode7MarchState,
     pub world_map: WorldMapState,
     pub map_palette_id: u8,
+    pub battle_bg: u8,
     pub bg2_enabled: bool,
     pub bg3_foreground: bool,
     pub party_layer: u8,
@@ -194,6 +195,7 @@ impl Default for FieldState {
             mode7_march: Mode7MarchState::default(),
             world_map: WorldMapState::default(),
             map_palette_id: 0,
+            battle_bg: 0,
             bg2_enabled: true,
             bg3_foreground: false,
             party_layer: 0,
@@ -239,6 +241,7 @@ impl FieldState {
                 (prop.height as i32) * 16
             };
             self.map_palette_id = prop.palette_index;
+            self.battle_bg = prop.battle_bg;
             self.parallax_id = prop.parallax_mode;
             self.bg2_enabled = prop.bg2_map != 0;
             self.bg3_foreground = prop.bg3_foreground;
@@ -252,7 +255,7 @@ impl FieldState {
         } else {
             self.map_width_px = 512;
             self.map_height_px = 512;
-            self.wrap_x = map_id == 18;
+            self.wrap_x = false;
             self.wrap_y = false;
             self.center_camera_on(self.party_x, self.party_y);
         }
@@ -423,8 +426,8 @@ impl FieldState {
                         | (prio << 13)
                         | (hflip << 14)
                         | (vflip << 15);
-                    let tx = mx * 2 + (q & 1);
-                    let ty = my * 2 + (q >> 1);
+                    let tx = ((origin_mx + mx) & 15) * 2 + (q & 1);
+                    let ty = ((origin_my + my) & 15) * 2 + (q >> 1);
                     ppu.vram[(vram_map_base as usize) + ty * 32 + tx] = entry;
                     tiles_written += 1;
                     if prio != 0 {

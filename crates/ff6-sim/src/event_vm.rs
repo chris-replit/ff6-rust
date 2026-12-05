@@ -216,6 +216,7 @@ pub struct EventVm {
     /// Current PC relative to `$CA/0000` (`0` = idle / player control).
     pub pc: usize,
     pub active: bool,
+    pub party_in_magitek: bool,
     pub call_stack: Vec<usize>,
     pub loop_stack: Vec<(usize, u8)>,
     /// Event bits `$1E80..$1F5F` (224 bytes = 1792 bits, including NPC switches).
@@ -244,6 +245,7 @@ impl EventVm {
         Self {
             pc: 0,
             active: false,
+            party_in_magitek: false,
             call_stack: Vec::new(),
             loop_stack: Vec::new(),
             event_bits: vec![0u8; 0xE0],

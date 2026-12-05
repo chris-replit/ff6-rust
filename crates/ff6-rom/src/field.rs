@@ -460,3 +460,131 @@ impl DecodedMapAssets {
         (lo, hi)
     }
 }
+
+pub const TITLE_OPENING_GFX_ADDR: u32 = 0xD8_F000;
+pub const CUTSCENE_PROG_ADDR: u32 = 0xC2_686C;
+
+pub const BATTLE_BG_PROP_ADDR: u32 = 0xE7_0000;
+pub const BATTLE_BG_PAL_ADDR: u32 = 0xE7_0150;
+pub const BATTLE_BG_GFX_PTRS_ADDR: u32 = 0xE7_1650;
+pub const BATTLE_BG_TILES_PTRS_ADDR: u32 = 0xE7_1848;
+
+/// Decoded real-ROM FF6 Title Screen & Opening Cutscene assets (`$D8/F000` + `$C2/686C`).
+#[derive(Debug, Clone)]
+pub struct TitleScreenAssets {
+    /// BG1 4bpp tile graphics (`$7F/33C0`, `0x4200` bytes).
+    pub bg1_gfx: Vec<u8>,
+    /// BG1 tilemap (`$7F/1BC0`, `0x1800` bytes = three 32x32 screens).
+    pub bg1_tilemap: Vec<u8>,
+    /// Full 128-entry BG CGRAM palettes decoded from `CutsceneProg` (`$C2/686C`).
+    pub bg_cgram: [u16; 128],
+    /// Song ID played on Title Screen (`PlayTitleSong` immediate in `CutsceneProg`).
+    pub title_song: u8,
+    /// Song ID played during Mode 7 Magitek March (`OpeningMain` immediate in `CutsceneProg`).
+    pub march_song: u8,
+}
+
+impl TitleScreenAssets {
+    pub fn decode(rom: &Rom) -> Result<Self> {
+        let gfx_buf = lzss::decompress(rom.hirom_tail(TITLE_OPENING_GFX_ADDR)?)?;
+        let cut_buf = lzss::decompress(rom.hirom_tail(CUTSCENE_PROG_ADDR)?)?;
+
+        let bg1_tilemap = gfx_buf.get(0x1BC0..0x33C0).unwrap_or(&[]).to_vec();
+        let bg1_gfx = gfx_buf.get(0x33C0..0x75C0).unwrap_or(&[]).to_vec();
+
+        let mut bg_cgram = [0u16; 128];
+        let load_pal = |dst: &mut [u16; 128], pal_idx: usize, cut_offset: usize| {
+            if let Some(sl) = cut_buf.get(cut_offset..cut_offset + 32) {
+                for i in 0..16 {
+                    dst[pal_idx * 16 + i] = u16::from_le_bytes([sl[i * 2], sl[i * 2 + 1]]);
+                }
+            }
+        };
+        // Exact TitleState_00 palette assignments (`src/cutscene/title.asm:275-326`)
+        load_pal(&mut bg_cgram, 1, 0x2BC3); // _7e7bc3
+        load_pal(&mut bg_cgram, 2, 0x2C23); // _7e7c23 (lower clouds)
+        load_pal(&mut bg_cgram, 3, 0x2C23); // _7e7c23
+        load_pal(&mut bg_cgram, 5, 0x2BE3); // _7e7be3 (upper clouds)
+        load_pal(&mut bg_cgram, 6, 0x2C03); // _7e7c03 (logo/clouds)
+        load_pal(&mut bg_cgram, 7, 0x2C43); // TownPal1
+
+        // Read PlaySong immediates (`A9 <song> 8F 01 13 00`) directly from CutsceneProg
+        let title_song = cut_buf.get(0x009E).copied().unwrap_or(0x02);
+        let march_song = cut_buf.get(0x0826).copied().unwrap_or(0x04);
+
+        Ok(Self {
+            bg1_gfx,
+            bg1_tilemap,
+            bg_cgram,
+            title_song,
+            march_song,
+        })
+    }
+}
+
+/// Decoded real-ROM Battle Background (`$E7/0000` `BattleBGProp`, `$E7/0150` `BattleBGPal`,
+/// `$E7/1650` `BattleBGGfxPtrs`, `$E7/1848` `BattleBGTilesPtrs`).
+#[derive(Debug, Clone)]
+pub struct BattleBgAssets {
+    pub bg_id: u8,
+    pub vram_gfx: Vec<u8>,
+    pub tilemap: Vec<u16>,
+    pub palettes: [u16; 48], // 3 palettes * 16 BGR555 colors
+}
+
+impl BattleBgAssets {
+    pub fn decode(rom: &Rom, bg_id: u8) -> Result<Self> {
+        let prop = rom.hirom_slice(BATTLE_BG_PROP_ADDR + (bg_id as u32) * 6, 6)?;
+        let gfx_ids = [prop[0], prop[1], prop[2]];
+        let tilemap_id = prop[3];
+        let pal_id = prop[5];
+
+        // 3 palettes * 32 bytes = 96 bytes at BattleBGPal ($E7/0150)
+        let mut palettes = [0u16; 48];
+        if let Ok(pb) = rom.hirom_slice(BATTLE_BG_PAL_ADDR + (pal_id as u32) * 0x60, 0x60) {
+            for i in 0..48 {
+                palettes[i] = u16::from_le_bytes([pb[i * 2], pb[i * 2 + 1]]);
+            }
+        }
+
+        // Decompress up to 3 4bpp graphics chunks into a 0x6000-byte tile bank
+        let mut vram_gfx = vec![0u8; 0x6000];
+        let dest_offsets = [0x0000usize, 0x1000usize, 0x3000usize];
+        for (slot, &gid) in gfx_ids.iter().enumerate() {
+            if gid == 0xFF {
+                continue;
+            }
+            if let Ok(pb) = rom.hirom_slice(BATTLE_BG_GFX_PTRS_ADDR + (gid as u32) * 3, 3) {
+                let raw = (pb[0] as u32) | ((pb[1] as u32) << 8) | ((pb[2] as u32) << 16);
+                let hirom = if raw >= 0xC0_0000 { raw } else { 0xC0_0000 + raw };
+                if let Ok(tail) = rom.hirom_tail(hirom) {
+                    if let Ok(dec) = lzss::decompress(tail) {
+                        let dst = dest_offsets[slot];
+                        let len = dec.len().min(vram_gfx.len().saturating_sub(dst));
+                        vram_gfx[dst..dst + len].copy_from_slice(&dec[..len]);
+                    }
+                }
+            }
+        }
+
+        // Decompress tilemap from BattleBGTilesPtrs ($E7/1848, 2-byte near ptr in bank $E7)
+        let mut tilemap = vec![0u16; 1024];
+        if let Ok(ptr) = rom.hirom_u16(BATTLE_BG_TILES_PTRS_ADDR + (tilemap_id as u32) * 2) {
+            let hirom = 0xE7_0000 | (ptr as u32);
+            if let Ok(tail) = rom.hirom_tail(hirom) {
+                if let Ok(dec) = lzss::decompress(tail) {
+                    for i in 0..1024usize.min(dec.len() / 2) {
+                        tilemap[i] = u16::from_le_bytes([dec[i * 2], dec[i * 2 + 1]]);
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            bg_id,
+            vram_gfx,
+            tilemap,
+            palettes,
+        })
+    }
+}
