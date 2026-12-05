@@ -507,6 +507,7 @@ impl Ff6Engine {
                 self.battle.start_formation(&self.rom, form_id, self.party.clone(), is_magitek);
                 self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
                 self.mode = GameMode::Battle;
+                self.play_sfx(0xC1); // SNES battle-start swirl SFX ($1301 = 193)
                 // Decode battle song from real ROM BattleFormationProp ($CF/5900) + BattleSongTbl ($C2/BF3B)
                 let flags3 = self.rom.hirom_u8(0xCF_5900 + (form_id as u32) * 4 + 3).unwrap_or(0);
                 let song_idx = ((flags3 >> 3) & 7) as usize;

@@ -61,6 +61,12 @@ pub struct Mode7MarchState {
     pub horizon_y: usize,
     /// Exact Magitek Armor Y coordinates (`$3C`, `$3D`, `$3E` in `opening.asm:175-186`).
     pub armor_y: [i16; 3],
+    /// Target ROM CGRAM decoded from `OpeningBGPal1/2/3`, `TownPal1`, `OpeningArmorPal` (`CreateFadePalTask`).
+    #[serde(skip)]
+    pub target_cgram: Vec<u16>,
+    /// Per-scanline 5-bit subtractive `hCOLDATA` fog decoded from `OpeningFixedColorHDMATbl` (`$7E/5C23`).
+    #[serde(skip)]
+    pub fixed_color_fog: Vec<u8>,
 }
 
 impl Default for Mode7MarchState {
@@ -74,8 +80,10 @@ impl Default for Mode7MarchState {
             m7_center_x: 0x0100,
             m7_center_y: 0x0080,
             scroll_y: 0,
-            horizon_y: 80,
+            horizon_y: 84,
             armor_y: [0xC0, 0x80, 0x90],
+            target_cgram: Vec::new(),
+            fixed_color_fog: Vec::new(),
         }
     }
 }
@@ -345,11 +353,13 @@ impl FieldState {
                 m7_center_x: 0x0100, // InitOpeningMode7Vars: $3f = $0100
                 m7_center_y: 0x0080, // InitOpeningMode7Vars: $41 = $0080
                 scroll_y: 0,         // InitOpeningMode7Vars: $27 = $0000
-                horizon_y: 80,       // OpeningHDMA sky/ground split
+                horizon_y: assets.horizon_y, // OpeningBGModeHDMATbl ($7E/5C40): $54 = 84
                 armor_y: [0xC0, 0x80, 0x90], // OpeningState_00: $3c=$c0, $3d=$80, $3e=$90
+                target_cgram: assets.cgram.to_vec(),
+                fixed_color_fog: assets.fixed_color_fog.to_vec(),
             };
-            // Upload exact ROM OpeningBGPal1/2/3, TownPal1, OpeningArmorPal into CGRAM
-            ppu.cgram.copy_from_slice(&assets.cgram);
+            // OpeningState_00 starts from BlackPal and fades in via CreateFadePalTask (`opening.asm:148-235`)
+            ppu.cgram.fill(0);
             // Upload exact Mode 7 tilemap (low byte) & 8bpp Narshe snow tiles (high byte) to VRAM $0000..$3FFF
             for i in 0..(128 * 128) {
                 let lo = assets.m7_tilemap[i] as u16;
@@ -707,12 +717,28 @@ impl FieldState {
         ppu.bg_mode = 7;
         ppu.tm = LAYER_BG1 | LAYER_OBJ;
         if self.mode7_march.active {
-            // Exact `OpeningState_00` fade-in (`CreateFadePalTask`) + `_7e55a0` 15-frame fade-out
+            // Exact `OpeningState_00` `CreateFadePalTask` (`opening.asm:218-243`):
+            // fades each 5-bit BGR555 channel from BlackPal up to target_cgram via clamped subtraction.
             ppu.brightness = if self.mode7_march.fade_out_remaining > 0 {
                 self.mode7_march.fade_out_remaining.min(15)
             } else {
-                (self.mode7_march.frame / 8).min(15) as u8
+                15
             };
+            let intro = self.mode7_march.intro_frames.max(1);
+            let sub5: i32 = if self.mode7_march.frame < intro {
+                // During OpeningState_00 (0..202), fade from sub=31 down to sub=0
+                ((intro - self.mode7_march.frame) * 31 / intro) as i32
+            } else {
+                0
+            };
+            if self.mode7_march.target_cgram.len() == 256 {
+                for (i, &c) in self.mode7_march.target_cgram.iter().enumerate() {
+                    let r = ((c & 0x1F) as i32 - sub5).max(0) as u16;
+                    let g = (((c >> 5) & 0x1F) as i32 - sub5).max(0) as u16;
+                    let b = (((c >> 10) & 0x1F) as i32 - sub5).max(0) as u16;
+                    ppu.cgram[i] = r | (g << 5) | (b << 10);
+                }
+            }
             ppu.obj_chr_base = 0x6400; // LoadOpeningGfx: Magitek armor OBJ tiles at VRAM $6400
             let horizon_y = self.mode7_march.horizon_y;
             let cx = self.mode7_march.m7_center_x;
@@ -730,6 +756,11 @@ impl FieldState {
                 vofs,
                 sel: 0,
             };
+            // Exact `InitOpeningHDMA` (`OpeningColorMathHDMATbl` + `OpeningFixedColorHDMATbl` $7E/5C23)
+            ppu.color_math.add_subscreen = false;
+            ppu.color_math.subtract = true;
+            ppu.color_math.half = false;
+            ppu.color_math.enable_mask = LAYER_BG1;
             for y in 0..SCREEN_HEIGHT {
                 if y < horizon_y {
                     ppu.hdma[y] = ScanlineHdma {
@@ -739,6 +770,7 @@ impl FieldState {
                 } else {
                     let dy = (y - horizon_y + 12) as i32;
                     let scale = (16384 / dy).clamp(96, 1536) as i16;
+                    let fog = self.mode7_march.fixed_color_fog.get(y).copied().unwrap_or(0);
                     ppu.hdma[y] = ScanlineHdma {
                         mode7: Some(Mode7State {
                             a: scale,
@@ -751,6 +783,7 @@ impl FieldState {
                             vofs: vofs.wrapping_add((y as i16) - (horizon_y as i16)),
                             sel: 0,
                         }),
+                        fixed_color: Some((fog, fog, fog)),
                         ..Default::default()
                     };
                 }

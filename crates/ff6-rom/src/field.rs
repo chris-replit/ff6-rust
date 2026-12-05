@@ -574,6 +574,10 @@ pub struct OpeningMarchAssets {
     pub intro_frames: u32,
     /// `OpeningState_01` credits march duration read from `CutsceneProg` (`$7E/5A54`, 3300 frames EN).
     pub march_frames: u32,
+    /// Scanline where `OpeningBGModeHDMATbl` (`$7E/5C40`) switches from Mode 1 sky to Mode 7 snowfield (`$54 = 84`).
+    pub horizon_y: usize,
+    /// Per-scanline 5-bit subtractive `hCOLDATA` intensity decoded from `OpeningFixedColorHDMATbl` (`$7E/5C23`).
+    pub fixed_color_fog: [u8; 224],
 }
 
 impl OpeningMarchAssets {
@@ -663,6 +667,29 @@ impl OpeningMarchAssets {
         let intro_frames = read_u16(0x0A42, 202);
         let march_frames = read_u16(0x0A54, 3300);
 
+        // Decode `OpeningBGModeHDMATbl` ($7E/5C40 = cut_buf + 0x0C40): first byte = sky scanline count ($54 = 84)
+        let horizon_y = cut_buf.get(0x0C40).copied().filter(|&v| v >= 32 && v <= 160).unwrap_or(0x54) as usize;
+
+        // Decode `OpeningFixedColorHDMATbl` ($7E/5C23 = cut_buf + 0x0C23): (count, $E0|intensity) pairs
+        let mut fixed_color_fog = [0u8; 224];
+        let mut hdma_pos = 0x0C23usize;
+        let mut scan_y = 0usize;
+        while scan_y < 224 && hdma_pos + 1 < cut_buf.len() {
+            let cnt = cut_buf[hdma_pos] as usize;
+            if cnt == 0 {
+                break;
+            }
+            let val = cut_buf[hdma_pos + 1] & 0x1F;
+            for _ in 0..cnt {
+                if scan_y >= 224 {
+                    break;
+                }
+                fixed_color_fog[scan_y] = val;
+                scan_y += 1;
+            }
+            hdma_pos += 2;
+        }
+
         Ok(Self {
             m7_tilemap,
             m7_tiles_8bpp,
@@ -670,6 +697,8 @@ impl OpeningMarchAssets {
             cgram,
             intro_frames,
             march_frames,
+            horizon_y,
+            fixed_color_fog,
         })
     }
 }
