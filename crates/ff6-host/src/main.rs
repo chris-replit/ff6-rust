@@ -372,3 +372,94 @@ fn main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    #[test]
+    fn cli_parses_all_host_flags() {
+        let cli = Cli::try_parse_from([
+            "ff6-host",
+            "--rom",
+            "vanilla/ff3.sfc",
+            "--srm",
+            "save.srm",
+            "--slot",
+            "2",
+            "--mod-dir",
+            "mods/dnd5e-overhaul",
+            "--scenario",
+            "dnd-battle",
+            "--headless-frames",
+            "120",
+            "--dump-png",
+            "out.png",
+            "--frame-step",
+        ])
+        .expect("CLI flags must parse cleanly");
+        assert_eq!(cli.slot, 2);
+        assert_eq!(cli.scenario.as_deref(), Some("dnd-battle"));
+        assert_eq!(cli.headless_frames, Some(120));
+        assert!(cli.frame_step);
+    }
+
+    #[test]
+    fn host_headless_scenarios_and_f1_f2_f5_dev_overlay() {
+        let root = workspace_root();
+        let rom_path = root.join("vanilla/ff3.sfc");
+        if !rom_path.exists() {
+            return;
+        }
+        let mod_dir = root.join("mods/dnd5e-overhaul");
+        let tmp_dir = std::env::temp_dir().join(format!("ff6_host_test_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        for scenario in ["narshe-battle", "world-map", "dnd-battle"] {
+            let png_path = tmp_dir.join(format!("{scenario}.png"));
+            let cli = Cli {
+                rom: rom_path.clone(),
+                srm: None,
+                slot: 1,
+                mod_dir: if scenario == "dnd-battle" {
+                    Some(mod_dir.clone())
+                } else {
+                    None
+                },
+                scenario: Some(scenario.to_string()),
+                headless_frames: Some(30),
+                dump_png: Some(png_path.clone()),
+                frame_step: false,
+            };
+            let mut overlay = DevOverlayState::new(cli.mod_dir.clone(), false);
+            overlay.save_state_path = tmp_dir.join(format!("{scenario}_quicksave.json"));
+            let mut engine = setup_engine(&cli, &mut overlay).expect("setup_engine");
+            run_headless(&cli, &mut engine, 30).expect("run_headless");
+
+            assert!(png_path.exists(), "Scenario {scenario} must write PNG dump");
+            assert!(
+                std::fs::metadata(&png_path).unwrap().len() > 200,
+                "Scenario {scenario} PNG must be non-empty"
+            );
+
+            // Exercise F1 quicksave, advance, F2 quickload, and F5 hot-reload
+            let saved_frame = engine.frame;
+            overlay.quicksave(&engine);
+            assert!(overlay.last_status.contains("F1 Saved"));
+            engine.tick(Joypad::default());
+            assert_eq!(engine.frame, saved_frame + 1);
+            overlay.quickload(&mut engine);
+            assert_eq!(engine.frame, saved_frame);
+            overlay.hot_reload_mods();
+            if scenario == "dnd-battle" {
+                assert!(overlay.last_status.contains("F5 Hot-reloaded"));
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

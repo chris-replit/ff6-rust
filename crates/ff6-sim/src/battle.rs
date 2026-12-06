@@ -14,7 +14,7 @@ use ff6_rom::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    field::{clear_bg3, draw_bg3_text_box, VRAM_BG3_CHR, VRAM_BG3_MAP, VRAM_OBJ_CHR},
+    field::{clear_bg3, draw_bg3_text_box, VRAM_BG3_MAP},
     input::InputState,
     rules::{AttackContext, CombatRuleset, CombatantStats, DamageOutcome},
 };

@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use ff6_apu::Ff6Apu;
-use ff6_ppu::{SPpu, FRAMEBUFFER_LEN, LAYER_BG1};
+use ff6_ppu::{SPpu, FRAMEBUFFER_LEN};
 use ff6_rom::{
     battle::{read_battle_music_table, CharProp},
     field::TitleScreenAssets,
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     battle::BattleState,
     event_vm::{EventVm, VmEffect, NEW_GAME_EVENT_OFFSET},
-    field::{clear_bg3, DialogWindow, FieldState, VRAM_BG12_CHR, VRAM_BG1_MAP},
+    field::{DialogWindow, FieldState},
     input::{InputState, Joypad},
     menu::MenuState,
     rules::{CombatRuleset, CombatantStats, VanillaRuleset},

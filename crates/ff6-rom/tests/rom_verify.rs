@@ -313,3 +313,92 @@ fn verify_monster_stencils_portraits_40x40_triggers_wob_and_battle_events() {
     let ev0 = decode_battle_event_script(&rom, 0).unwrap();
     assert!(!ev0.is_empty() && *ev0.last().unwrap() == 0xFF);
 }
+
+#[test]
+fn exhaustive_rom_tables_and_sound_assets_sweep() {
+    let rom = load_vanilla_rom();
+
+    // Every monster (384), attack (256), item (256), shop (128), map (416), esper (27)
+    let monsters = MonsterProp::decode_all(&rom).unwrap();
+    assert_eq!(monsters.len(), 384);
+    assert!(monsters.iter().any(|m| m.hp > 30_000));
+
+    let attacks = AttackProp::decode_all(&rom).unwrap();
+    assert_eq!(attacks.len(), 256);
+
+    let items = ItemProp::decode_all(&rom).unwrap();
+    assert_eq!(items.len(), 256);
+
+    let shops = ShopProp::decode_all(&rom).unwrap();
+    assert_eq!(shops.len(), 128);
+
+    let maps = MapProp::decode_all(&rom).unwrap();
+    assert_eq!(maps.len(), 416);
+
+    // Every song (0..85) and every BRR sample (1..=63) decodes without out-of-bounds panics
+    let meta = SoundMetadata::decode(&rom).unwrap();
+    let mut non_empty_songs = 0usize;
+    for song_id in 0..meta.num_songs as usize {
+        if let Ok(data) = meta.read_song_data(&rom, song_id) {
+            if !data.is_empty() {
+                non_empty_songs += 1;
+            }
+        }
+    }
+    assert!(non_empty_songs >= 80, "expected >=80 readable ROM songs, got {non_empty_songs}");
+
+    let mut non_empty_samples = 0usize;
+    for sample_id in 1..=meta.samples.len() {
+        if let Ok(brr) = meta.read_sample_brr(&rom, sample_id) {
+            if !brr.is_empty() {
+                non_empty_samples += 1;
+            }
+        }
+    }
+    assert!(non_empty_samples >= 50, "expected >=50 readable BRR samples, got {non_empty_samples}");
+
+    // All 14 playable portraits decode to 1600 pixels with visible art
+    for char_id in 0..14u8 {
+        let p_idx = character_portrait_index(char_id) as u32;
+        let raw = rom.hirom_slice(0xED_1D00 + p_idx * 800, 800).unwrap();
+        let px = decode_portrait_40x40(raw);
+        assert_eq!(px.len(), 1600);
+        assert!(px.iter().any(|&c| c != 0), "portrait {char_id} must be non-blank");
+    }
+}
+
+#[test]
+fn sram_multi_slot_roundtrip_and_bitflip_corruption_detection() {
+    let mut sram = SramFile::new_valid();
+    for slot_idx in 1..=3usize {
+        let mut slot = SaveSlot::new_empty();
+        slot.set_gil(10_000 * slot_idx as u32);
+        slot.set_map_id(18 + slot_idx as u16);
+        slot.set_party_xy(5 + slot_idx as u8, 7 + slot_idx as u8);
+        slot.set_event_bit(100 + slot_idx * 17, true);
+        sram.save_slot(slot_idx, &mut slot).unwrap();
+    }
+    let bytes = sram.raw.clone();
+    let reloaded = SramFile::from_bytes(&bytes).unwrap();
+    assert!(reloaded.is_valid());
+    for slot_idx in 1..=3usize {
+        let slot = reloaded.load_slot(slot_idx).unwrap();
+        assert!(slot.is_checksum_valid(), "slot {slot_idx} checksum must be valid");
+        assert_eq!(slot.gil(), 10_000 * slot_idx as u32);
+        assert_eq!(slot.map_id(), 18 + slot_idx as u16);
+        assert_eq!(slot.party_xy(), (5 + slot_idx as u8, 7 + slot_idx as u8));
+        assert!(slot.get_event_bit(100 + slot_idx * 17));
+    }
+
+    // Flipping a single bit inside Slot 1 payload must invalidate Slot 1's checksum!
+    let mut corrupted = bytes;
+    corrupted[0x0042] ^= 0x01;
+    let bad = SramFile::from_bytes(&corrupted).unwrap();
+    assert!(
+        !bad.load_slot(1).unwrap().is_checksum_valid(),
+        "Single-bit corruption in SRAM Slot 1 must fail checksum verification"
+    );
+    // Slots 2 and 3 remain intact
+    assert!(bad.load_slot(2).unwrap().is_checksum_valid());
+    assert!(bad.load_slot(3).unwrap().is_checksum_valid());
+}

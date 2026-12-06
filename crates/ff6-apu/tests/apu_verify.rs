@@ -236,3 +236,85 @@ fn mod_audio_override_replaces_bgm_and_mixes_sfx() {
     assert_eq!(hook.bgm_calls, 2);
     assert_eq!(hook.sfx_calls, 2);
 }
+
+#[test]
+fn multi_song_real_rom_akao_playback_and_sfx_trigger() {
+    let rom = load_vanilla_rom();
+    let mut apu = Ff6Apu::from_rom(&rom).unwrap();
+
+    // Test Title/Omen (2), Battle Theme (36), and Narshe (57) through real SPC700+S-DSP
+    let mut rms_by_song = Vec::new();
+    for &song_id in &[2u8, 36u8, 57u8] {
+        apu.play_song(&rom, song_id, 0xFF).unwrap();
+        let mut pcm = vec![0i16; 16_000 * 2]; // 0.5s stereo at 32 kHz
+        apu.render_i16(&mut pcm);
+        let sum_sq: f64 = pcm.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        let rms = (sum_sq / pcm.len() as f64).sqrt();
+        assert!(
+            rms > 25.0,
+            "ROM song {song_id} must produce audible stereo PCM through SPC700+S-DSP, got RMS={rms:.2}"
+        );
+        rms_by_song.push(rms);
+
+        // Trigger real FF6 SFX (153, 193) mid-song and verify continued non-silent stereo output
+        apu.play_sfx(153, 0xFF, 0x80);
+        apu.play_sfx(193, 0xFF, 0x80);
+        let mut sfx_pcm = vec![0i16; 4_000 * 2];
+        apu.render_i16(&mut sfx_pcm);
+        assert!(
+            sfx_pcm.iter().any(|&s| s != 0),
+            "APU must remain audible after SFX triggers during song {song_id}"
+        );
+    }
+    // Distinct songs must not produce identical RMS signatures
+    assert!(
+        (rms_by_song[0] - rms_by_song[1]).abs() > 1.0 || (rms_by_song[1] - rms_by_song[2]).abs() > 1.0,
+        "Different ROM songs must render distinct audio waveforms: {rms_by_song:?}"
+    );
+}
+
+#[test]
+fn multithreaded_spsc_ring_buffer_stress() {
+    use std::sync::Arc;
+    use std::thread;
+
+    const TOTAL_SAMPLES: usize = 100_000;
+    let ring = Arc::new(SpscRingBuffer::new(1024));
+    let prod_ring = Arc::clone(&ring);
+
+    let producer = thread::spawn(move || {
+        let mut sent = 0usize;
+        let mut chunk = [0.0f32; 64];
+        while sent < TOTAL_SAMPLES {
+            let n = (TOTAL_SAMPLES - sent).min(chunk.len());
+            for (i, slot) in chunk[..n].iter_mut().enumerate() {
+                *slot = ((sent + i) % 1024) as f32 / 1024.0;
+            }
+            let pushed = prod_ring.push_slice(&chunk[..n]);
+            sent += pushed;
+            if pushed == 0 {
+                thread::yield_now();
+            }
+        }
+    });
+
+    let mut received = 0usize;
+    let mut out = [0.0f32; 96];
+    while received < TOTAL_SAMPLES {
+        let n = ring.pop_slice(&mut out);
+        for (i, &val) in out[..n].iter().enumerate() {
+            let expected = ((received + i) % 1024) as f32 / 1024.0;
+            assert!(
+                (val - expected).abs() < 1e-6,
+                "SPSC corruption at sample {}: expected {expected}, got {val}",
+                received + i
+            );
+        }
+        received += n;
+        if n == 0 {
+            thread::yield_now();
+        }
+    }
+    producer.join().unwrap();
+    assert_eq!(received, TOTAL_SAMPLES);
+}

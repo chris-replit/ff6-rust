@@ -126,3 +126,59 @@ fn dnd5e_ruleset_runs_alongside_ff6_vanilla_with_persisted_mod_data_and_ui() {
     engine.set_ruleset(Box::new(VanillaRuleset));
     assert_eq!(engine.ruleset.id(), "ff6:vanilla");
 }
+
+#[test]
+fn luau_sandbox_blocks_escapes_infinite_loops_and_memory_bombs() {
+    let mut host = LuauHost::new_sandboxed().expect("sandboxed Luau VM");
+    assert!(
+        host.verify_sandbox_isolation(),
+        "Sandbox must block io, os, debug, dofile, loadfile, require, collectgarbage"
+    );
+
+    // Infinite loop must terminate cleanly via execution budget interrupt (never hang)
+    let loop_res = host.load_script_str("while true do end", "infinite_loop.luau");
+    assert!(
+        loop_res.is_err(),
+        "Infinite loop in Luau mod script must be aborted by execution budget"
+    );
+
+    // Memory bomb with unique strings (defeats interning) must be rejected by 16 MiB memory cap
+    let mut mem_host = LuauHost::new_sandboxed().expect("sandboxed Luau VM");
+    let bomb_res = mem_host.load_script_str(
+        "local t = {}; local pad = string.rep('A', 65536); for i = 1, 1000 do t[i] = tostring(i) .. pad end",
+        "memory_bomb.luau",
+    );
+    assert!(
+        bomb_res.is_err(),
+        "Memory bomb in Luau mod script must be rejected by memory limit"
+    );
+}
+
+#[test]
+fn f5_hot_reload_applies_live_script_mutation_without_losing_mod_data() {
+    let tmp = std::env::temp_dir().join(format!(
+        "ff6_hot_reload_test_{}.luau",
+        std::process::id()
+    ));
+    std::fs::write(
+        &tmp,
+        "function on_damage_roll(base, crit, mag) return base + 1 end",
+    )
+    .unwrap();
+
+    let mut host = LuauHost::new_sandboxed().unwrap();
+    host.load_script_file(&tmp).unwrap();
+    assert_eq!(host.call_damage_hook(10, false, false), 11);
+
+    // Mutate script on disk and trigger F5 hot-reload
+    std::fs::write(
+        &tmp,
+        "function on_damage_roll(base, crit, mag) return base * 2 + 5 end",
+    )
+    .unwrap();
+    host.hot_reload().expect("F5 hot-reload must pick up modified script");
+    assert_eq!(host.reload_count, 2);
+    assert_eq!(host.call_damage_hook(10, false, false), 25);
+
+    let _ = std::fs::remove_file(&tmp);
+}
