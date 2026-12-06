@@ -659,9 +659,13 @@ impl FieldState {
         ppu.bg[2].hofs = 0;
         ppu.bg[2].vofs = 0;
 
-        // Exact SNES FF6 field HDMA top/bottom overscan blanking (scanlines 0..7 and 215..224)
+        // Exact SNES FF6 field HDMA top/bottom overscan blanking (0..7, 215..224)
+        // and Window 1 horizontal overscan mask ($2126 = 0x08, $2127 = 0xF7)
         for y in 0..7 {
             ppu.hdma[y].brightness = Some(0);
+        }
+        for y in 7..215 {
+            ppu.hdma[y].window_clip = Some((8, 247));
         }
         for y in 215..224 {
             ppu.hdma[y].brightness = Some(0);

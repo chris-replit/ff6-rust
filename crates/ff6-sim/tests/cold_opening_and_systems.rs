@@ -455,8 +455,8 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         ("02_prologue_opening", kf_map23_fb, 10.0),
         ("03_narshe_cliff_map18", kf_map18_fb, 10.0),
         ("04_mode7_march", kf_mode7_fb, 10.0),
-        ("05_narshe_intro", kf_map19_lit_fb, 12.0),
-        ("06_first_battle", kf_battle_fb, 20.0),
+        ("05_narshe_intro", kf_map19_lit_fb, 8.0),
+        ("06_first_battle", kf_battle_fb, 16.0),
     ];
     for (name, fb_opt, max_mae) in &captured_kfs {
         let fb = fb_opt.as_ref().unwrap_or_else(|| panic!("must capture keyframe {name}"));

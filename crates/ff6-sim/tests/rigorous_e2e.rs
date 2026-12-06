@@ -124,3 +124,73 @@ fn multi_formation_battle_stress_and_mid_battle_save_state_roundtrip() {
         );
     }
 }
+
+#[test]
+fn battle_event_vm_monster_ai_and_shop_menu_stress() {
+    let rom = load_vanilla_rom();
+
+    // 1. Multi-turn battle with real ROM Monster AI + Battle Event VM + Attack Anim VM
+    let mut engine = Ff6Engine::new_with_apu(rom.clone(), false);
+    engine
+        .battle
+        .start_formation(&engine.rom, 0, engine.party.clone(), true);
+    engine.mode = GameMode::Battle;
+
+    let mut total_actions = 0usize;
+    for f in 0..900u32 {
+        let mut joy = Joypad::default();
+        joy.a = f % 3 == 0;
+        engine.tick(joy);
+        total_actions = total_actions.max(engine.battle.combat_log.len());
+        if !engine.battle.active {
+            break;
+        }
+    }
+    assert!(
+        total_actions >= 2,
+        "Multi-turn battle must execute real ROM party & monster AI actions, log len={total_actions}"
+    );
+
+    // 2. Real ROM Shop & Main Menu stress across multiple shops (0=Weapon, 1=Armor, 2=Item)
+    let mut shop_engine = Ff6Engine::new_with_apu(rom, false);
+    shop_engine.gil = 50_000;
+    for shop_id in [0u8, 1, 2] {
+        shop_engine.menu.open_shop(&shop_engine.rom, shop_id);
+        shop_engine.mode = GameMode::Menu;
+        let gil_before = shop_engine.gil;
+        // Navigate and buy an item, then render menu to S-PPU BG3
+        for f in 0..12u32 {
+            let mut joy = Joypad::default();
+            joy.a = f == 2 || f == 6;
+            shop_engine.tick(joy);
+        }
+        assert!(
+            shop_engine.gil <= gil_before,
+            "Buying from ROM shop {shop_id} must never increase gil"
+        );
+        let lit = shop_engine
+            .framebuffer
+            .chunks_exact(4)
+            .filter(|px| px[0] > 8 || px[1] > 8 || px[2] > 8)
+            .count();
+        assert!(
+            lit > 200,
+            "ROM shop {shop_id} menu must render visible glyphs/window, got {lit} lit pixels"
+        );
+    }
+
+    // 3. Main Menu navigation (Items / Skills / Equip / Relic / Status / Config / Save)
+    shop_engine.menu.open_main();
+    shop_engine.mode = GameMode::Menu;
+    for step in 0..8u32 {
+        let mut joy = Joypad::default();
+        joy.down = step % 2 == 0;
+        shop_engine.tick(joy);
+    }
+    let lit = shop_engine
+        .framebuffer
+        .chunks_exact(4)
+        .filter(|px| px[0] > 8 || px[1] > 8 || px[2] > 8)
+        .count();
+    assert!(lit > 200, "Main menu must render visible FF6 menu layout");
+}

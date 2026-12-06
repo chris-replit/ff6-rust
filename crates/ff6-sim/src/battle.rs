@@ -686,9 +686,13 @@ impl BattleState {
         ppu.bg[2].hofs = 0;
         ppu.bg[2].vofs = 0;
 
-        // Exact SNES FF6 battle top/bottom letterbox blanking (scanlines 0..4 and 214..224)
+        // Exact SNES FF6 battle top/bottom letterbox blanking (0..4, 214..224)
+        // and Window 1 horizontal overscan mask ($2126 = 0x08, $2127 = 0xF7)
         for y in 0..4 {
             ppu.hdma[y].brightness = Some(0);
+        }
+        for y in 4..214 {
+            ppu.hdma[y].window_clip = Some((8, 247));
         }
         for y in 214..224 {
             ppu.hdma[y].brightness = Some(0);
@@ -722,7 +726,7 @@ impl BattleState {
         // Fill BG3 bottom battle menu window (tile rows 19..27 = scanlines 152..215)
         let bg3_base = VRAM_BG3_MAP as usize;
         for ty in 19..27usize {
-            for tx in 0..32usize {
+            for tx in 1..31usize {
                 ppu.vram[bg3_base + ty * 32 + tx] = 0x207F; // tile 0x7F, pal 0, high prio
             }
         }
