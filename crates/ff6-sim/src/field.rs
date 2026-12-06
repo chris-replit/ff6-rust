@@ -110,6 +110,8 @@ pub struct WorldMapState {
     pub rom_tilemap_bytes: usize,
     pub rom_tiles_bytes: usize,
     pub rom_airship_bytes: usize,
+    #[serde(default)]
+    pub rom_chocobo_bytes: usize,
     #[serde(skip)]
     pub rom_data: Option<WorldMapRomData>,
 }
@@ -128,6 +130,7 @@ impl Default for WorldMapState {
             rom_tilemap_bytes: 0,
             rom_tiles_bytes: 0,
             rom_airship_bytes: 0,
+            rom_chocobo_bytes: 0,
             rom_data: None,
         }
     }
@@ -140,6 +143,7 @@ impl WorldMapState {
             self.rom_tilemap_bytes = wob.tilemap.len();
             self.rom_tiles_bytes = wob.tiles_gfx.len();
             self.rom_airship_bytes = wob.airship_gfx.len();
+            self.rom_chocobo_bytes = wob.chocobo_gfx.len();
 
             for (i, &c) in wob.palette_bgr555.iter().enumerate().take(128) {
                 ppu.cgram[i] = c;
@@ -152,6 +156,8 @@ impl WorldMapState {
             }
             let air_len = wob.airship_gfx.len().min(0x1000);
             ppu.upload_vram_bytes(VRAM_OBJ_CHR, &wob.airship_gfx[..air_len]);
+            let choco_len = wob.chocobo_gfx.len().min(0x1000);
+            ppu.upload_vram_bytes(VRAM_OBJ_CHR + 0x0800, &wob.chocobo_gfx[..choco_len]);
 
             self.rom_data = Some(wob);
             self.active = true;
@@ -442,6 +448,7 @@ impl FieldState {
     }
 
     fn upload_map_to_ppu(&mut self, rom: &Rom, ppu: &mut SPpu, prop: &MapProp) {
+        ppu.vram.fill(0);
         self.rom_bg1_tiles = 0;
         self.rom_bg2_tiles = 0;
         self.bg1_high_priority_tiles = 0;
@@ -781,45 +788,86 @@ impl FieldState {
         if oam_idx == 0 && self.fade_level > 0 {
             let sx = (self.party_x - self.camera_x).round() as i16;
             let sy = (self.party_y - self.camera_y).round() as i16;
-            ppu.oam[0] = OamEntry {
-                x: sx.clamp(0, 240),
-                y: sy.clamp(0, 208),
-                tile: 64, // Terra's real ROM MapSpriteGfx[0]
-                palette: 0,
-                priority: 2,
-                hflip: self.party_facing == 3,
-                vflip: false,
-                large: true,
-                visible: true,
-            };
-            oam_idx = 1;
+            let walk_step = ((self.party_x.abs() + self.party_y.abs()) as u32 / 6) as u8;
+            let (pose_id, hflip) = field_walk_pose_id(self.party_facing, walk_step);
+            if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, 0, pose_id) {
+                let tile_base = 0x100u16;
+                for (t, bytes) in pose_tiles.iter().enumerate() {
+                    ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
+                }
+                let bx = sx.clamp(0, 240);
+                let by = (sy - 8).clamp(0, 200);
+                let layout = if hflip {
+                    [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8), (7, 0, 16), (6, 8, 16)]
+                } else {
+                    [(2, 0, 0), (3, 8, 0), (4, 0, 8), (5, 8, 8), (6, 0, 16), (7, 8, 16)]
+                };
+                for (t, ox, oy) in layout {
+                    ppu.oam[oam_idx] = OamEntry {
+                        x: bx + ox,
+                        y: by + oy,
+                        tile: tile_base + t,
+                        palette: 0,
+                        priority: 2,
+                        hflip,
+                        vflip: false,
+                        large: false,
+                        visible: true,
+                    };
+                    oam_idx += 1;
+                }
+            }
         }
-        // Render real ROM map NPCs (`MapNpcPtrs`, $C4/1A10) during interactive exploration (when fade is up)
+        // Render real ROM map NPCs (`MapNpcPtrs`, $C4/1A10) as 16x24 directional sprites during interactive exploration
         if self.fade_level >= 15 {
-            for npc in self.npcs.iter().take(24) {
-                if oam_idx >= 128 || (npc.x == 0 && npc.y == 0) {
+            for (npc_i, npc) in self.npcs.iter().take(12).enumerate() {
+                if oam_idx + 6 > 128 || (npc.x == 0 && npc.y == 0) {
                     continue;
                 }
                 let sx = (npc.x as f32 * 16.0 - self.camera_x).round() as i16;
                 let sy = (npc.y as f32 * 16.0 - self.camera_y).round() as i16;
                 if sx > -16 && sx < SCREEN_WIDTH as i16 + 16 && sy > -16 && sy < SCREEN_HEIGHT as i16 + 16 {
-                    let tile = if (npc.sprite_id as usize) < 24 {
-                        64 + (npc.sprite_id as u16) * 8
+                    let (pose_id, hflip) = field_walk_pose_id(npc.facing & 3, 0);
+                    let char_id = npc.sprite_id.min(23);
+                    let tile_base = 0x108u16 + (npc_i as u16) * 8;
+                    if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, char_id, pose_id) {
+                        for (t, bytes) in pose_tiles.iter().enumerate() {
+                            ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
+                        }
+                        let layout = if hflip {
+                            [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8), (7, 0, 16), (6, 8, 16)]
+                        } else {
+                            [(2, 0, 0), (3, 8, 0), (4, 0, 8), (5, 8, 8), (6, 0, 16), (7, 8, 16)]
+                        };
+                        for (t, ox, oy) in layout {
+                            ppu.oam[oam_idx] = OamEntry {
+                                x: sx + ox,
+                                y: (sy - 8) + oy,
+                                tile: tile_base + t,
+                                palette: npc.palette & 7,
+                                priority: 2,
+                                hflip,
+                                vflip: false,
+                                large: false,
+                                visible: true,
+                            };
+                            oam_idx += 1;
+                        }
                     } else {
-                        64 + ((npc.sprite_id as u16) % 24) * 8
-                    };
-                    ppu.oam[oam_idx] = OamEntry {
-                        x: sx,
-                        y: sy,
-                        tile,
-                        palette: npc.palette & 7,
-                        priority: 2,
-                        hflip: npc.facing == 3,
-                        vflip: false,
-                        large: true,
-                        visible: true,
-                    };
-                    oam_idx += 1;
+                        let tile = 64 + ((npc.sprite_id as u16) % 24) * 8;
+                        ppu.oam[oam_idx] = OamEntry {
+                            x: sx,
+                            y: sy,
+                            tile,
+                            palette: npc.palette & 7,
+                            priority: 2,
+                            hflip: npc.facing == 3,
+                            vflip: false,
+                            large: true,
+                            visible: true,
+                        };
+                        oam_idx += 1;
+                    }
                 }
             }
         }
@@ -974,10 +1022,11 @@ impl FieldState {
                     ..Default::default()
                 };
             }
+            let choco_frame = (((self.world_map.x.abs() + self.world_map.y.abs()) as u32) & 3) as u16;
             ppu.oam[0] = OamEntry {
                 x: 120,
                 y: if self.world_map.in_airship { 104 } else { 112 },
-                tile: 0,
+                tile: if self.world_map.on_chocobo { 128 + choco_frame * 2 } else { 0 },
                 palette: 0,
                 priority: 3,
                 hflip: false,
@@ -988,6 +1037,22 @@ impl FieldState {
         }
 
         ppu.render_frame(fb);
+    }
+}
+
+/// Map field facing (`0=up, 1=right, 2=down, 3=left`) and walk-cycle step (`0..3`)
+/// to the exact `_c2c745` (`$C2/C745`) pose ID and horizontal-flip flag.
+pub fn field_walk_pose_id(facing: u8, walk_step: u8) -> (u8, bool) {
+    let phase = match walk_step & 3 {
+        1 => 1,
+        3 => 2,
+        _ => 0,
+    };
+    match facing & 3 {
+        0 => (14 + phase, false), // WALKING_UP_1..3
+        1 => (4 + phase, true),   // WALKING_FORWARD_1..3 flipped right
+        2 => (1 + phase, false),  // WALKING_DOWN_1..3
+        _ => (4 + phase, false),  // WALKING_FORWARD_1..3 facing left
     }
 }
 

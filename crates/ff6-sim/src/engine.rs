@@ -454,10 +454,22 @@ impl Ff6Engine {
             self.treasure_bits = snap.treasure_bits;
         }
         let map_id = self.field.map_id;
-        let x = (self.field.party_x / 16.0) as u8;
-        let y = (self.field.party_y / 16.0) as u8;
+        let saved_px = self.field.party_x;
+        let saved_py = self.field.party_y;
+        let saved_cx = self.field.camera_x;
+        let saved_cy = self.field.camera_y;
+        let saved_layer = self.field.party_layer;
+        let saved_enc = self.field.encounter_accum;
+        let x = (saved_px / 16.0) as u8;
+        let y = (saved_py / 16.0) as u8;
         let facing = self.field.party_facing;
         self.field.load_map(&self.rom, &mut self.ppu, map_id, x, y, facing);
+        self.field.party_x = saved_px;
+        self.field.party_y = saved_py;
+        self.field.camera_x = saved_cx;
+        self.field.camera_y = saved_cy;
+        self.field.party_layer = saved_layer;
+        self.field.encounter_accum = saved_enc;
         if self.mode == GameMode::Battle {
             self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
         }

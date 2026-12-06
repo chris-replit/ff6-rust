@@ -305,6 +305,7 @@ pub const WORLD1_BG_PAL_ADDR: u32 = 0xD2_EC00;
 pub const WORLD1_TILEMAP_LZ_ADDR: u32 = 0xEE_D434;
 pub const WORLD1_GFX_LZ_ADDR: u32 = 0xEF_114F;
 pub const AIRSHIP_GFX1_LZ_ADDR: u32 = 0xEE_C702;
+pub const WORLD_CHOCO_GFX1_LZ_ADDR: u32 = 0xEF_C624;
 
 #[derive(Debug, Clone)]
 pub struct WorldMapRomData {
@@ -312,6 +313,7 @@ pub struct WorldMapRomData {
     pub tiles_gfx: Vec<u8>,
     pub palette_bgr555: Vec<u16>,
     pub airship_gfx: Vec<u8>,
+    pub chocobo_gfx: Vec<u8>,
     pub tile_props: Vec<u16>, // 256 u16 entries (`$EE/9B14` WoB or `$EE/9D14` WoR)
 }
 
@@ -329,6 +331,7 @@ impl WorldMapRomData {
         let tilemap = crate::codec::lzss::decompress(rom.hirom_tail(tm_addr)?)?;
         let tiles_gfx = crate::codec::lzss::decompress(rom.hirom_tail(gfx_addr)?)?;
         let airship_gfx = crate::codec::lzss::decompress(rom.hirom_tail(AIRSHIP_GFX1_LZ_ADDR)?)?;
+        let chocobo_gfx = crate::codec::lzss::decompress(rom.hirom_tail(WORLD_CHOCO_GFX1_LZ_ADDR)?)?;
         let pal_raw = rom.hirom_slice(pal_addr, 256)?;
         let mut palette_bgr555 = Vec::with_capacity(128);
         for chunk in pal_raw.chunks_exact(2) {
@@ -344,6 +347,7 @@ impl WorldMapRomData {
             tiles_gfx,
             palette_bgr555,
             airship_gfx,
+            chocobo_gfx,
             tile_props,
         })
     }

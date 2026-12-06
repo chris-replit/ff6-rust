@@ -950,3 +950,45 @@ fn phase13_rom_menu_portraits_and_battle_weapon_swings() {
         "OBJ palette 6 must hold MithrilBlade's real ROM AttackPal"
     );
 }
+
+#[test]
+fn phase14_field_16x24_walk_sprites_and_rom_world_chocobo() {
+    let rom = load_vanilla_rom();
+
+    // 1. Real ROM WorldChocoboGfx1 ($EF/C624) LZSS decompression
+    let wob = ff6_rom::field::WorldMapRomData::decode_wob(&rom).unwrap();
+    assert!(wob.chocobo_gfx.len() >= 1024, "WorldChocoboGfx1 must decompress real 4bpp tiles");
+    assert!(wob.chocobo_gfx.iter().any(|&b| b != 0));
+
+    // 2. Riding a Chocobo renders the real ROM Chocobo OAM tile (128..=135) on the World Map
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    engine.field.world_map.load_from_rom(&engine.rom, &mut engine.ppu);
+    assert!(engine.field.world_map.rom_chocobo_bytes >= 1024);
+    engine.field.world_map.active = true;
+    engine.field.world_map.on_chocobo = true;
+    engine.field.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &[]);
+    assert!(
+        (128..=135).contains(&engine.ppu.oam[0].tile),
+        "Riding Chocobo must render real ROM WorldChocoboGfx1 tile 128..=135"
+    );
+
+    // 3. Directional 3-frame walk pose mapping (`_c2c745`)
+    assert_eq!(ff6_sim::field::field_walk_pose_id(0, 0), (14, false)); // Up
+    assert_eq!(ff6_sim::field::field_walk_pose_id(1, 1), (5, true));   // Right (hflip)
+    assert_eq!(ff6_sim::field::field_walk_pose_id(2, 3), (3, false));  // Down
+    assert_eq!(ff6_sim::field::field_walk_pose_id(3, 0), (4, false));  // Left
+
+    // 4. Interactive field exploration composes 6 real 8x8 OAM tiles (16x24) for the player and swaps VRAM on turn
+    engine.field.world_map.active = false;
+    engine.field.fade_level = 15;
+    engine.field.party_facing = 2; // Down
+    engine.field.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &[]);
+    let player_tiles = engine.ppu.oam.iter().take(6).filter(|o| o.visible && (0x100..=0x107).contains(&o.tile)).count();
+    assert_eq!(player_tiles, 6, "Interactive player sprite must be composed of 6 real 8x8 tiles (16x24)");
+    let vram_down: Vec<u16> = engine.ppu.vram[(ff6_sim::field::VRAM_OBJ_CHR as usize + 0x1000)..(ff6_sim::field::VRAM_OBJ_CHR as usize + 0x1080)].to_vec();
+
+    engine.field.party_facing = 0; // Up
+    engine.field.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &[]);
+    let vram_up: Vec<u16> = engine.ppu.vram[(ff6_sim::field::VRAM_OBJ_CHR as usize + 0x1000)..(ff6_sim::field::VRAM_OBJ_CHR as usize + 0x1080)].to_vec();
+    assert_ne!(vram_down, vram_up, "Turning from Down to Up must upload distinct _c2c745 walk tiles");
+}
