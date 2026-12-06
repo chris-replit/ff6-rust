@@ -960,14 +960,18 @@ impl FieldState {
         let veh_gfx = read_vehicle_gfx(rom).ok();
         let mut veh_uploaded = false;
         let mut actor_slot = 0u16;
+        let mut party_actor_drawn = false;
         for actor in actors.iter().filter(|a| a.visible && a.id < 0x30).take(16) {
             let sx = (actor.x - self.camera_x).round() as i16;
             let sy = (actor.y - self.camera_y).round() as i16;
             if sx > -24 && sx < SCREEN_WIDTH as i16 + 24 && sy > -24 && sy < SCREEN_HEIGHT as i16 + 24 {
+                if actor.id == 0 {
+                    party_actor_drawn = true;
+                }
                 let veh_kind = (actor.vehicle >> 5) & 3;
                 let in_magitek = veh_kind == 2 || actor.vehicle == 2 || (actor.sprite_id as usize) >= 24;
                 if in_magitek {
-                    // 32x32 Magitek Armor from `vehicle.4bpp` (rows 4..7, tiles 128..255; 2x2 16x16 OAM sprites)
+                    // 32x32 Magitek Armor from `vehicle.4bpp` using exact SNES `DrawMagitek` tables (`obj.asm:1733-1758`)
                     if oam_idx + 4 <= 128 {
                         if let Some(veh) = veh_gfx {
                             if !veh_uploaded {
@@ -975,14 +979,9 @@ impl FieldState {
                                 ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh[..len]);
                                 veh_uploaded = true;
                             }
-                            let hflip = (actor.facing & 3) == 1;
-                            let quads: [(u16, i16, i16); 4] = match actor.facing & 3 {
-                                0 => [(128, 0, 0), (130, 16, 0), (160, 0, 16), (162, 16, 16)],
-                                2 => [(136, 0, 0), (138, 16, 0), (164, 0, 16), (166, 16, 16)],
-                                _ if hflip => [(170, 0, 0), (168, 16, 0), (174, 0, 16), (172, 16, 16)],
-                                _ => [(168, 0, 0), (170, 16, 0), (172, 0, 16), (174, 16, 16)],
-                            };
-                            for (tile, ox, oy) in quads {
+                            let walk_frame = (((actor.x.abs() + actor.y.abs()) as u32 / 8) & 3) as u8;
+                            let quads = magitek_quads(actor.facing & 3, walk_frame);
+                            for (tile, hflip, ox, oy) in quads {
                                 ppu.oam[oam_idx] = OamEntry {
                                     x: sx - 8 + ox,
                                     y: sy - 16 + oy,
@@ -1030,8 +1029,8 @@ impl FieldState {
                 }
             }
         }
-        // Always draw the interactive party leader when the player has control (even after map transitions).
-        if !self.event_cutscene_active && self.fade_level > 0 && oam_idx == 0 {
+        // Always draw the interactive party leader when the player has control (even after battle or map transitions).
+        if !self.event_cutscene_active && self.fade_level > 0 && !party_actor_drawn {
             let sx = (self.party_x - self.camera_x).round() as i16;
             let sy = (self.party_y - self.camera_y).round() as i16;
             if self.party_in_magitek {
@@ -1041,14 +1040,9 @@ impl FieldState {
                         ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh[..len]);
                         veh_uploaded = true;
                     }
-                    let hflip = (self.party_facing & 3) == 1;
-                    let quads: [(u16, i16, i16); 4] = match self.party_facing & 3 {
-                        0 => [(128, 0, 0), (130, 16, 0), (160, 0, 16), (162, 16, 16)],
-                        2 => [(136, 0, 0), (138, 16, 0), (164, 0, 16), (166, 16, 16)],
-                        _ if hflip => [(170, 0, 0), (168, 16, 0), (174, 0, 16), (172, 16, 16)],
-                        _ => [(168, 0, 0), (170, 16, 0), (172, 0, 16), (174, 16, 16)],
-                    };
-                    for (tile, ox, oy) in quads {
+                    let walk_frame = (((self.party_x.abs() + self.party_y.abs()) as u32 / 8) & 3) as u8;
+                    let quads = magitek_quads(self.party_facing & 3, walk_frame);
+                    for (tile, hflip, ox, oy) in quads {
                         if oam_idx < 128 {
                             ppu.oam[oam_idx] = OamEntry {
                                 x: (sx - 8 + ox).clamp(-16, 256),
@@ -1097,8 +1091,9 @@ impl FieldState {
                 }
             }
         }
-        // Render real ROM map NPCs (`MapNpcPtrs`, $C4/1A10) filtered by real ROM `InitNPCSwitch` ($C0/E0A0)
-        if self.fade_level > 0 {
+        // Render real ROM map NPCs (`MapNpcPtrs`, $C4/1A10) filtered by real ROM `InitNPCSwitch` ($C0/E0A0).
+        // Suppress map NPCs during the Map 20 opening narration pan so no townsperson peeks behind the prologue text.
+        if self.fade_level > 0 && !(self.map_id == 20 && self.event_cutscene_active) {
             let _ = veh_uploaded;
             let init_npc_switches = rom.hirom_slice(0xC0_E0A0, 128).ok();
             for (npc_i, npc) in self.npcs.iter().take(12).enumerate() {
@@ -1115,45 +1110,55 @@ impl FieldState {
                 let sy = (npc.y as f32 * 16.0 - self.camera_y).round() as i16;
                 if sx > -16 && sx < SCREEN_WIDTH as i16 + 16 && sy > -16 && sy < SCREEN_HEIGHT as i16 + 16 {
                     let (pose_id, hflip) = field_walk_pose_id(npc.facing & 3, 0);
-                    let char_id = npc.sprite_id.min(23);
                     let tile_base = 0x108u16 + (npc_i as u16) * 8;
-                    if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, char_id, pose_id) {
-                        for (t, bytes) in pose_tiles.iter().enumerate() {
-                            ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
-                        }
-                        let layout = if hflip {
-                            [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8), (7, 0, 16), (6, 8, 16)]
-                        } else {
-                            [(2, 0, 0), (3, 8, 0), (4, 0, 8), (5, 8, 8), (6, 0, 16), (7, 8, 16)]
-                        };
-                        for (t, ox, oy) in layout {
-                            ppu.oam[oam_idx] = OamEntry {
-                                x: sx + ox,
-                                y: (sy - 8) + oy,
-                                tile: tile_base + t,
-                                palette: npc.palette & 7,
-                                priority: 2,
-                                hflip,
-                                vflip: false,
-                                large: false,
-                                visible: true,
+                    if npc.sprite_id < 24 {
+                        if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, npc.sprite_id, pose_id) {
+                            for (t, bytes) in pose_tiles.iter().enumerate() {
+                                ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
+                            }
+                            let layout = if hflip {
+                                [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8), (7, 0, 16), (6, 8, 16)]
+                            } else {
+                                [(2, 0, 0), (3, 8, 0), (4, 0, 8), (5, 8, 8), (6, 0, 16), (7, 8, 16)]
                             };
-                            oam_idx += 1;
+                            for (t, ox, oy) in layout {
+                                ppu.oam[oam_idx] = OamEntry {
+                                    x: sx + ox,
+                                    y: (sy - 8) + oy,
+                                    tile: tile_base + t,
+                                    palette: npc.palette & 7,
+                                    priority: 2,
+                                    hflip,
+                                    vflip: false,
+                                    large: false,
+                                    visible: true,
+                                };
+                                oam_idx += 1;
+                            }
                         }
-                    } else {
-                        let tile = 64 + ((npc.sprite_id as u16) % 24) * 8;
-                        ppu.oam[oam_idx] = OamEntry {
-                            x: sx,
-                            y: sy,
-                            tile,
-                            palette: npc.palette & 7,
-                            priority: 2,
-                            hflip: npc.facing == 3,
-                            vflip: false,
-                            large: true,
-                            visible: true,
-                        };
-                        oam_idx += 1;
+                    } else if let Ok(raw) = ff6_rom::field::read_map_sprite_gfx(rom, npc.sprite_id, 6) {
+                        if raw.len() >= 6 * 32 {
+                            ppu.upload_vram_bytes(VRAM_OBJ_CHR + tile_base * 16, &raw[..6 * 32]);
+                            let layout = if hflip {
+                                [(1, 0, 0), (0, 8, 0), (3, 0, 8), (2, 8, 8), (5, 0, 16), (4, 8, 16)]
+                            } else {
+                                [(0, 0, 0), (1, 8, 0), (2, 0, 8), (3, 8, 8), (4, 0, 16), (5, 8, 16)]
+                            };
+                            for (t, ox, oy) in layout {
+                                ppu.oam[oam_idx] = OamEntry {
+                                    x: sx + ox,
+                                    y: (sy - 8) + oy,
+                                    tile: tile_base + t,
+                                    palette: npc.palette & 7,
+                                    priority: 2,
+                                    hflip,
+                                    vflip: false,
+                                    large: false,
+                                    visible: true,
+                                };
+                                oam_idx += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -1187,28 +1192,33 @@ impl FieldState {
                     }
                     ppu.upload_vram_bytes(VRAM_BG3_CHR + 0x80 * 8, &opaque_font);
                 }
-                // Upload solid blue fill (0xFD), horiz (0xFC), vert (0xFB), and rounded TL corner (0xFA)
+                // Upload solid blue fill (0xFD), horiz top (0xFC), vert left (0xFB), and rounded TL corner (0xFA)
+                // Clean transparent outside the border, crisp white rim, black inner outline, and HDMA lavender-to-navy fill.
                 let mut bg_tile = [0u8; 16];
                 let mut h_border = [0u8; 16];
                 let mut v_border = [0u8; 16];
                 let mut tl_corner = [0u8; 16];
                 let corner_p0: [u8; 8] = [0x00, 0x00, 0x1F, 0x3F, 0x3F, 0x3C, 0x3C, 0x3C];
-                let corner_p1: [u8; 8] = [0x00, 0x00, 0x00, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F];
+                let corner_p1: [u8; 8] = [0x00, 0x00, 0x1F, 0x3F, 0x3C, 0x3F, 0x3F, 0x3F];
                 for r in 0..8 {
                     bg_tile[r * 2] = 0x00;
                     bg_tile[r * 2 + 1] = 0xFF;
-                    if r == 2 || r == 5 {
-                        h_border[r * 2] = 0xFF;
+                    if r < 2 {
+                        h_border[r * 2] = 0x00;
                         h_border[r * 2 + 1] = 0x00;
-                    } else if r == 3 || r == 4 {
+                    } else if r == 2 || r == 3 {
                         h_border[r * 2] = 0xFF;
                         h_border[r * 2 + 1] = 0xFF;
+                    } else if r == 4 {
+                        h_border[r * 2] = 0xFF;
+                        h_border[r * 2 + 1] = 0x00;
                     } else {
                         h_border[r * 2] = 0x00;
                         h_border[r * 2 + 1] = 0xFF;
                     }
-                    v_border[r * 2] = 0x3C;
-                    v_border[r * 2 + 1] = 0xDF;
+                    // Left border: cols 0..1 transparent, cols 2..3 white (3), col 4 black (1), cols 5..7 blue fill (2)
+                    v_border[r * 2] = 0x38;
+                    v_border[r * 2 + 1] = 0x37;
                     tl_corner[r * 2] = corner_p0[r];
                     tl_corner[r * 2 + 1] = corner_p1[r];
                 }
@@ -1219,6 +1229,16 @@ impl FieldState {
                 let map_base = VRAM_BG3_MAP as usize;
                 let y_from = row_start.saturating_sub(1);
                 let y_to = (row_start + 5).min(26);
+                // Authentic SNES FF6 vertical lavender-blue to midnight-navy HDMA window gradient on BG3 color 2
+                let grad_top = y_from * 8;
+                let grad_bot = ((y_to + 1) * 8).min(SCREEN_HEIGHT);
+                for y in grad_top..grad_bot {
+                    let step = (y.saturating_sub(grad_top + 2) / 3) as i32;
+                    let r = (12 - step).clamp(0, 12) as u16;
+                    let g = (12 - step).clamp(0, 12) as u16;
+                    let b = (22 - step).clamp(5, 22) as u16;
+                    ppu.hdma[y].cgram_write = Some((2, r | (g << 5) | (b << 10)));
+                }
                 for y in y_from..=y_to {
                     for x in 1..31usize {
                         let entry: u16 = if y == y_from && x == 1 {
@@ -1229,10 +1249,14 @@ impl FieldState {
                             0xA000 | 0x00FA
                         } else if y == y_to && x == 30 {
                             0xE000 | 0x00FA
-                        } else if y == y_from || y == y_to {
+                        } else if y == y_from {
                             0x2000 | 0x00FC
-                        } else if x == 1 || x == 30 {
+                        } else if y == y_to {
+                            0xA000 | 0x00FC
+                        } else if x == 1 {
                             0x2000 | 0x00FB
+                        } else if x == 30 {
+                            0x6000 | 0x00FB
                         } else {
                             0x2000 | 0x00FD
                         };
@@ -1514,7 +1538,12 @@ pub fn format_dialog_for_display(raw: &str, max_width: usize) -> String {
         }
     }
 
-    let cleaned = cleaned.trim_end_matches('"').replace("  ", " ");
+    let cleaned = cleaned
+        .trim()
+        .trim_end_matches('"')
+        .trim_end()
+        .replace("  ", " ")
+        .replace("  ", " ");
     // Reflow soft single `{n}` line breaks (authored for FF6's proportional VWF width) into continuous
     // paragraphs before word-wrapping to `max_width`, while preserving speaker headers (`NAME:`) and blank lines.
     let mut paragraphs: Vec<String> = Vec::new();
@@ -1604,4 +1633,42 @@ pub fn draw_bg3_text_box_offset(ppu: &mut SPpu, x0: usize, y0: usize, width: usi
         }
         cx += 1;
     }
+}
+
+/// Exact SNES `DrawMagitek` 2x2 16x16 OAM tile formation (`reference/ff6disasm/src/field/obj.asm:1733-1758`).
+/// Returns `[(tile, hflip, dx, dy); 4]` for `(facing & 3)` in `{0=Up, 1=Right, 2=Down, 3=Left}` and `walk_frame & 3`.
+fn magitek_quads(facing: u8, walk_frame: u8) -> [(u16, bool, i16, i16); 4] {
+    const TL: [[u16; 4]; 4] = [
+        [0x2FAC, 0x2FC0, 0x2FAC, 0x2FC4], // Up
+        [0x6FCA, 0x6FE2, 0x6FCA, 0x6FEA], // Right
+        [0x2FA0, 0x2FA4, 0x2FA0, 0x2FA8], // Down
+        [0x2FC8, 0x2FE0, 0x2FC8, 0x2FE8], // Left
+    ];
+    const TR: [[u16; 4]; 4] = [
+        [0x6FAC, 0x6FC4, 0x6FAC, 0x6FC0], // Up
+        [0x6FC8, 0x6FE0, 0x6FC8, 0x6FE8], // Right
+        [0x6FA0, 0x6FA8, 0x6FA0, 0x6FA4], // Down
+        [0x2FCA, 0x2FE2, 0x2FCA, 0x2FEA], // Left
+    ];
+    const BL: [[u16; 4]; 4] = [
+        [0x2FAE, 0x2FC2, 0x2FAE, 0x2FC6], // Up
+        [0x6FCE, 0x6FE6, 0x6FCE, 0x6FEE], // Right
+        [0x2FA2, 0x2FA6, 0x2FA2, 0x2FAA], // Down
+        [0x2FCC, 0x2FE4, 0x2FCC, 0x2FEC], // Left
+    ];
+    const BR: [[u16; 4]; 4] = [
+        [0x6FAE, 0x6FC6, 0x6FAE, 0x6FC2], // Up
+        [0x6FCC, 0x6FE4, 0x6FCC, 0x6FEC], // Right
+        [0x6FA2, 0x6FAA, 0x6FA2, 0x6FA6], // Down
+        [0x2FCE, 0x2FE6, 0x2FCE, 0x2FEE], // Left
+    ];
+    let d = (facing & 3) as usize;
+    let f = (walk_frame & 3) as usize;
+    let decode = |w: u16, ox: i16, oy: i16| (((w & 0xFF).saturating_sub(0x20)), (w & 0x4000) != 0, ox, oy);
+    [
+        decode(TL[d][f], 0, 0),
+        decode(TR[d][f], 16, 0),
+        decode(BL[d][f], 0, 16),
+        decode(BR[d][f], 16, 16),
+    ]
 }

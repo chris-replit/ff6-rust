@@ -211,6 +211,7 @@ fn setup_engine(cli: &Cli, overlay: &mut DevOverlayState) -> Result<Ff6Engine, S
                 let mut shot_idx = 0usize;
                 let mut last_map = u16::MAX;
                 let mut map_captured = false;
+                let mut magitek_up_captured = false;
                 let mut last_dlg_id = u16::MAX;
                 let mut captured_interactive = false;
                 engine.start_new_game();
@@ -237,6 +238,19 @@ fn setup_engine(cli: &Cli, overlay: &mut DevOverlayState) -> Result<Ff6Engine, S
                             engine.event_vm.party_in_magitek,
                             engine.field.dialog.is_some()
                         );
+                    }
+                    if !magitek_up_captured && engine.field.map_id == 18 && engine.field.fade_level >= 15 {
+                        let magitek_up = engine
+                            .event_vm
+                            .actors
+                            .iter()
+                            .filter(|a| a.visible && a.id < 0x30 && (a.vehicle != 0) && (a.facing & 3) == 0)
+                            .count();
+                        if magitek_up >= 3 {
+                            magitek_up_captured = true;
+                            let _ = write_png(&out_dir.join("04b_magitek_up_map12.png"), &engine.framebuffer);
+                            println!("shot 04b_magitek_up_map12.png: magitek_up={magitek_up} f={f}");
+                        }
                     }
                     if let Some(d) = &engine.field.dialog {
                         if d.bottom_window && d.dialog_id != last_dlg_id && d.revealed_chars >= 20 {
