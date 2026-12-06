@@ -14,8 +14,8 @@ use ff6_apu::Ff6Apu;
 use ff6_ppu::{SPpu, FRAMEBUFFER_LEN};
 use ff6_rom::{
     battle::{read_battle_music_table, CharProp},
-    field::TitleScreenAssets,
-    sram::{SaveSlot, SramFile},
+    field::{TitleScreenAssets, TreasureKind},
+    sram::{SaveSlot, SramCharacter, SramFile},
     Rom,
 };
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,8 @@ pub struct EngineSnapshot {
     pub battle: BattleState,
     pub menu: MenuState,
     pub mod_data: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub treasure_bits: Vec<u8>,
 }
 
 pub struct Ff6Engine {
@@ -83,6 +85,8 @@ pub struct Ff6Engine {
     pub timeline: Vec<TimelineEvent>,
     pub sfx_timeline: Vec<u8>,
     pub title_frames: u32,
+    pub title_cursor: usize, // 0 = New Game, 1..=3 = Load SRAM Slot 1..3
+    pub treasure_bits: Vec<u8>, // 64 bytes = 512 bits ($1E40-$1E7F)
     pub title_assets: Option<TitleScreenAssets>,
 }
 
@@ -133,6 +137,8 @@ impl Ff6Engine {
             timeline: Vec::new(),
             sfx_timeline: Vec::new(),
             title_frames: 0,
+            title_cursor: 0,
+            treasure_bits: vec![0u8; 64],
             title_assets,
         };
         engine.log("boot", "Title screen initialized (cold boot)");
@@ -194,11 +200,99 @@ impl Ff6Engine {
         Ok(())
     }
 
+    pub fn get_treasure_bit(&self, bit: usize) -> bool {
+        let byte_idx = bit >> 3;
+        self.treasure_bits
+            .get(byte_idx)
+            .map(|&b| (b & (1 << (bit & 7))) != 0)
+            .unwrap_or(false)
+    }
+
+    pub fn set_treasure_bit(&mut self, bit: usize, value: bool) {
+        let byte_idx = bit >> 3;
+        if byte_idx >= self.treasure_bits.len() {
+            self.treasure_bits.resize(byte_idx + 1, 0);
+        }
+        if value {
+            self.treasure_bits[byte_idx] |= 1 << (bit & 7);
+        } else {
+            self.treasure_bits[byte_idx] &= !(1 << (bit & 7));
+        }
+    }
+
+    pub fn add_inventory_item(&mut self, item_id: u8, count: u8) {
+        if let Some(entry) = self.inventory.iter_mut().find(|(id, _)| *id == item_id) {
+            entry.1 = entry.1.saturating_add(count).min(99);
+        } else if self.inventory.len() < 256 {
+            self.inventory.push((item_id, count.min(99)));
+        }
+    }
+
+    pub fn remove_inventory_item(&mut self, item_id: u8, count: u8) {
+        if let Some(pos) = self.inventory.iter().position(|(id, _)| *id == item_id) {
+            if self.inventory[pos].1 <= count {
+                self.inventory.remove(pos);
+            } else {
+                self.inventory[pos].1 -= count;
+            }
+        }
+    }
+
+    /// Return 1-based slot numbers (1..=3) that hold a valid checksummed FF6 save in `self.sram`.
+    pub fn valid_sram_slots(&self) -> Vec<usize> {
+        (1..=3)
+            .filter(|&s| {
+                self.sram
+                    .load_slot(s)
+                    .map(|slot| slot.is_checksum_valid())
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
     fn apply_sram_slot(&mut self, slot: &SaveSlot) {
         self.gil = slot.gil();
         self.steps = slot.steps();
         let map_id = slot.map_id();
         let (x, y) = slot.party_xy();
+
+        // Restore party member stats from SRAM character records ($1600 + i*37)
+        for (i, member) in self.party.iter_mut().enumerate() {
+            if let Some(ch) = slot.character(i) {
+                if ch.max_hp > 0 {
+                    member.level = ch.level.max(1);
+                    member.hp = ch.current_hp as i32;
+                    member.max_hp = ch.max_hp as i32;
+                    member.mp = ch.current_mp as i32;
+                    member.max_mp = ch.max_mp as i32;
+                    member.vigor = ch.vigor;
+                    member.speed = ch.speed;
+                    member.stamina = ch.stamina;
+                    member.mag_pwr = ch.mag_pwr;
+                }
+            }
+        }
+
+        // Restore full inventory ($1869..$1A68)
+        let mut inv = Vec::new();
+        for idx in 0..256usize {
+            let (id, qty) = slot.inventory_slot(idx);
+            if id != 0xFF && qty > 0 {
+                inv.push((id, qty));
+            }
+        }
+        if !inv.is_empty() {
+            self.inventory = inv;
+        }
+
+        // Restore event bits ($1E80..$1F5F, 1792 bits) and treasure bits ($1E40..$1E7F, 512 bits)
+        for bit in 0..1792usize {
+            self.event_vm.set_bit(bit as u16, slot.get_event_bit(bit));
+        }
+        for bit in 0..512usize {
+            self.set_treasure_bit(bit, slot.get_treasure_bit(bit));
+        }
+
         self.mode = GameMode::Field;
         self.event_vm.active = false;
         self.field.load_map(&self.rom, &mut self.ppu, map_id, x, y, 2);
@@ -214,10 +308,70 @@ impl Ff6Engine {
     pub fn save_to_sram_slot(&mut self, slot_1based: usize) -> Vec<u8> {
         let mut slot = self.sram.load_slot(slot_1based).unwrap_or_else(|_| SaveSlot::new_empty());
         slot.set_gil(self.gil);
+        slot.raw[0x0266] = (self.steps & 0xFF) as u8;
+        slot.raw[0x0267] = ((self.steps >> 8) & 0xFF) as u8;
+        slot.raw[0x0268] = ((self.steps >> 16) & 0xFF) as u8;
         slot.set_map_id(self.field.map_id);
         let x = (self.field.party_x / 16.0).round().clamp(0.0, 255.0) as u8;
         let y = (self.field.party_y / 16.0).round().clamp(0.0, 255.0) as u8;
         slot.set_party_xy(x, y);
+
+        // Write party member stats to SRAM character records ($1600 + i*37)
+        for (i, member) in self.party.iter().enumerate().take(16) {
+            let mut ch = slot.character(i).unwrap_or(SramCharacter {
+                char_id: i as u8,
+                actor_id: i as u8,
+                name_raw: [0xFF; 6],
+                level: 1,
+                current_hp: 1,
+                max_hp: 1,
+                current_mp: 0,
+                max_mp: 0,
+                exp: 0,
+                status: 0,
+                status_extra: 0,
+                battle_cmds: [0, 1, 2, 3],
+                vigor: 30,
+                speed: 30,
+                stamina: 30,
+                mag_pwr: 30,
+                esper: 0xFF,
+                weapon: 0xFF,
+                shield: 0xFF,
+                helmet: 0xFF,
+                armor: 0xFF,
+                relic1: 0xFF,
+                relic2: 0xFF,
+            });
+            ch.level = member.level;
+            ch.current_hp = member.hp.clamp(0, 9999) as u16;
+            ch.max_hp = member.max_hp.clamp(1, 9999) as u16;
+            ch.current_mp = member.mp.clamp(0, 999) as u16;
+            ch.max_mp = member.max_mp.clamp(0, 999) as u16;
+            ch.vigor = member.vigor;
+            ch.speed = member.speed;
+            ch.stamina = member.stamina;
+            ch.mag_pwr = member.mag_pwr;
+            slot.set_character(i, &ch);
+        }
+
+        // Write full inventory ($1869..$1A68)
+        for idx in 0..256usize {
+            if let Some(&(id, qty)) = self.inventory.get(idx) {
+                slot.set_inventory_slot(idx, id, qty);
+            } else {
+                slot.set_inventory_slot(idx, 0xFF, 0);
+            }
+        }
+
+        // Write event bits ($1E80..$1F5F) and treasure bits ($1E40..$1E7F)
+        for bit in 0..1792usize {
+            slot.set_event_bit(bit, self.event_vm.get_bit(bit as u16));
+        }
+        for bit in 0..512usize {
+            slot.set_treasure_bit(bit, self.get_treasure_bit(bit));
+        }
+
         let _ = self.sram.save_slot(slot_1based, &mut slot);
         self.log("sram_save", format!("Saved native .srm slot {slot_1based}"));
         self.sram.raw.to_vec()
@@ -237,6 +391,7 @@ impl Ff6Engine {
             battle: self.battle.clone(),
             menu: self.menu.clone(),
             mod_data: self.mod_data.clone(),
+            treasure_bits: self.treasure_bits.clone(),
         }
     }
 
@@ -253,6 +408,9 @@ impl Ff6Engine {
         self.battle = snap.battle;
         self.menu = snap.menu;
         self.mod_data = snap.mod_data;
+        if !snap.treasure_bits.is_empty() {
+            self.treasure_bits = snap.treasure_bits;
+        }
         let map_id = self.field.map_id;
         let x = (self.field.party_x / 16.0) as u8;
         let y = (self.field.party_y / 16.0) as u8;
@@ -270,9 +428,30 @@ impl Ff6Engine {
         match self.mode {
             GameMode::Title => {
                 self.title_frames += 1;
+                let valid_slots = self.valid_sram_slots();
+                let num_choices = 1 + valid_slots.len(); // 0 = New Game, 1.. = valid slots
+                if self.title_cursor >= num_choices {
+                    self.title_cursor = 0;
+                }
+                if !valid_slots.is_empty() {
+                    if self.input.just_pressed_down() {
+                        self.title_cursor = (self.title_cursor + 1) % num_choices;
+                        self.play_sfx(0x20);
+                    } else if self.input.just_pressed_up() {
+                        self.title_cursor = (self.title_cursor + num_choices - 1) % num_choices;
+                        self.play_sfx(0x20);
+                    }
+                }
                 if self.input.just_pressed_a() || self.input.just_pressed_start() {
                     self.play_sfx(0x20);
-                    self.start_new_game();
+                    if self.title_cursor == 0 || valid_slots.is_empty() {
+                        self.start_new_game();
+                    } else if let Some(&slot_num) = valid_slots.get(self.title_cursor - 1) {
+                        if let Ok(slot) = self.sram.load_slot(slot_num) {
+                            self.apply_sram_slot(&slot);
+                            self.log("sram_load", format!("Title loaded SRAM slot {slot_num}"));
+                        }
+                    }
                 }
                 self.render_title();
             }
@@ -464,6 +643,97 @@ impl Ff6Engine {
                         "map_trigger",
                         format!("map={} ({tx},{ty}) -> $CA+{:06X}", self.field.map_id, trig.event_offset),
                     );
+                    return;
+                }
+            }
+            // Check real ROM ShortExit ($DF/BB00) and LongExit ($ED/F480) map transitions
+            if let Some((dest_map, dest_x, dest_y, dest_facing)) = self.field.check_exit(tx, ty) {
+                self.field.load_map(&self.rom, &mut self.ppu, dest_map, dest_x, dest_y, dest_facing);
+                self.log(
+                    "map_exit",
+                    format!("-> map={dest_map} ({dest_x},{dest_y})"),
+                );
+                return;
+            }
+        }
+
+        // Pressing A on field interacts with facing treasure chest (`TreasureProp`) or NPC (`MapNpcPtrs`)
+        if self.input.just_pressed_a() {
+            let (fx, fy) = self.field.facing_tile();
+            let cx = (self.field.party_x / 16.0).round() as u8;
+            let cy = (self.field.party_y / 16.0).round() as u8;
+            if let Some(chest) = self
+                .field
+                .treasures
+                .iter()
+                .find(|c| (c.x == fx && c.y == fy) || (c.x == cx && c.y == cy))
+                .copied()
+            {
+                if !self.get_treasure_bit(chest.bit_id as usize) {
+                    self.set_treasure_bit(chest.bit_id as usize, true);
+                    self.play_sfx(0x20);
+                    match chest.kind {
+                        TreasureKind::Gil(amt) => {
+                            self.gil = self.gil.saturating_add(amt).min(9_999_999);
+                            self.field.dialog = Some(crate::field::DialogWindow {
+                                dialog_id: 0,
+                                text: format!("Found {amt} GP!"),
+                                revealed_chars: 32,
+                                frames_shown: 0,
+                                wait_for_input: true,
+                                bottom_window: true,
+                            });
+                            self.log("treasure", format!("gil={amt} bit={}", chest.bit_id));
+                        }
+                        TreasureKind::Item(item_id) => {
+                            self.add_inventory_item(item_id, 1);
+                            self.field.dialog = Some(crate::field::DialogWindow {
+                                dialog_id: 0,
+                                text: format!("Received item #{item_id:02X}!"),
+                                revealed_chars: 32,
+                                frames_shown: 0,
+                                wait_for_input: true,
+                                bottom_window: true,
+                            });
+                            self.log("treasure", format!("item={item_id:#04X} bit={}", chest.bit_id));
+                        }
+                        TreasureKind::Monster(form_id) => {
+                            self.battle.start_formation(
+                                &self.rom,
+                                form_id as u16,
+                                self.party.clone(),
+                                false,
+                            );
+                            self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
+                            self.mode = GameMode::Battle;
+                            self.log("treasure", format!("monster_box form={form_id} bit={}", chest.bit_id));
+                        }
+                        TreasureKind::Empty => {
+                            self.field.dialog = Some(crate::field::DialogWindow {
+                                dialog_id: 0,
+                                text: "Empty!".to_string(),
+                                revealed_chars: 6,
+                                frames_shown: 0,
+                                wait_for_input: true,
+                                bottom_window: true,
+                            });
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some(npc) = self
+                .field
+                .npcs
+                .iter()
+                .find(|n| n.x == fx && n.y == fy)
+                .copied()
+            {
+                let offset = npc.event_addr.saturating_sub(0xCA_0000) as usize;
+                if offset > 0 {
+                    self.event_vm.start_event(offset);
+                    self.play_sfx(0x20);
+                    self.log("npc_talk", format!("npc sprite={} -> ${:06X}", npc.sprite_id, npc.event_addr));
                 }
             }
         }
@@ -592,6 +862,28 @@ impl Ff6Engine {
                 self.field.fade_speed = speed.max(1);
             }
             VmEffect::ScreenFlash { .. } => {}
+            VmEffect::GiveItem(item_id) => {
+                self.add_inventory_item(item_id, 1);
+            }
+            VmEffect::RemoveItem(item_id) => {
+                self.remove_inventory_item(item_id, 1);
+            }
+            VmEffect::GiveGil(amt) => {
+                self.gil = self.gil.saturating_add(amt as u32).min(9_999_999);
+            }
+            VmEffect::RemoveGil(amt) => {
+                self.gil = self.gil.saturating_sub(amt as u32);
+            }
+            VmEffect::RestoreHp => {
+                for m in &mut self.party {
+                    m.hp = m.max_hp;
+                }
+            }
+            VmEffect::RestoreMp => {
+                for m in &mut self.party {
+                    m.mp = m.max_mp;
+                }
+            }
         }
     }
 
@@ -623,6 +915,29 @@ impl Ff6Engine {
             self.ppu.vram.copy_from_slice(&assets.vram);
             for i in 0..128usize {
                 self.ppu.cgram[i] = assets.bg_cgram[i];
+            }
+        }
+        // When valid SRAM saves exist, draw New Game / Load Slot 1..3 selector on BG3
+        let valid_slots = self.valid_sram_slots();
+        if !valid_slots.is_empty() {
+            if let Ok(font_bytes) = self.rom.hirom_slice(ff6_rom::codec::text::SMALL_FONT_EN_GFX_ADDR, 0x0800) {
+                self.ppu.upload_vram_bytes(crate::field::VRAM_BG3_CHR, font_bytes);
+            }
+            self.ppu.bg3_top_priority = true;
+            self.ppu.bg[2].map_base = crate::field::VRAM_BG3_MAP;
+            self.ppu.bg[2].chr_base = crate::field::VRAM_BG3_CHR;
+            self.ppu.cgram[3] = 0x7FFF;
+            crate::field::clear_bg3(&mut self.ppu);
+            let pfx0 = if self.title_cursor == 0 { ">" } else { " " };
+            crate::field::draw_bg3_text_box(&mut self.ppu, 8, 19, 16, &format!("{pfx0}New Game"));
+            for (idx, &slot_num) in valid_slots.iter().enumerate() {
+                let pfx = if self.title_cursor == idx + 1 { ">" } else { " " };
+                let info = self
+                    .sram
+                    .load_slot(slot_num)
+                    .map(|s| format!("{pfx}Slot {slot_num} M{:03} {}G", s.map_id(), s.gil()))
+                    .unwrap_or_else(|_| format!("{pfx}Slot {slot_num}"));
+                crate::field::draw_bg3_text_box(&mut self.ppu, 8, 20 + idx, 18, &info);
             }
         }
         self.ppu.render_frame(&mut self.framebuffer);

@@ -747,6 +747,175 @@ pub fn read_map_sprite_gfx(rom: &Rom, sprite_id: u8, num_tiles: usize) -> Result
     Ok(bytes.to_vec())
 }
 
+pub const SHORT_EXIT_PTRS_ADDR: u32 = 0xDF_BB00;
+pub const LONG_EXIT_PTRS_ADDR: u32 = 0xED_F480;
+pub const TREASURE_PROP_BASE_ADDR: u32 = 0xED_8634;
+pub const MAP_NPC_PTRS_ADDR: u32 = 0xC4_1A10;
+
+/// Single-tile map exit (`ShortExitPtrs`, `$DF/BB00`, 6 bytes/entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortExit {
+    pub x: u8,
+    pub y: u8,
+    pub dest_map: u16,
+    pub dest_x: u8,
+    pub dest_y: u8,
+    pub dest_facing: u8,
+}
+
+/// Multi-tile line map exit (`LongExitPtrs`, `$ED/F480`, 7 bytes/entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LongExit {
+    pub x: u8,
+    pub y: u8,
+    pub horizontal: bool,
+    pub length: u8,
+    pub dest_map: u16,
+    pub dest_x: u8,
+    pub dest_y: u8,
+    pub dest_facing: u8,
+}
+
+impl LongExit {
+    pub fn contains(&self, tx: u8, ty: u8) -> bool {
+        if self.horizontal {
+            ty == self.y && tx >= self.x && tx < self.x.saturating_add(self.length)
+        } else {
+            tx == self.x && ty >= self.y && ty < self.y.saturating_add(self.length)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TreasureKind {
+    Gil(u32),
+    Item(u8),
+    Monster(u8),
+    Empty,
+}
+
+/// Map treasure chest (`TreasurePropPtrs` `$ED/82F4` -> `TreasureProp` `$ED/8634`, 5 bytes/entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreasureChest {
+    pub x: u8,
+    pub y: u8,
+    pub bit_id: u16,
+    pub kind: TreasureKind,
+}
+
+/// Map NPC definition (`MapNpcPtrs`, `$C4/1A10`, 9 bytes/entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapNpc {
+    pub event_addr: u32, // HiROM `$CA/0000 + offset`
+    pub palette: u8,
+    pub x: u8,
+    pub y: u8,
+    pub facing: u8,
+    pub sprite_id: u8,
+}
+
+pub fn decode_short_exits(rom: &Rom, map_id: u16) -> Result<Vec<ShortExit>> {
+    let idx = (map_id as usize).min(MAP_COUNT - 1) as u32;
+    let start = rom.hirom_u16(SHORT_EXIT_PTRS_ADDR + idx * 2)? as u32;
+    let end = rom.hirom_u16(SHORT_EXIT_PTRS_ADDR + (idx + 1) * 2)? as u32;
+    if end <= start {
+        return Ok(Vec::new());
+    }
+    let slice = rom.hirom_slice(SHORT_EXIT_PTRS_ADDR + start, (end - start) as usize)?;
+    let mut out = Vec::new();
+    for c in slice.chunks_exact(6) {
+        out.push(ShortExit {
+            x: c[0],
+            y: c[1],
+            dest_map: (c[2] as u16) | (((c[3] & 0x01) as u16) << 8),
+            dest_facing: (c[3] >> 4) & 0x03,
+            dest_x: c[4],
+            dest_y: c[5],
+        });
+    }
+    Ok(out)
+}
+
+pub fn decode_long_exits(rom: &Rom, map_id: u16) -> Result<Vec<LongExit>> {
+    let idx = (map_id as usize).min(MAP_COUNT - 1) as u32;
+    let start = rom.hirom_u16(LONG_EXIT_PTRS_ADDR + idx * 2)? as u32;
+    let end = rom.hirom_u16(LONG_EXIT_PTRS_ADDR + (idx + 1) * 2)? as u32;
+    if end <= start {
+        return Ok(Vec::new());
+    }
+    let slice = rom.hirom_slice(LONG_EXIT_PTRS_ADDR + start, (end - start) as usize)?;
+    let mut out = Vec::new();
+    for c in slice.chunks_exact(7) {
+        out.push(LongExit {
+            x: c[0],
+            y: c[1],
+            horizontal: (c[2] & 0x80) == 0,
+            length: (c[2] & 0x7F).saturating_add(1),
+            dest_map: (c[3] as u16) | (((c[4] & 0x01) as u16) << 8),
+            dest_facing: (c[4] >> 4) & 0x03,
+            dest_x: c[5],
+            dest_y: c[6],
+        });
+    }
+    Ok(out)
+}
+
+pub fn decode_treasures(rom: &Rom, map_id: u16) -> Result<Vec<TreasureChest>> {
+    let idx = (map_id as usize).min(MAP_COUNT - 1) as u32;
+    let start = rom.hirom_u16(TREASURE_PROP_PTRS_ADDR + idx * 2)? as u32;
+    let end = rom.hirom_u16(TREASURE_PROP_PTRS_ADDR + (idx + 1) * 2)? as u32;
+    if end <= start {
+        return Ok(Vec::new());
+    }
+    let slice = rom.hirom_slice(TREASURE_PROP_BASE_ADDR + start, (end - start) as usize)?;
+    let mut out = Vec::new();
+    for c in slice.chunks_exact(5) {
+        let sw_lo = c[2] as u16;
+        let sw_hi = c[3];
+        let bit_id = sw_lo | (((sw_hi & 0x01) as u16) << 8);
+        let contents = c[4];
+        let kind = if (sw_hi & 0x80) != 0 {
+            TreasureKind::Gil((contents as u32) * 100)
+        } else if (sw_hi & 0x40) != 0 {
+            TreasureKind::Item(contents)
+        } else if (sw_hi & 0x20) != 0 {
+            TreasureKind::Monster(contents)
+        } else {
+            TreasureKind::Empty
+        };
+        out.push(TreasureChest {
+            x: c[0],
+            y: c[1],
+            bit_id,
+            kind,
+        });
+    }
+    Ok(out)
+}
+
+pub fn decode_map_npcs(rom: &Rom, map_id: u16) -> Result<Vec<MapNpc>> {
+    let idx = (map_id as usize).min(MAP_COUNT - 1) as u32;
+    let start = rom.hirom_u16(MAP_NPC_PTRS_ADDR + idx * 2)? as u32;
+    let end = rom.hirom_u16(MAP_NPC_PTRS_ADDR + (idx + 1) * 2)? as u32;
+    if end <= start {
+        return Ok(Vec::new());
+    }
+    let slice = rom.hirom_slice(MAP_NPC_PTRS_ADDR + start, (end - start) as usize)?;
+    let mut out = Vec::new();
+    for c in slice.chunks_exact(9) {
+        let ev_off = (c[0] as u32) | ((c[1] as u32) << 8) | (((c[2] & 0x03) as u32) << 16);
+        out.push(MapNpc {
+            event_addr: 0xCA_0000 + ev_off,
+            palette: (c[2] >> 2) & 0x07,
+            x: c[4] & 0x7F,
+            y: c[5] & 0x3F,
+            facing: (c[5] >> 6) & 0x03,
+            sprite_id: c[6],
+        });
+    }
+    Ok(out)
+}
+
 /// Decoded real-ROM Battle Background (`$E7/0000` `BattleBGProp`, `$E7/0150` `BattleBGPal`,
 /// `$E7/1650` `BattleBGGfxPtrs`, `$E7/1848` `BattleBGTilesPtrs`).
 #[derive(Debug, Clone)]

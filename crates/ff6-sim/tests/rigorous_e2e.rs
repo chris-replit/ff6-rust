@@ -304,3 +304,85 @@ fn full_bank_c3_menu_suite_input_replay() {
     assert_ne!(engine.ppu.cgram[0], cgram0_before, "Config Window Color must switch real ROM WindowPal CGRAM");
     press(&mut engine, Joypad { b: true, ..Default::default() });
 }
+
+#[test]
+fn phase3_full_sram_title_load_map_exits_chests_and_npcs() {
+    let rom = load_vanilla_rom();
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+
+    // 1. Verify real ROM map exits, NPCs, and treasures decode cleanly on Map 19 (Narshe)
+    engine.field.load_map(&engine.rom, &mut engine.ppu, 19, 35, 2, 0);
+    engine.mode = GameMode::Field;
+    engine.event_vm.active = false;
+    assert!(!engine.field.long_exits.is_empty(), "Map 19 must decode real ROM LongExits ($ED/F480)");
+    assert!(!engine.field.npcs.is_empty(), "Map 19 must decode real ROM MapNpcs ($C4/1A10)");
+
+    // Step north onto Map 19's LongExit[0] (y=1, x=35..40 -> dest_map=39)
+    let mut up = Joypad::default();
+    up.up = true;
+    for _ in 0..12 {
+        engine.tick(up);
+        if engine.field.map_id != 19 {
+            break;
+        }
+    }
+    assert_ne!(engine.field.map_id, 19, "Stepping onto ROM LongExit must transition to destination map");
+
+    // 2. Find a map with real ROM treasures (scan maps 1..100) and open a chest with A
+    let mut found_chest_map = None;
+    for mid in 1..100u16 {
+        if let Ok(chests) = ff6_rom::field::decode_treasures(&engine.rom, mid) {
+            if let Some(c) = chests.into_iter().find(|c| {
+                matches!(
+                    c.kind,
+                    ff6_rom::field::TreasureKind::Item(_) | ff6_rom::field::TreasureKind::Gil(_)
+                )
+            }) {
+                found_chest_map = Some((mid, c));
+                break;
+            }
+        }
+    }
+    let (chest_map, chest) = found_chest_map.expect("ROM must contain real treasure chests");
+    engine.field.load_map(&engine.rom, &mut engine.ppu, chest_map, chest.x, chest.y, 2);
+    let gil_before = engine.gil;
+    let inv_before = engine.inventory.len();
+    let mut press_a = Joypad::default();
+    press_a.a = true;
+    engine.tick(Joypad::default());
+    engine.tick(press_a);
+    assert!(engine.get_treasure_bit(chest.bit_id as usize), "Opening chest must set its treasure bit");
+    assert!(
+        engine.gil > gil_before || engine.inventory.len() > inv_before || engine.field.dialog.is_some(),
+        "Opening real ROM chest must award gil/item"
+    );
+
+    // 3. Full SRAM roundtrip: party stats, inventory, gil, event bits, treasure bits + Title Screen Load Slot 1!
+    engine.party[0].hp = 42;
+    engine.party[0].mp = 17;
+    engine.party[0].level = 12;
+    engine.gil = 7654;
+    engine.add_inventory_item(0xE9, 5);
+    engine.event_vm.set_bit(0x0123, true);
+    let sram_bytes = engine.save_to_sram_slot(1);
+
+    let mut fresh = Ff6Engine::new_with_apu(load_vanilla_rom(), false);
+    fresh.sram = ff6_rom::sram::SramFile::from_bytes(&sram_bytes).unwrap();
+    assert_eq!(fresh.valid_sram_slots(), vec![1]);
+    // On Title screen: Down selects Slot 1, then A loads it!
+    let mut down = Joypad::default();
+    down.down = true;
+    fresh.tick(Joypad::default());
+    fresh.tick(down);
+    assert_eq!(fresh.title_cursor, 1);
+    fresh.tick(Joypad::default());
+    fresh.tick(press_a);
+    assert_eq!(fresh.mode, GameMode::Field);
+    assert_eq!(fresh.gil, 7654);
+    assert_eq!(fresh.party[0].hp, 42);
+    assert_eq!(fresh.party[0].mp, 17);
+    assert_eq!(fresh.party[0].level, 12);
+    assert!(fresh.inventory.iter().any(|&(id, q)| id == 0xE9 && q == 5));
+    assert!(fresh.event_vm.get_bit(0x0123));
+    assert!(fresh.get_treasure_bit(chest.bit_id as usize));
+}

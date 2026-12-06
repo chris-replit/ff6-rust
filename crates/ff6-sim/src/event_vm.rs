@@ -50,6 +50,12 @@ pub enum VmEffect {
     ScreenFlash {
         color_rgb: [u8; 3],
     },
+    GiveItem(u8),
+    RemoveItem(u8),
+    GiveGil(u16),
+    RemoveGil(u16),
+    RestoreHp,
+    RestoreMp,
 }
 
 /// Active actor / NPC / camera object controlled by Event VM queues (`$00..$34`).
@@ -555,6 +561,40 @@ impl EventVm {
                     });
                     self.wait_frames = 2;
                     break;
+                }
+                // $80: Give item to inventory
+                0x80 => {
+                    let item_id = self.read_u8(rom, self.pc + 1);
+                    self.pc += 2;
+                    effects.push(VmEffect::GiveItem(item_id));
+                }
+                // $81: Remove item from inventory
+                0x81 => {
+                    let item_id = self.read_u8(rom, self.pc + 1);
+                    self.pc += 2;
+                    effects.push(VmEffect::RemoveItem(item_id));
+                }
+                // $84: Give GP (16-bit)
+                0x84 => {
+                    let amt = self.read_u16(rom, self.pc + 1);
+                    self.pc += 3;
+                    effects.push(VmEffect::GiveGil(amt));
+                }
+                // $85: Remove GP (16-bit)
+                0x85 => {
+                    let amt = self.read_u16(rom, self.pc + 1);
+                    self.pc += 3;
+                    effects.push(VmEffect::RemoveGil(amt));
+                }
+                // $8B: Restore party HP to max
+                0x8B => {
+                    self.pc += 1;
+                    effects.push(VmEffect::RestoreHp);
+                }
+                // $8C: Restore party MP to max
+                0x8C => {
+                    self.pc += 1;
+                    effects.push(VmEffect::RestoreMp);
                 }
                 // $91..$96: Timed pauses (15, 30, 45, 60, 120 frames)
                 0x91 => { self.pc += 1; self.wait_frames = 15; break; }

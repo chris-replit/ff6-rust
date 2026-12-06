@@ -207,6 +207,26 @@ impl SaveSlot {
         self.raw[0x0967] = y;
     }
 
+    /// Treasure chest opened bit space (`$1E40–$1E7F`, slot offset `0x0840..0x0880`, 512 bits).
+    pub fn get_treasure_bit(&self, bit: usize) -> bool {
+        let byte_idx = 0x0840 + (bit >> 3);
+        if byte_idx >= 0x0880 {
+            return false;
+        }
+        (self.raw[byte_idx] & (1 << (bit & 7))) != 0
+    }
+
+    pub fn set_treasure_bit(&mut self, bit: usize, value: bool) {
+        let byte_idx = 0x0840 + (bit >> 3);
+        if byte_idx < 0x0880 {
+            if value {
+                self.raw[byte_idx] |= 1 << (bit & 7);
+            } else {
+                self.raw[byte_idx] &= !(1 << (bit & 7));
+            }
+        }
+    }
+
     /// Event & NPC bit space (`$1E80–$1F5F`, slot offset `0x0880..0x0960`, 1,792 bits).
     pub fn get_event_bit(&self, bit: usize) -> bool {
         let byte_idx = 0x0880 + (bit >> 3);

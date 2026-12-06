@@ -809,6 +809,53 @@ impl BattleState {
                     self.event_vm.events_fired.push(format!("BattleEvent#{ev_id}"));
                     pc += 1;
                 }
+                MonsterAiOp::Condition(cond, arg1, arg2) => {
+                    let satisfied = match cond {
+                        0x04 => {
+                            // Elemental hit / generic condition: treat as false unless turn > 0
+                            self.event_vm.turn_counter > 0
+                        }
+                        0x06 => {
+                            // Self HP below arg2 * 128
+                            self.enemies[enemy_idx].stats.hp < (arg2 as i32) * 128
+                        }
+                        0x07 => {
+                            // Self MP below arg2
+                            self.enemies[enemy_idx].stats.mp < (arg2 as i32)
+                        }
+                        0x08 => {
+                            // Self has status bit
+                            (self.enemies[enemy_idx].stats.status & (1u32 << (arg2 & 31))) != 0
+                        }
+                        0x0B => {
+                            // Turn counter >= arg1
+                            self.event_vm.turn_counter >= (arg1 as u32)
+                        }
+                        0x10 => {
+                            // Alive enemy count <= arg2
+                            self.enemies.iter().filter(|e| e.alive).count() <= (arg2 as usize)
+                        }
+                        0x11 => {
+                            // Alive party count <= arg2
+                            self.party.iter().filter(|p| p.alive).count() <= (arg2 as usize)
+                        }
+                        _ => false,
+                    };
+                    pc += 1;
+                    if !satisfied {
+                        // Skip forward to matching EndIfOrSection (`$FE`) or EndScript (`$FF`)
+                        while pc < script.len() {
+                            if matches!(
+                                script[pc],
+                                MonsterAiOp::EndIfOrSection | MonsterAiOp::EndScript
+                            ) {
+                                pc += 1;
+                                break;
+                            }
+                            pc += 1;
+                        }
+                    }
+                }
                 MonsterAiOp::EndScript => {
                     pc = 0;
                     break;

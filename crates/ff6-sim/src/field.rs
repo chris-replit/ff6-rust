@@ -12,8 +12,10 @@ use ff6_rom::{
         text::{small_font_tile_index, SMALL_FONT_EN_GFX_ADDR},
     },
     field::{
-        decode_map_event_triggers, read_map_sprite_gfx, DecodedMapAssets, MapEventTrigger,
-        MapParallax, MapProp, OpeningMarchAssets, WorldMapRomData,
+        decode_long_exits, decode_map_event_triggers, decode_map_npcs, decode_short_exits,
+        decode_treasures, read_map_sprite_gfx, DecodedMapAssets, LongExit, MapEventTrigger,
+        MapNpc, MapParallax, MapProp, OpeningMarchAssets, ShortExit, TreasureChest,
+        WorldMapRomData,
     },
     Rom,
 };
@@ -180,6 +182,10 @@ pub struct FieldState {
     pub bg3_foreground: bool,
     pub party_layer: u8,
     pub triggers: Vec<MapEventTrigger>,
+    pub short_exits: Vec<ShortExit>,
+    pub long_exits: Vec<LongExit>,
+    pub treasures: Vec<TreasureChest>,
+    pub npcs: Vec<MapNpc>,
     pub rom_bg1_tiles: usize,
     pub rom_bg2_tiles: usize,
     pub bg1_high_priority_tiles: usize,
@@ -234,6 +240,10 @@ impl Default for FieldState {
             bg3_foreground: false,
             party_layer: 0,
             triggers: Vec::new(),
+            short_exits: Vec::new(),
+            long_exits: Vec::new(),
+            treasures: Vec::new(),
+            npcs: Vec::new(),
             rom_bg1_tiles: 0,
             rom_bg2_tiles: 0,
             bg1_high_priority_tiles: 0,
@@ -264,6 +274,10 @@ impl FieldState {
         self.loaded_once = true;
 
         self.triggers = decode_map_event_triggers(rom, map_id).unwrap_or_default();
+        self.short_exits = decode_short_exits(rom, map_id).unwrap_or_default();
+        self.long_exits = decode_long_exits(rom, map_id).unwrap_or_default();
+        self.treasures = decode_treasures(rom, map_id).unwrap_or_default();
+        self.npcs = decode_map_npcs(rom, map_id).unwrap_or_default();
         self.party_layer = 0;
 
         if let Ok(prop) = MapProp::decode(rom, map_id as usize) {
@@ -315,6 +329,30 @@ impl FieldState {
     }
 
     /// Return the real ROM `MapTileProp` `(low, high)` bytes at metatile `(tx, ty)`.
+    /// Check if tile `(tx, ty)` matches a real ROM `ShortExit` (`$DF/BB00`) or `LongExit` (`$ED/F480`).
+    pub fn check_exit(&self, tx: u8, ty: u8) -> Option<(u16, u8, u8, u8)> {
+        if let Some(ex) = self.short_exits.iter().find(|e| e.x == tx && e.y == ty) {
+            return Some((ex.dest_map, ex.dest_x, ex.dest_y, ex.dest_facing));
+        }
+        if let Some(ex) = self.long_exits.iter().find(|e| e.contains(tx, ty)) {
+            return Some((ex.dest_map, ex.dest_x, ex.dest_y, ex.dest_facing));
+        }
+        None
+    }
+
+    /// Tile immediately in front of the player based on `party_facing` (0=up, 1=right, 2=down, 3=left).
+    pub fn facing_tile(&self) -> (u8, u8) {
+        let tx = (self.party_x / 16.0).round() as i32;
+        let ty = (self.party_y / 16.0).round() as i32;
+        let (dx, dy) = match self.party_facing {
+            0 => (0, -1),
+            1 => (1, 0),
+            2 => (0, 1),
+            _ => (-1, 0),
+        };
+        ((tx + dx).clamp(0, 255) as u8, (ty + dy).clamp(0, 255) as u8)
+    }
+
     pub fn tile_prop_at(&self, tx: usize, ty: usize) -> (u8, u8) {
         if self.bg1_layout.is_empty() || self.tile_props.is_empty() {
             return (0x03, 0);
@@ -739,6 +777,36 @@ impl FieldState {
                 large: true,
                 visible: true,
             };
+            oam_idx = 1;
+        }
+        // Render real ROM map NPCs (`MapNpcPtrs`, $C4/1A10) during interactive exploration (when fade is up)
+        if self.fade_level >= 15 {
+            for npc in self.npcs.iter().take(24) {
+                if oam_idx >= 128 || (npc.x == 0 && npc.y == 0) {
+                    continue;
+                }
+                let sx = (npc.x as f32 * 16.0 - self.camera_x).round() as i16;
+                let sy = (npc.y as f32 * 16.0 - self.camera_y).round() as i16;
+                if sx > -16 && sx < SCREEN_WIDTH as i16 + 16 && sy > -16 && sy < SCREEN_HEIGHT as i16 + 16 {
+                    let tile = if (npc.sprite_id as usize) < 24 {
+                        64 + (npc.sprite_id as u16) * 8
+                    } else {
+                        64 + ((npc.sprite_id as u16) % 24) * 8
+                    };
+                    ppu.oam[oam_idx] = OamEntry {
+                        x: sx,
+                        y: sy,
+                        tile,
+                        palette: npc.palette & 7,
+                        priority: 2,
+                        hflip: npc.facing == 3,
+                        vflip: false,
+                        large: true,
+                        visible: true,
+                    };
+                    oam_idx += 1;
+                }
+            }
         }
 
         // Clear and draw BG3 dialog / caption text using real ROM `small_font.en.2bpp`
