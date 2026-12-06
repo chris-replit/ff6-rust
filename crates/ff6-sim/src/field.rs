@@ -992,7 +992,7 @@ impl FieldState {
                 } else if oam_idx + 6 <= 128 {
                     let walk_step = ((actor.x.abs() + actor.y.abs()) as u32 / 6) as u8;
                     let (pose_id, hflip) = field_walk_pose_id(actor.facing & 3, walk_step);
-                    let tile_base = 0x20u16 + actor_slot * 8;
+                    let tile_base = 0x170u16 + actor_slot * 8;
                     if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, actor.sprite_id, pose_id) {
                         for (t, bytes) in pose_tiles.iter().enumerate() {
                             ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
