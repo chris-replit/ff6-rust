@@ -81,7 +81,14 @@ fn dnd5e_ruleset_runs_alongside_ff6_vanilla_with_persisted_mod_data_and_ui() {
     for f in 0..600u32 {
         let mut joy = Joypad::default();
         if f % 4 == 0 {
-            joy.a = true;
+            if matches!(engine.battle.ui_phase, ff6_sim::battle::BattleUiPhase::Command)
+                && engine.battle.active_actor_slot.is_some()
+                && engine.battle.cursor_cmd == 0
+            {
+                joy.down = true; // Select MagiTek submenu
+            } else {
+                joy.a = true;
+            }
         }
         engine.tick(joy);
         if engine.battle.combat_log.iter().any(|l| l.contains("d20(")) {

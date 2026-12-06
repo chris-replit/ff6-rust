@@ -217,6 +217,7 @@ fn setup_engine(cli: &Cli, overlay: &mut DevOverlayState) -> Result<Ff6Engine, S
                 let mut mode7_captured = false;
                 let mut battle_cmd_captured = false;
                 let mut battle_target_captured = false;
+                let mut battle_victory_captured = false;
                 let mut won_first_battle = false;
                 let mut post_battle_frames = 0u32;
                 let mut in_battle_last = false;
@@ -224,6 +225,11 @@ fn setup_engine(cli: &Cli, overlay: &mut DevOverlayState) -> Result<Ff6Engine, S
                 for f in 0..18000u32 {
                     let mut pad = ff6_sim::Joypad::default();
                     if engine.mode == GameMode::Battle {
+                        if !battle_victory_captured && engine.battle.victory_frames > 0 {
+                            battle_victory_captured = true;
+                            let _ = write_png(&out_dir.join("21b_battle_victory.png"), &engine.framebuffer);
+                            println!("shot 21b_battle_victory.png: f={f}");
+                        }
                         if !battle_cmd_captured && engine.battle.active_actor_slot.is_some() {
                             battle_cmd_captured = true;
                             let _ = write_png(&out_dir.join("20_battle_cmd.png"), &engine.framebuffer);
@@ -240,14 +246,13 @@ fn setup_engine(cli: &Cli, overlay: &mut DevOverlayState) -> Result<Ff6Engine, S
                     } else if engine.field.dialog.is_some() && f % 60 == 59 {
                         pad.a = true;
                     } else if engine.field.map_id == 19 && (!engine.event_vm.active || engine.event_vm.user_controlled) {
-                        // Walk north in Narshe to trigger the real first battle and inspect post-battle Narshe
+                        // Walk north in Narshe through both ambushes (first Guards, then Guards + Lobo dogs)
                         pad.up = true;
                     }
                     engine.tick(pad);
 
                     if in_battle_last && engine.mode == GameMode::Field {
                         won_first_battle = true;
-                        post_battle_frames = 0;
                     }
                     in_battle_last = engine.mode == GameMode::Battle;
 
@@ -283,6 +288,10 @@ fn setup_engine(cli: &Cli, overlay: &mut DevOverlayState) -> Result<Ff6Engine, S
                                 let name = format!("{shot_idx:02}_dlg_{:03X}_map{:02X}.png", d.dialog_id, engine.field.map_id);
                                 let _ = write_png(&out_dir.join(&name), &engine.framebuffer);
                                 println!("shot {name}: text={:?}", &d.text[..d.text.len().min(60)]);
+                                if won_first_battle && engine.field.map_id == 19 {
+                                    // Captured second Narshe ambush (Guards + Lobo dogs)!
+                                    break;
+                                }
                             }
                         }
                         if won_first_battle {
@@ -296,6 +305,8 @@ fn setup_engine(cli: &Cli, overlay: &mut DevOverlayState) -> Result<Ff6Engine, S
                                     engine.field.party_y,
                                     engine.field.party_in_magitek
                                 );
+                            }
+                            if post_battle_frames > 600 {
                                 break;
                             }
                         }

@@ -1202,6 +1202,16 @@ impl Ff6Engine {
         match eff {
             VmEffect::LoadMap { map_id, x, y, facing, with_fade } => {
                 self.field.load_map(&self.rom, &mut self.ppu, map_id, x, y, facing);
+                // Sync Map NPC sprite IDs & palettes (`MapNpcPtrs`, $C4/1A10) into Event VM slots 0x10..0x2F
+                // so cutscene actors (e.g. Narshe Guards spr=52 and Lobo dogs spr=25) use their real ROM sprites.
+                for (i, npc) in self.field.npcs.iter().enumerate() {
+                    let slot = 0x10 + i;
+                    if let Some(actor) = self.event_vm.actors.get_mut(slot) {
+                        actor.sprite_id = npc.sprite_id;
+                        actor.palette = npc.palette;
+                        actor.facing = npc.facing;
+                    }
+                }
                 if let Some(p0) = self.event_vm.actors.first_mut() {
                     p0.x = x as f32 * 16.0;
                     p0.y = y as f32 * 16.0;

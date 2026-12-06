@@ -969,10 +969,10 @@ impl FieldState {
                     party_actor_drawn = true;
                 }
                 let veh_kind = (actor.vehicle >> 5) & 3;
-                let in_magitek = veh_kind == 2 || actor.vehicle == 2 || (actor.sprite_id as usize) >= 24;
+                let in_magitek = veh_kind == 2 || actor.vehicle == 2;
                 if in_magitek {
-                    // 32x32 Magitek Armor from `vehicle.4bpp` using exact SNES `DrawMagitek` tables (`obj.asm:1733-1758`)
-                    if oam_idx + 4 <= 128 {
+                    // 32x32 Magitek Armor (`vehicle.4bpp`, palette 7) + 16x16 rider sprite on top (`obj.asm:1581-1758`)
+                    if oam_idx + 8 <= 128 {
                         if let Some(veh) = veh_gfx {
                             if !veh_uploaded {
                                 let len = veh.len().min(0x2000);
@@ -980,13 +980,47 @@ impl FieldState {
                                 veh_uploaded = true;
                             }
                             let walk_frame = (((actor.x.abs() + actor.y.abs()) as u32 / 8) & 3) as u8;
+                            let bob = (walk_frame & 1) as i16;
+                            // Draw 16x16 pilot head+shoulders first (lower OAM index = higher priority on SNES)
+                            let (rider_pose, rider_hflip) = field_walk_pose_id(actor.facing & 3, 0);
+                            let rider_tile_base = 0x170u16 + actor_slot * 8;
+                            if let Ok(pose_tiles) =
+                                ff6_rom::battle::decode_battle_char_pose(rom, actor.sprite_id.min(23), rider_pose)
+                            {
+                                for (t, bytes) in pose_tiles.iter().enumerate() {
+                                    ppu.upload_vram_bytes(
+                                        VRAM_OBJ_CHR + (rider_tile_base + t as u16) * 16,
+                                        bytes,
+                                    );
+                                }
+                                let rider_layout = if rider_hflip {
+                                    [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8)]
+                                } else {
+                                    [(2, 0, 0), (3, 8, 0), (4, 0, 8), (5, 8, 8)]
+                                };
+                                for (t, ox, oy) in rider_layout {
+                                    ppu.oam[oam_idx] = OamEntry {
+                                        x: sx + ox,
+                                        y: sy - 22 + bob + oy,
+                                        tile: rider_tile_base + t,
+                                        palette: actor.palette & 7,
+                                        priority: 2,
+                                        hflip: rider_hflip,
+                                        vflip: false,
+                                        large: false,
+                                        visible: true,
+                                    };
+                                    oam_idx += 1;
+                                }
+                                actor_slot = actor_slot.saturating_add(1);
+                            }
                             let quads = magitek_quads(actor.facing & 3, walk_frame);
                             for (tile, hflip, ox, oy) in quads {
                                 ppu.oam[oam_idx] = OamEntry {
                                     x: sx - 8 + ox,
                                     y: sy - 16 + oy,
                                     tile,
-                                    palette: actor.palette & 7,
+                                    palette: 7, // Exact `DrawMagitek` palette 7 (`$2FAC` bits 11-9 = 7)
                                     priority: 2,
                                     hflip,
                                     vflip: false,
@@ -1001,30 +1035,56 @@ impl FieldState {
                     let walk_step = ((actor.x.abs() + actor.y.abs()) as u32 / 6) as u8;
                     let (pose_id, hflip) = field_walk_pose_id(actor.facing & 3, walk_step);
                     let tile_base = 0x170u16 + actor_slot * 8;
-                    if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, actor.sprite_id, pose_id) {
-                        for (t, bytes) in pose_tiles.iter().enumerate() {
-                            ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
-                        }
-                        let layout = if hflip {
-                            [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8), (7, 0, 16), (6, 8, 16)]
-                        } else {
-                            [(2, 0, 0), (3, 8, 0), (4, 0, 8), (5, 8, 8), (6, 0, 16), (7, 8, 16)]
-                        };
-                        for (t, ox, oy) in layout {
-                            ppu.oam[oam_idx] = OamEntry {
-                                x: sx + ox,
-                                y: (sy - 8) + oy,
-                                tile: tile_base + t,
-                                palette: actor.palette & 7,
-                                priority: 2,
-                                hflip,
-                                vflip: false,
-                                large: false,
-                                visible: true,
+                    if actor.sprite_id < 24 {
+                        if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, actor.sprite_id, pose_id) {
+                            for (t, bytes) in pose_tiles.iter().enumerate() {
+                                ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
+                            }
+                            let layout = if hflip {
+                                [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8), (7, 0, 16), (6, 8, 16)]
+                            } else {
+                                [(2, 0, 0), (3, 8, 0), (4, 0, 8), (5, 8, 8), (6, 0, 16), (7, 8, 16)]
                             };
-                            oam_idx += 1;
+                            for (t, ox, oy) in layout {
+                                ppu.oam[oam_idx] = OamEntry {
+                                    x: sx + ox,
+                                    y: (sy - 8) + oy,
+                                    tile: tile_base + t,
+                                    palette: actor.palette & 7,
+                                    priority: 2,
+                                    hflip,
+                                    vflip: false,
+                                    large: false,
+                                    visible: true,
+                                };
+                                oam_idx += 1;
+                            }
+                            actor_slot = actor_slot.saturating_add(1);
                         }
-                        actor_slot = actor_slot.saturating_add(1);
+                    } else if let Ok(raw) = ff6_rom::field::read_map_sprite_gfx(rom, actor.sprite_id, 6) {
+                        if raw.len() >= 6 * 32 {
+                            ppu.upload_vram_bytes(VRAM_OBJ_CHR + tile_base * 16, &raw[..6 * 32]);
+                            let layout = if hflip {
+                                [(1, 0, 0), (0, 8, 0), (3, 0, 8), (2, 8, 8), (5, 0, 16), (4, 8, 16)]
+                            } else {
+                                [(0, 0, 0), (1, 8, 0), (2, 0, 8), (3, 8, 8), (4, 0, 16), (5, 8, 16)]
+                            };
+                            for (t, ox, oy) in layout {
+                                ppu.oam[oam_idx] = OamEntry {
+                                    x: sx + ox,
+                                    y: (sy - 8) + oy,
+                                    tile: tile_base + t,
+                                    palette: actor.palette & 7,
+                                    priority: 2,
+                                    hflip,
+                                    vflip: false,
+                                    large: false,
+                                    visible: true,
+                                };
+                                oam_idx += 1;
+                            }
+                            actor_slot = actor_slot.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -1041,6 +1101,36 @@ impl FieldState {
                         veh_uploaded = true;
                     }
                     let walk_frame = (((self.party_x.abs() + self.party_y.abs()) as u32 / 8) & 3) as u8;
+                    let bob = (walk_frame & 1) as i16;
+                    // Draw Terra (pilot 0) 16x16 upper body on top of the Magitek Armor cockpit
+                    let (rider_pose, rider_hflip) = field_walk_pose_id(self.party_facing & 3, 0);
+                    if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, 0, rider_pose) {
+                        let tile_base = 0x100u16;
+                        for (t, bytes) in pose_tiles.iter().enumerate() {
+                            ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
+                        }
+                        let rider_layout = if rider_hflip {
+                            [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8)]
+                        } else {
+                            [(2, 0, 0), (3, 8, 0), (4, 0, 8), (5, 8, 8)]
+                        };
+                        for (t, ox, oy) in rider_layout {
+                            if oam_idx < 128 {
+                                ppu.oam[oam_idx] = OamEntry {
+                                    x: (sx + ox).clamp(-16, 256),
+                                    y: (sy - 22 + bob + oy).clamp(-16, 224),
+                                    tile: tile_base + t,
+                                    palette: 2, // Terra field sprite palette (green hair + purple cloak)
+                                    priority: 2,
+                                    hflip: rider_hflip,
+                                    vflip: false,
+                                    large: false,
+                                    visible: true,
+                                };
+                                oam_idx += 1;
+                            }
+                        }
+                    }
                     let quads = magitek_quads(self.party_facing & 3, walk_frame);
                     for (tile, hflip, ox, oy) in quads {
                         if oam_idx < 128 {
@@ -1048,7 +1138,7 @@ impl FieldState {
                                 x: (sx - 8 + ox).clamp(-16, 256),
                                 y: (sy - 16 + oy).clamp(-16, 224),
                                 tile,
-                                palette: 0,
+                                palette: 7, // Exact `DrawMagitek` palette 7
                                 priority: 2,
                                 hflip,
                                 vflip: false,

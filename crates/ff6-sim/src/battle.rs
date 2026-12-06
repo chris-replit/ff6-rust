@@ -854,34 +854,42 @@ impl BattleState {
             self.party[slot].defending = false;
             match self.ui_phase {
                 BattleUiPhase::Command => {
+                    let cmd_count = if self.party[slot].is_magitek { 3 } else { 4 };
+                    if self.cursor_cmd >= cmd_count {
+                        self.cursor_cmd = 0;
+                    }
                     if input.just_pressed_down() {
-                        self.cursor_cmd = (self.cursor_cmd + 1) % 4;
+                        self.cursor_cmd = (self.cursor_cmd + 1) % cmd_count;
                         self.last_sfx = Some(0x20);
                     } else if input.just_pressed_up() {
-                        self.cursor_cmd = (self.cursor_cmd + 3) % 4;
+                        self.cursor_cmd = (self.cursor_cmd + cmd_count - 1) % cmd_count;
                         self.last_sfx = Some(0x20);
                     } else if input.just_pressed_a() {
                         self.last_sfx = Some(0x21);
                         self.saved_cmd_cursor[slot.min(3)] = self.cursor_cmd;
                         if self.party[slot].is_magitek {
-                            // Verified ROM AttackProp ($C4/6AC0) Magitek IDs & real AttackAnimProp SFX:
-                            // 0x83 = Fire Beam (Fire, SFX 0x9C), 0x85 = Ice Beam (Ice, SFX 0xA6),
-                            // 0x84 = Bolt Beam (Bolt, SFX 0xA2), 0x87 = Heal Force (Ally, SFX 0xD0)
-                            let (atk_id, heal) = match self.cursor_cmd {
-                                0 => (0x83u8, false), // Fire Beam
-                                1 => (0x85u8, false), // Ice Beam
-                                2 => (0x84u8, false), // Bolt Beam
-                                _ => (0x87u8, true),  // Heal Force (targets party by default!)
-                            };
-                            self.cursor_target = if heal {
-                                slot
-                            } else {
-                                self.enemies.iter().position(|e| e.alive).unwrap_or(0)
-                            };
-                            self.ui_phase = BattleUiPhase::TargetSelect {
-                                action: BattleAction::Attack(atk_id),
-                                target_party: heal,
-                            };
+                            // Authentic SNES Magitek Armor top-level menu: Fight / MagiTek / Item
+                            match self.cursor_cmd {
+                                0 => {
+                                    // Fight -> Target enemy
+                                    self.cursor_target =
+                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                                    self.ui_phase = BattleUiPhase::TargetSelect {
+                                        action: BattleAction::Attack(0xEF),
+                                        target_party: false,
+                                    };
+                                }
+                                1 => {
+                                    // MagiTek submenu (Fire Beam / Ice Beam / Bolt Beam / Heal Force)
+                                    self.cursor_sub = 0;
+                                    self.ui_phase = BattleUiPhase::SpecialSelect { cmd_id: 23 };
+                                }
+                                _ => {
+                                    // Item submenu
+                                    self.cursor_sub = 0;
+                                    self.ui_phase = BattleUiPhase::ItemSelect;
+                                }
+                            }
                         } else {
                             let cmd_id = self.party[slot]
                                 .stats
@@ -1912,6 +1920,15 @@ impl BattleState {
         inventory: &[(u8, u8)],
     ) -> Vec<(String, u8, Option<u8>)> {
         match cmd_id {
+            23 => [
+                ("Fire Beam", 0x83),
+                ("Ice Beam", 0x85),
+                ("Bolt Beam", 0x84),
+                ("Heal Force", 0x87),
+            ]
+            .into_iter()
+            .map(|(n, id)| (n.to_string(), id, None))
+            .collect(),
             7 => [
                 ("Dispatch", 0x55),
                 ("Retort", 0x56),
@@ -2457,8 +2474,9 @@ impl BattleState {
 
         // Party battle sprites on OBJ using real ROM `_c2c745` (`$C2/C745`) character battle pose frames
         // plus real ROM status-ailment visuals (Invisible, Float, Imp, Sleep, Petrify/Frozen palettes, Poison/Zombie/Berserk tints).
+        // Iterate bottom-to-top (front-most party member first) so lower OAM indices draw cleanly in front
         let mut oam_i = 0usize;
-        for p in &self.party {
+        for p in self.party.iter().rev() {
             let st = p.stats.status;
             // Vanish / Invisible or Jump airborne hides alive sprites
             if p.alive && ((st & STATUS_INVISIBLE) != 0 || p.airborne_frames > 0) {
@@ -2477,11 +2495,46 @@ impl BattleState {
                 dy -= 6 + if (self.battle_frames & 16) != 0 { 1 } else { 0 };
             }
             if p.is_magitek {
-                // Draw 32x32 Magitek Armor facing left as 2x2 16x16 OAM sprites from `vehicle.4bpp` rows 5 & 7:
-                // Idle = (168, 170 / 172, 174); Action/Victory (`バトル ポーズ 2`) = (224, 226 / 228, 230)
-                if oam_i + 4 <= 128 {
+                // Load exact ROM `MapSpritePal[7]` ($E6/80E0, 16 BGR555 words = olive-green & gold Magitek palette)
+                let mpal_base = 128 + 7 * 16;
+                if let Ok(mpal) = rom.hirom_slice(0xE6_80E0, 32) {
+                    for c in 0..16 {
+                        ppu.cgram[mpal_base + c] = u16::from_le_bytes([mpal[c * 2], mpal[c * 2 + 1]]);
+                    }
+                }
+                // Draw 16x16 pilot (rider) head+shoulders on top of the cockpit in character palette,
+                // then 32x32 Magitek Armor facing left as 2x2 16x16 OAM sprites in palette 7 (`MagitekPal`).
+                if oam_i + 8 <= 128 {
                     let bx = (p.x + dx - 8).clamp(0, 224);
                     let by = (p.y + dy - 8).clamp(0, 192);
+                    // Both Vicks (14) and Wedge (15) use ROM `SOLDIER` sprite/palette (14) in Magitek Armor
+                    let rider_char_id = if p.stats.char_id == 15 { 14 } else { p.stats.char_id };
+                    if let Ok(base_pal) = decode_battle_char_palette(rom, rider_char_id) {
+                        let final_pal = apply_status_palette_tint(rom, &base_pal, if p.alive { st } else { 0 });
+                        let cgram_base = 128 + (p.slot & 3) * 16;
+                        ppu.cgram[cgram_base..cgram_base + 16].copy_from_slice(&final_pal);
+                    }
+                    let tile_base = (p.slot as u16) * 8;
+                    if let Ok(pose_tiles) = decode_battle_char_pose(rom, rider_char_id, 4) {
+                        for (t, bytes) in pose_tiles.iter().enumerate() {
+                            let vram_word = VRAM_BATTLE_OBJ_CHR + (tile_base + t as u16) * 16;
+                            ppu.upload_vram_bytes(vram_word, bytes);
+                        }
+                        for (t, ox, oy) in [(2u16, 8i16, -6i16), (3, 16, -6), (4, 8, 2), (5, 16, 2)] {
+                            ppu.oam[oam_i] = OamEntry {
+                                x: (bx + ox).clamp(0, 247),
+                                y: (by + oy).clamp(0, 215),
+                                tile: tile_base + t,
+                                palette: (p.slot as u8) & 3,
+                                priority: 2,
+                                hflip: false,
+                                vflip: false,
+                                large: false,
+                                visible: true,
+                            };
+                            oam_i += 1;
+                        }
+                    }
                     let quads = match p.pose {
                         BattlePose::AttackLunge | BattlePose::Victory => {
                             [(192u16, 0i16, 0i16), (194, 16, 0), (196, 0, 16), (198, 16, 16)]
@@ -2493,7 +2546,7 @@ impl BattleState {
                             x: bx + ox,
                             y: by + oy,
                             tile,
-                            palette: (p.slot as u8) & 7,
+                            palette: 7, // Exact `MagitekPal` ($C2/CFD4)
                             priority: 2,
                             hflip: false,
                             vflip: false,
@@ -2738,8 +2791,10 @@ impl BattleState {
                             0x2000 | 0x00FC
                         } else if y == y1 {
                             0xA000 | 0x00FC
-                        } else if x == x0 || x == x1 {
+                        } else if x == x0 {
                             0x2000 | 0x00FB
+                        } else if x == x1 {
+                            0x6000 | 0x00FB
                         } else {
                             0x2000 | 0x00FD
                         };
@@ -2747,22 +2802,39 @@ impl BattleState {
                     }
                 }
             };
-            // Left Command/Enemy window (cols 0..12, rows 19..26) + Right Party Status window (cols 12..31, rows 19..26)
-            draw_bg3_frame(ppu, 0, 19, 12, 26);
+            // Left Command/Enemy window (cols 0..=11, rows 19..=26) + Right Party Status window (cols 12..=31, rows 19..=26)
+            draw_bg3_frame(ppu, 0, 19, 11, 26);
             draw_bg3_frame(ppu, 12, 19, 31, 26);
+            // Authentic SNES FF6 top battle message banner during victory
+            if self.victory_frames > 0 {
+                ppu.bg3_top_priority = true;
+                draw_bg3_frame(ppu, 1, 1, 30, 3);
+                for y in 8..32usize {
+                    let step = (y.saturating_sub(10) / 2) as i32;
+                    let r = (12 - step).clamp(0, 12) as u16;
+                    let g = (12 - step).clamp(0, 12) as u16;
+                    let b = (22 - step).clamp(5, 22) as u16;
+                    ppu.hdma[y].cgram_write = Some((1, r | (g << 5) | (b << 10)));
+                }
+            }
         }
 
         // Exact SNES FF6 split battle status window (`btlgfx/menu.asm`):
-        // left pane lists alive enemy names (when not in command menu), right pane lists party names, HP, and graphical ATB gauge.
+        // left pane lists unique alive enemy names (when not in command menu), right pane lists party names, HP, and ATB gauge.
         let show_enemy_list = self.victory_frames == 0
             && (self.active_actor_slot.is_none()
                 || matches!(self.ui_phase, BattleUiPhase::TargetSelect { .. }));
         if show_enemy_list {
-            for (i, e) in self.enemies.iter().enumerate().take(4) {
-                if !e.alive {
+            let mut seen_names: Vec<&str> = Vec::new();
+            for e in self.enemies.iter() {
+                if !e.alive || seen_names.contains(&e.stats.name.as_str()) {
                     continue;
                 }
-                draw_bg3_text_box(ppu, 2, 20 + i, 10, &e.stats.name);
+                let row = 20 + seen_names.len();
+                if row < 26 {
+                    draw_bg3_text_box(ppu, 2, row, 9, &e.stats.name);
+                    seen_names.push(&e.stats.name);
+                }
             }
         }
 
@@ -2803,19 +2875,21 @@ impl BattleState {
         let mut battle_hand_pos: Option<(i16, i16)> = None;
 
         if self.victory_frames > 0 {
-            draw_bg3_text_box(ppu, 2, 20, 10, "VICTORY!");
-            draw_bg3_text_box(ppu, 2, 22, 10, &format!("EXP {:>5}", self.exp_earned));
-            draw_bg3_text_box(ppu, 2, 23, 10, &format!("GP  {:>5}", self.gil_earned));
-            draw_bg3_text_box(ppu, 2, 24, 10, &format!("AP  {:>5}", self.ap_earned));
+            let msg = if self.victory_frames > 60 {
+                format!("Gained {} Exp. points.", self.exp_earned)
+            } else {
+                format!("Found {} GP.", self.gil_earned)
+            };
+            draw_bg3_text_box(ppu, 3, 2, 26, &msg);
         } else if let Some(slot) = self.active_actor_slot {
             match self.ui_phase {
                 BattleUiPhase::Command => {
                     if self.party[slot].is_magitek {
-                        let cmds = ["FireBeam", "IceBeam", "BoltBeam", "HealFrc"];
+                        let cmds = ["Fight", "MagiTek", "Item"];
                         for (i, c) in cmds.iter().enumerate() {
-                            draw_bg3_text_box(ppu, 2, 20 + i, 10, c);
+                            draw_bg3_text_box(ppu, 3, 20 + i, 8, c);
                             if i == self.cursor_cmd {
-                                battle_hand_pos = Some((2, ((20 + i) as i16) * 8 - 4));
+                                battle_hand_pos = Some((8, ((20 + i) as i16) * 8 - 4));
                             }
                         }
                     } else {
@@ -2823,9 +2897,9 @@ impl BattleState {
                             let cmd_id = self.party[slot].stats.battle_cmds[i];
                             let name = decode_battle_cmd_name(rom, cmd_id as usize)
                                 .unwrap_or_else(|_| "Fight".to_string());
-                            draw_bg3_text_box(ppu, 2, 20 + i, 10, &name);
+                            draw_bg3_text_box(ppu, 3, 20 + i, 8, &name);
                             if i == self.cursor_cmd {
-                                battle_hand_pos = Some((2, ((20 + i) as i16) * 8 - 4));
+                                battle_hand_pos = Some((8, ((20 + i) as i16) * 8 - 4));
                             }
                         }
                     }
