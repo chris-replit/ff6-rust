@@ -743,3 +743,70 @@ fn phase9_town_services_dialog_choices_equip_opcodes_and_chocobo() {
     engine.tick(b);
     assert!(!engine.field.world_map.on_chocobo, "Pressing B must dismount Chocobo");
 }
+
+#[test]
+fn phase10_rom_blitz_input_swdtech_charge_and_battle_poses() {
+    let rom = load_vanilla_rom();
+
+    // 1. Real ROM BlitzCode ($C4/7A40) and BushidoLevelTbl ($E6/F490)
+    let blitz_codes = ff6_rom::battle::decode_blitz_codes(&rom).unwrap();
+    assert_eq!(blitz_codes[0], vec![14, 10, 14], "Blitz 0 (Pummel) must be Left, Right, Left");
+    assert_eq!(blitz_codes[1], vec![8, 7, 14], "Blitz 1 (AuraBolt) must be Down, Down-Left, Left");
+    let bushido_lv = ff6_rom::battle::decode_bushido_levels(&rom).unwrap();
+    assert_eq!(bushido_lv, [1, 6, 12, 15, 24, 34, 44, 70]);
+
+    // 2. Sabin Blitz input: enter Left -> Right -> Left -> A -> fires Pummel (0x5D) & sets CastMagic pose!
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    engine.party[0].battle_cmds = [0, 10, 2, 1]; // Fight, Blitz, Magic, Item
+    engine.party[0].level = 15;
+    engine.battle.start_formation(&engine.rom, 0x0024, engine.party.clone(), false);
+    engine.battle.active_actor_slot = Some(0);
+    engine.battle.ui_phase = ff6_sim::battle::BattleUiPhase::BlitzInput;
+    let enemy_hp0 = engine.battle.enemies[0].stats.hp;
+
+    let mut inp = ff6_sim::InputState::default();
+    let steps = [
+        Joypad { left: true, ..Default::default() },
+        Joypad::default(),
+        Joypad { right: true, ..Default::default() },
+        Joypad::default(),
+        Joypad { left: true, ..Default::default() },
+        Joypad::default(),
+        Joypad { a: true, ..Default::default() },
+    ];
+    for j in steps {
+        inp.update(j);
+        engine.battle.tick(&engine.rom, &inp, &ff6_sim::rules::VanillaRuleset, &mut engine.inventory);
+    }
+    assert!(engine.battle.enemies[0].stats.hp < enemy_hp0, "Pummel (L, R, L, A) must damage enemy");
+    assert_eq!(engine.battle.party[0].pose, ff6_sim::battle::BattlePose::CastMagic);
+
+    // 3. Cyan SwdTech real-time charge bar ticks to Lv2 (Retort 0x56) after 30 frames
+    engine.battle.anim_vm.active = false;
+    engine.battle.active_actor_slot = Some(0);
+    engine.battle.ui_phase = ff6_sim::battle::BattleUiPhase::SwdTechCharge;
+    engine.battle.swdtech_gauge = 0;
+    for _ in 0..32 {
+        inp.update(Joypad::default());
+        engine.battle.tick(&engine.rom, &inp, &ff6_sim::rules::VanillaRuleset, &mut engine.inventory);
+    }
+    assert!(engine.battle.swdtech_gauge >= 30, "SwdTech charge gauge must advance in real time");
+    inp.update(Joypad { a: true, ..Default::default() });
+    engine.battle.tick(&engine.rom, &inp, &ff6_sim::rules::VanillaRuleset, &mut engine.inventory);
+    assert!(
+        engine.battle.combat_log.iter().any(|l| l.contains("SwdTech Lv2")),
+        "Confirming SwdTech after 30 frames must execute Lv2"
+    );
+
+    // 4. Battle poses: HitRecoil on damage & LowHpKneel below 25% HP
+    engine.battle.party[0].stats.hp = engine.battle.party[0].stats.max_hp;
+    engine.battle.party[0].alive = true;
+    engine.battle.execute_attack_targeted(&engine.rom, false, 0, true, 0, 0xEF, &ff6_sim::rules::VanillaRuleset);
+    assert_eq!(engine.battle.party[0].pose, ff6_sim::battle::BattlePose::HitRecoil);
+    engine.battle.party[0].alive = true;
+    engine.battle.party[0].stats.hp = 1;
+    engine.battle.party[0].pose_timer = 1;
+    inp.update(Joypad::default());
+    engine.battle.tick(&engine.rom, &inp, &ff6_sim::rules::VanillaRuleset, &mut engine.inventory);
+    assert_eq!(engine.battle.party[0].pose, ff6_sim::battle::BattlePose::LowHpKneel);
+}

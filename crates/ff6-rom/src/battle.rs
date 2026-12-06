@@ -809,6 +809,9 @@ pub const BATTLE_CMD_NAME_ADDR: u32 = 0xD8_CEA0;
 pub const BATTLE_CMD_NAME_LEN: usize = 7;
 pub const BATTLE_MAGIC_POINTS_ADDR: u32 = 0xDF_B400;
 pub const BATTLE_GROUPS_ADDR: u32 = 0xCF_4800;
+pub const BLITZ_CODE_ADDR: u32 = 0xC4_7A40;
+pub const BUSHIDO_LEVEL_TBL_ADDR: u32 = 0xE6_F490;
+pub const BLITZ_LEVEL_TBL_ADDR: u32 = 0xE6_F498;
 pub const MONSTER_GFX_PROP_ADDR: u32 = 0xD2_7000;
 pub const MONSTER_PAL_ADDR: u32 = 0xD2_7820;
 pub const MONSTER_STENCIL_SMALL_ADDR: u32 = 0xD2_A824;
@@ -888,6 +891,36 @@ pub fn decode_world_encounter_formations(
         u16::from_le_bytes([b[4], b[5]]),
         u16::from_le_bytes([b[6], b[7]]),
     ])
+}
+
+/// Decode all 8 authentic FF6 Blitz input sequences from `BlitzCode` (`$C4/7A40`, 12 bytes per entry).
+/// Returns the button codes (`BLITZ_CODE::*`) excluding the trailing `A_BUTTON` (`1`) terminator.
+pub fn decode_blitz_codes(rom: &Rom) -> Result<[Vec<u8>; 8]> {
+    let raw = rom.hirom_slice(BLITZ_CODE_ADDR, 8 * 12)?;
+    let mut out: [Vec<u8>; 8] = Default::default();
+    for i in 0..8 {
+        let row = &raw[i * 12..(i + 1) * 12];
+        let total = (row[11] / 2) as usize;
+        let seq_len = total.saturating_sub(1).min(10);
+        out[i] = row[..seq_len].to_vec();
+    }
+    Ok(out)
+}
+
+/// Decode the 8 SwdTech / Bushido unlock levels from `BushidoLevelTbl` (`$E6/F490`).
+pub fn decode_bushido_levels(rom: &Rom) -> Result<[u8; 8]> {
+    let raw = rom.hirom_slice(BUSHIDO_LEVEL_TBL_ADDR, 8)?;
+    let mut out = [1u8; 8];
+    out.copy_from_slice(raw);
+    Ok(out)
+}
+
+/// Decode the 8 Blitz unlock levels from `BlitzLevelTbl` (`$E6/F498`).
+pub fn decode_blitz_levels(rom: &Rom) -> Result<[u8; 8]> {
+    let raw = rom.hirom_slice(BLITZ_LEVEL_TBL_ADDR, 8)?;
+    let mut out = [1u8; 8];
+    out.copy_from_slice(raw);
+    Ok(out)
 }
 
 /// Read the cumulative EXP required to reach `next_level` (`2..=99`) from `LevelUpExp` (`$ED/8220`, u16 * 8).

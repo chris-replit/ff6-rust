@@ -7,10 +7,10 @@ use ff6_ppu::{OamEntry, SPpu, LAYER_BG1, LAYER_BG2, LAYER_BG3, LAYER_OBJ};
 use ff6_rom::{
     battle::{
         decode_attack_anim_script, decode_battle_cmd_name, decode_battle_event_script,
-        decode_esper_name, decode_item_name, decode_magic_name, decode_monster_ai,
-        decode_monster_gfx, decode_monster_name, read_battle_magic_points, read_natural_magic,
-        AnimInstruction, AttackAnimProp, AttackProp, BattleFormation, ItemProp, MonsterAiOp,
-        MonsterItems, MonsterProp,
+        decode_blitz_codes, decode_bushido_levels, decode_esper_name, decode_item_name,
+        decode_magic_name, decode_monster_ai, decode_monster_gfx, decode_monster_name,
+        read_battle_magic_points, read_natural_magic, AnimInstruction, AttackAnimProp, AttackProp,
+        BattleFormation, ItemProp, MonsterAiOp, MonsterItems, MonsterProp,
     },
     codec::gfx::read_vehicle_gfx,
     field::{decode_map_sprite_palettes, read_map_sprite_gfx, BattleBgAssets},
@@ -55,6 +55,8 @@ pub enum BattleUiPhase {
     SpecialSelect {
         cmd_id: u8,
     },
+    BlitzInput,
+    SwdTechCharge,
     TargetSelect {
         action: BattleAction,
         target_party: bool,
@@ -65,6 +67,19 @@ impl Default for BattleUiPhase {
     fn default() -> Self {
         Self::Command
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BattlePose {
+    #[default]
+    Idle,
+    AttackLunge,
+    CastMagic,
+    HitRecoil,
+    LowHpKneel,
+    Defend,
+    Victory,
+    Ko,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +97,10 @@ pub struct BattleUnit {
     pub x: i16,
     pub y: i16,
     pub is_magitek: bool,
+    #[serde(default)]
+    pub pose: BattlePose,
+    #[serde(default)]
+    pub pose_timer: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +410,10 @@ pub struct BattleState {
     #[serde(default)]
     pub last_action_atk: u8,
     #[serde(default)]
+    pub blitz_buffer: Vec<u8>,
+    #[serde(default)]
+    pub swdtech_gauge: u16,
+    #[serde(default)]
     pub battle_frames: u32,
     #[serde(default)]
     pub floating_damages: Vec<FloatingDamage>,
@@ -424,6 +447,8 @@ impl Default for BattleState {
             runic_slot: None,
             esper_summoned: false,
             last_action_atk: 0xEF,
+            blitz_buffer: Vec::new(),
+            swdtech_gauge: 0,
             battle_frames: 0,
             floating_damages: Vec::new(),
             enemy_bg2_tiles: Vec::new(),
@@ -457,6 +482,8 @@ impl BattleState {
         self.runic_slot = None;
         self.esper_summoned = false;
         self.last_action_atk = 0xEF;
+        self.blitz_buffer.clear();
+        self.swdtech_gauge = 0;
         self.battle_frames = 0;
         self.floating_damages.clear();
         self.event_vm = BattleEventVm::default();
@@ -495,6 +522,8 @@ impl BattleState {
                     x: 184 + (i as i16) * 8,
                     y: 88 + (i as i16) * 24,
                     is_magitek: is_magitek_opening,
+                    pose: BattlePose::Idle,
+                    pose_timer: 0,
                 }
             })
             .collect();
@@ -560,6 +589,31 @@ impl BattleState {
             d.frames_left = d.frames_left.saturating_sub(1);
             d.frames_left > 0
         });
+
+        // Tick party & enemy pose timers and settle resting poses (Idle / LowHpKneel / Ko)
+        for u in self.party.iter_mut().chain(self.enemies.iter_mut()) {
+            if !u.alive {
+                u.pose = BattlePose::Ko;
+                u.pose_timer = 0;
+            } else if u.pose_timer > 0 {
+                u.pose_timer -= 1;
+                if u.pose_timer == 0 {
+                    u.pose = if u.stats.hp * 4 <= u.stats.max_hp {
+                        BattlePose::LowHpKneel
+                    } else if u.defending {
+                        BattlePose::Defend
+                    } else {
+                        BattlePose::Idle
+                    };
+                }
+            } else if u.stats.hp * 4 <= u.stats.max_hp {
+                u.pose = BattlePose::LowHpKneel;
+            } else if u.defending {
+                u.pose = BattlePose::Defend;
+            } else if u.pose != BattlePose::Victory {
+                u.pose = BattlePose::Idle;
+            }
+        }
 
         // Tick Poison (0x04) & Regen (0x0200) status effects every 60 frames
         if self.battle_frames % 60 == 0 {
@@ -699,8 +753,18 @@ impl BattleState {
                                         target_party: false,
                                     };
                                 }
-                                7 | 8 | 9 | 10 => {
-                                    // SwdTech / Throw / Tools / Blitz -> interactive submenu
+                                7 => {
+                                    // Authentic SwdTech real-time 1..=8 charge gauge!
+                                    self.swdtech_gauge = 0;
+                                    self.ui_phase = BattleUiPhase::SwdTechCharge;
+                                }
+                                10 => {
+                                    // Authentic Blitz D-pad/button input matched against ROM `$C4/7A40`!
+                                    self.blitz_buffer.clear();
+                                    self.ui_phase = BattleUiPhase::BlitzInput;
+                                }
+                                8 | 9 => {
+                                    // Throw / Tools -> interactive ROM item submenu
                                     self.cursor_sub = 0;
                                     self.ui_phase = BattleUiPhase::SpecialSelect { cmd_id };
                                 }
@@ -841,6 +905,112 @@ impl BattleState {
                             };
                             self.last_sfx = Some(0x20);
                         }
+                    }
+                }
+                BattleUiPhase::BlitzInput => {
+                    // Authentic FF6 Blitz input capture matched against ROM `BlitzCode` ($C4/7A40)
+                    let dir_code = match (
+                        input.held.up,
+                        input.held.down,
+                        input.held.left,
+                        input.held.right,
+                    ) {
+                        (false, true, true, false) => Some(7u8),  // DOWN_LEFT
+                        (false, true, false, false) => Some(8u8), // DOWN
+                        (false, true, false, true) => Some(9u8),  // DOWN_RIGHT
+                        (false, false, false, true) => Some(10u8), // RIGHT
+                        (true, false, false, true) => Some(11u8), // UP_RIGHT
+                        (true, false, false, false) => Some(12u8), // UP
+                        (true, false, true, false) => Some(13u8), // UP_LEFT
+                        (false, false, true, false) => Some(14u8), // LEFT
+                        _ => None,
+                    };
+                    let any_dir_edge = input.just_pressed_up()
+                        || input.just_pressed_down()
+                        || input.just_pressed_left()
+                        || input.just_pressed_right();
+                    if input.just_pressed_b() {
+                        self.blitz_buffer.clear();
+                        self.ui_phase = BattleUiPhase::Command;
+                        self.last_sfx = Some(0x21);
+                    } else if input.just_pressed_a() {
+                        // Match blitz_buffer against real ROM `BlitzCode` ($C4/7A40)
+                        let matched = decode_blitz_codes(rom).ok().and_then(|codes| {
+                            codes.iter().position(|seq| !seq.is_empty() && *seq == self.blitz_buffer)
+                        });
+                        if let Some(bidx) = matched {
+                            let atk_id = 0x5Du8 + (bidx as u8);
+                            if let Some(t) = self.enemies.iter().position(|e| e.alive) {
+                                self.execute_attack_targeted(rom, true, slot, false, t, atk_id, rules);
+                            }
+                            self.combat_log.push(format!(
+                                "{} executed Blitz #{}!",
+                                self.party[slot].stats.name, bidx
+                            ));
+                        } else {
+                            self.combat_log.push("Incorrect Blitz input!".to_string());
+                            self.last_sfx = Some(0x22);
+                        }
+                        self.blitz_buffer.clear();
+                        self.party[slot].atb = 0;
+                        self.active_actor_slot = None;
+                        self.ui_phase = BattleUiPhase::Command;
+                        self.event_vm.turn_counter += 1;
+                    } else if any_dir_edge {
+                        if let Some(c) = dir_code {
+                            if self.blitz_buffer.len() < 10 {
+                                self.blitz_buffer.push(c);
+                                self.last_sfx = Some(0x20);
+                            }
+                        }
+                    } else if input.just_pressed_x() {
+                        if self.blitz_buffer.len() < 10 {
+                            self.blitz_buffer.push(3); // BLITZ_CODE::X_BUTTON
+                            self.last_sfx = Some(0x20);
+                        }
+                    } else if input.held.y && !input.prev.y {
+                        if self.blitz_buffer.len() < 10 {
+                            self.blitz_buffer.push(4); // BLITZ_CODE::Y_BUTTON
+                            self.last_sfx = Some(0x20);
+                        }
+                    } else if input.held.l && !input.prev.l {
+                        if self.blitz_buffer.len() < 10 {
+                            self.blitz_buffer.push(5); // BLITZ_CODE::L_BUTTON
+                            self.last_sfx = Some(0x20);
+                        }
+                    } else if input.held.r && !input.prev.r {
+                        if self.blitz_buffer.len() < 10 {
+                            self.blitz_buffer.push(6); // BLITZ_CODE::R_BUTTON
+                            self.last_sfx = Some(0x20);
+                        }
+                    }
+                }
+                BattleUiPhase::SwdTechCharge => {
+                    // Authentic Cyan SwdTech ticking 1..=8 charge bar using ROM `BushidoLevelTbl` ($E6/F490)
+                    let levels = decode_bushido_levels(rom).unwrap_or([1, 6, 12, 15, 24, 34, 44, 70]);
+                    let char_lv = self.party[slot].stats.level;
+                    let max_lvl = levels.iter().filter(|&&req| char_lv >= req).count().clamp(1, 8) as u16;
+                    if input.just_pressed_b() {
+                        self.swdtech_gauge = 0;
+                        self.ui_phase = BattleUiPhase::Command;
+                        self.last_sfx = Some(0x21);
+                    } else if input.just_pressed_a() {
+                        let lvl = ((self.swdtech_gauge / 30) + 1).min(max_lvl) as u8;
+                        let atk_id = 0x55u8 + (lvl - 1);
+                        if let Some(t) = self.enemies.iter().position(|e| e.alive) {
+                            self.execute_attack_targeted(rom, true, slot, false, t, atk_id, rules);
+                        }
+                        self.combat_log.push(format!(
+                            "{} unleashed SwdTech Lv{lvl}!",
+                            self.party[slot].stats.name
+                        ));
+                        self.swdtech_gauge = 0;
+                        self.party[slot].atb = 0;
+                        self.active_actor_slot = None;
+                        self.ui_phase = BattleUiPhase::Command;
+                        self.event_vm.turn_counter += 1;
+                    } else {
+                        self.swdtech_gauge = (self.swdtech_gauge + 1) % (max_lvl * 30);
                     }
                 }
                 BattleUiPhase::ItemSelect => {
@@ -1344,6 +1514,13 @@ impl BattleState {
         let is_magical = attack_id != 0xEF;
         let is_heal = matches!(attack_id, 0x8B | 0x2D | 0x2E | 0x2F | 0x30 | 0x31);
         self.last_action_atk = attack_id;
+        // Set attacker battle pose (AttackLunge for physical, CastMagic for spells/specials)
+        if attacker_is_party {
+            if let Some(a) = self.party.get_mut(attacker_idx) {
+                a.pose = if is_magical { BattlePose::CastMagic } else { BattlePose::AttackLunge };
+                a.pose_timer = if is_magical { 22 } else { 18 };
+            }
+        }
         // Reflect (0x0080_0000): bounce single-target reflectable magic back to attacker's side
         let reflectable = is_magical && atk_prop.as_ref().map(|a| (a.misc_flags & 0x04) == 0).unwrap_or(true);
         let mut target_is_party = target_is_party;
@@ -1475,6 +1652,10 @@ impl BattleState {
                 // Physical damage wakes Sleep (0x0200_0000) and clears Confuse (0x0020_0000)
                 if !is_magical && outcome.damage > 0 {
                     def.stats.status &= !(0x0220_0000);
+                }
+                if outcome.damage > 0 {
+                    def.pose = BattlePose::HitRecoil;
+                    def.pose_timer = 12;
                 }
                 if def.stats.hp == 0 {
                     if (def.stats.status & 0x0400_0000) != 0 {
@@ -1753,23 +1934,32 @@ impl BattleState {
             }
         }
 
-        // Party battle sprites on OBJ (real ROM vehicle.4bpp or MapSpriteGfx tiles!)
+        // Party battle sprites on OBJ with BattlePose offsets (AttackLunge, CastMagic, HitRecoil, LowHpKneel, Victory, Ko)
         let mut oam_i = 0usize;
         for p in &self.party {
-            if p.alive && oam_i < 128 {
+            if oam_i < 128 {
                 let tile = if p.is_magitek {
                     0
                 } else {
                     (p.slot as u16) * 16
                 };
+                let (dx, dy, vflip) = match p.pose {
+                    BattlePose::AttackLunge => (-16, 0, false),
+                    BattlePose::CastMagic => (-10, -2, false),
+                    BattlePose::HitRecoil => (8, 0, false),
+                    BattlePose::LowHpKneel => (0, 3, false),
+                    BattlePose::Victory => (0, if (self.battle_frames & 8) != 0 { -4 } else { 0 }, false),
+                    BattlePose::Ko => (4, 6, true),
+                    _ => (0, 0, false),
+                };
                 ppu.oam[oam_i] = OamEntry {
-                    x: p.x,
-                    y: p.y,
+                    x: (p.x + dx).clamp(0, 240),
+                    y: (p.y + dy).clamp(0, 208),
                     tile,
                     palette: (p.slot as u8) & 7,
                     priority: 2,
                     hflip: false,
-                    vflip: false,
+                    vflip,
                     large: true,
                     visible: true,
                 };
@@ -1909,6 +2099,24 @@ impl BattleState {
                         draw_bg3_text_box(ppu, 1, 20 + row, 13, &format!("{pfx}{short:<10}"));
                     }
                 }
+                BattleUiPhase::BlitzInput => {
+                    draw_bg3_text_box(ppu, 1, 20, 13, "BLITZ INPUT");
+                    draw_bg3_text_box(
+                        ppu,
+                        1,
+                        22,
+                        13,
+                        &format!("Keys:{} + A", self.blitz_buffer.len()),
+                    );
+                }
+                BattleUiPhase::SwdTechCharge => {
+                    let lvl = ((self.swdtech_gauge / 30) + 1).min(8);
+                    let bar: String = (1..=8)
+                        .map(|i| if i <= lvl { char::from(b'0' + i as u8) } else { '-' })
+                        .collect();
+                    draw_bg3_text_box(ppu, 1, 20, 13, "SWDTECH");
+                    draw_bg3_text_box(ppu, 1, 22, 13, &format!("[{bar}]"));
+                }
                 BattleUiPhase::ItemSelect => {
                     if inventory.is_empty() {
                         draw_bg3_text_box(ppu, 1, 20, 12, " No Items");
@@ -2001,5 +2209,7 @@ fn monster_to_unit(
         x: pos.0 as i16,
         y: pos.1 as i16,
         is_magitek: false,
+        pose: BattlePose::Idle,
+        pose_timer: 0,
     }
 }
