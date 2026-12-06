@@ -307,16 +307,27 @@ impl Ff6Engine {
                 }
             }
             GameMode::Menu => {
-                let (sfx, save_slot) =
-                    self.menu.tick(&self.rom, &self.input, &mut self.gil, &mut self.inventory);
+                let (sfx, save_slot) = self.menu.tick(
+                    &self.rom,
+                    &self.input,
+                    &mut self.gil,
+                    &mut self.inventory,
+                    &mut self.party,
+                );
                 if let Some(id) = sfx {
                     self.play_sfx(id);
                 }
                 if let Some(slot_1based) = save_slot {
                     self.save_to_sram_slot(slot_1based);
                 }
-                let names: Vec<String> = self.party.iter().map(|p| p.name.clone()).collect();
-                self.menu.render(&mut self.ppu, &mut self.framebuffer, &self.rom, self.gil, &names);
+                self.menu.render(
+                    &mut self.ppu,
+                    &mut self.framebuffer,
+                    &self.rom,
+                    self.gil,
+                    &self.party,
+                    &self.inventory,
+                );
                 if !self.menu.active {
                     self.mode = GameMode::Field;
                 }

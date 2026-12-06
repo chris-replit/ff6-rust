@@ -194,3 +194,113 @@ fn battle_event_vm_monster_ai_and_shop_menu_stress() {
         .count();
     assert!(lit > 200, "Main menu must render visible FF6 menu layout");
 }
+
+#[test]
+fn full_bank_c3_menu_suite_input_replay() {
+    use ff6_rom::battle::ItemProp;
+    use ff6_sim::menu::MenuScreen;
+
+    let rom = load_vanilla_rom();
+    let mut engine = Ff6Engine::new_with_apu(rom.clone(), false);
+    engine.gil = 10_000;
+
+    // Seed real ROM items by inspecting ItemProp from vanilla/ff3.sfc:
+    // find a real consumable (item_type & 7 == 6), weapon (1), and relic (5)
+    let all_items = ItemProp::decode_all(&rom).unwrap();
+    let consumable_id = all_items.iter().find(|it| (it.item_type & 0x07) == 6 && it.power > 0).unwrap().id;
+    let weapon_id = all_items.iter().find(|it| (it.item_type & 0x07) == 1 && it.power > 20).unwrap().id;
+    let relic_id = all_items.iter().find(|it| (it.item_type & 0x07) == 5).unwrap().id;
+
+    engine.inventory = vec![(consumable_id, 2), (weapon_id, 1), (relic_id, 1)];
+    engine.party[0].hp = 10; // wound Terra so Item & Cure spell heal her
+    engine.party[0].max_hp = 200;
+    engine.party[0].mp = 50;
+    engine.party[0].max_mp = 50;
+
+    let press = |eng: &mut Ff6Engine, joy: Joypad| {
+        eng.tick(joy);
+        eng.tick(Joypad::default()); // release edge for just_pressed_*
+    };
+
+    // Open Main Menu
+    engine.menu.open_main();
+    engine.mode = GameMode::Menu;
+    engine.tick(Joypad::default());
+    let main_fb = engine.framebuffer.clone();
+
+    // 1. ITEMS: enter Items (cursor 0 -> A), use consumable on wounded Terra (A), verify HP healed & qty decremented
+    press(&mut engine, Joypad { a: true, ..Default::default() });
+    assert_eq!(engine.menu.screen, MenuScreen::Items);
+    let hp_before = engine.party[0].hp;
+    press(&mut engine, Joypad { a: true, ..Default::default() });
+    assert!(engine.party[0].hp > hp_before, "Using ROM consumable must heal Terra's HP");
+    assert_eq!(engine.inventory[0], (consumable_id, 1), "Consumable quantity must decrement");
+    assert_ne!(engine.framebuffer, main_fb, "Items screen must render distinct UI from Main");
+    press(&mut engine, Joypad { b: true, ..Default::default() });
+
+    // 2. SKILLS (Magic + Espers): navigate to Skills (Down -> A), cast Cure spell (A), switch to Espers (Right), equip Esper#0 (A)
+    press(&mut engine, Joypad { down: true, ..Default::default() });
+    press(&mut engine, Joypad { a: true, ..Default::default() });
+    assert_eq!(engine.menu.screen, MenuScreen::Skills);
+    let mp_before = engine.party[0].mp;
+    press(&mut engine, Joypad { a: true, ..Default::default() });
+    assert!(engine.party[0].mp < mp_before, "Casting ROM natural magic must spend MP");
+    press(&mut engine, Joypad { right: true, ..Default::default() });
+    assert_eq!(engine.menu.skills_tab, 1, "Right must switch Skills tab to Espers");
+    press(&mut engine, Joypad { a: true, ..Default::default() });
+    assert_eq!(engine.menu.loadouts[0].esper, Some(0), "Pressing A on Esper tab must equip Esper#0");
+    press(&mut engine, Joypad { b: true, ..Default::default() });
+
+    // 3. EQUIP: navigate to Equip (Down x2 -> A), equip real ROM weapon to R-Hand (A), verify bat_pwr increases
+    press(&mut engine, Joypad { down: true, ..Default::default() });
+    press(&mut engine, Joypad { down: true, ..Default::default() });
+    press(&mut engine, Joypad { a: true, ..Default::default() });
+    assert_eq!(engine.menu.screen, MenuScreen::Equip);
+    let atk_before = engine.party[0].bat_pwr;
+    press(&mut engine, Joypad { a: true, ..Default::default() });
+    assert_eq!(engine.menu.loadouts[0].r_hand, Some(weapon_id));
+    assert!(engine.party[0].bat_pwr > atk_before, "Equipping ROM weapon must raise bat_pwr");
+    press(&mut engine, Joypad { b: true, ..Default::default() });
+
+    // 4. RELICS: navigate to Relics (Down x3 -> A), equip real ROM relic to Relic 1 (A)
+    for _ in 0..3 {
+        press(&mut engine, Joypad { down: true, ..Default::default() });
+    }
+    press(&mut engine, Joypad { a: true, ..Default::default() });
+    assert_eq!(engine.menu.screen, MenuScreen::Relics);
+    press(&mut engine, Joypad { a: true, ..Default::default() });
+    assert_eq!(engine.menu.loadouts[0].relic1, Some(relic_id));
+    press(&mut engine, Joypad { b: true, ..Default::default() });
+
+    // 5. STATUS: navigate to Status (Down x4 -> A), cycle party member (Right), verify distinct rendered Status screen
+    for _ in 0..4 {
+        press(&mut engine, Joypad { down: true, ..Default::default() });
+    }
+    press(&mut engine, Joypad { a: true, ..Default::default() });
+    assert_eq!(engine.menu.screen, MenuScreen::Status);
+    let status_char0_fb = engine.framebuffer.clone();
+    if engine.party.len() > 1 {
+        press(&mut engine, Joypad { right: true, ..Default::default() });
+        assert_eq!(engine.menu.char_index, 1);
+        assert_ne!(engine.framebuffer, status_char0_fb, "Status screen must update when cycling party member");
+    }
+    press(&mut engine, Joypad { b: true, ..Default::default() });
+
+    // 6. CONFIG: navigate to Config (Down x5 -> A), toggle Battle Mode (A), move to Window Color (Down x5), cycle theme (Right) -> CGRAM changes!
+    for _ in 0..5 {
+        press(&mut engine, Joypad { down: true, ..Default::default() });
+    }
+    press(&mut engine, Joypad { a: true, ..Default::default() });
+    assert_eq!(engine.menu.screen, MenuScreen::Config);
+    assert!(!engine.menu.config.battle_wait);
+    press(&mut engine, Joypad { a: true, ..Default::default() });
+    assert!(engine.menu.config.battle_wait, "Config must toggle Active/Wait battle mode");
+    for _ in 0..5 {
+        press(&mut engine, Joypad { down: true, ..Default::default() });
+    }
+    let cgram0_before = engine.ppu.cgram[0];
+    press(&mut engine, Joypad { right: true, ..Default::default() });
+    assert_eq!(engine.menu.config.window_color, 1);
+    assert_ne!(engine.ppu.cgram[0], cgram0_before, "Config Window Color must switch real ROM WindowPal CGRAM");
+    press(&mut engine, Joypad { b: true, ..Default::default() });
+}

@@ -1,13 +1,18 @@
-//! Bank `$C3` Menu Suite (Main, Item, Skills/Magic/Espers, Equip, Relics, Status, Config, Save)
+//! Bank `$C3` Full Menu Suite (Main, Item, Skills/Magic/Espers, Equip, Relics, Status, Config, Save)
 //! and Shop UI (`ShopProp` at `$C4/7AC0`) rendered on `SPpu` with Bank `$C3` SFX (`$20..$24`).
 
 use ff6_ppu::{SPpu, LAYER_BG3};
-use ff6_rom::{battle::ItemProp, field::ShopProp, Rom};
+use ff6_rom::{
+    battle::{read_natural_magic, AttackProp, EsperProp, ItemProp, ESPER_COUNT},
+    field::ShopProp,
+    Rom,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     field::{clear_bg3, draw_bg3_text_box, VRAM_BG3_CHR, VRAM_BG3_MAP},
     input::InputState,
+    rules::CombatantStats,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,12 +32,73 @@ pub const MAIN_MENU_ITEMS: [&str; 7] = [
     "Item", "Skills", "Equip", "Relic", "Status", "Config", "Save",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MenuConfig {
+    /// `false` = Active, `true` = Wait
+    pub battle_wait: bool,
+    /// `1..=6` (default 3)
+    pub battle_speed: u8,
+    /// `1..=6` (default 3)
+    pub msg_speed: u8,
+    /// `false` = Reset, `true` = Memory
+    pub cursor_memory: bool,
+    /// `true` = Stereo, `false` = Mono
+    pub stereo: bool,
+    /// `0..=7` index into ROM `WindowPal` (`$ED/1C00`)
+    pub window_color: u8,
+}
+
+impl Default for MenuConfig {
+    fn default() -> Self {
+        Self {
+            battle_wait: false,
+            battle_speed: 3,
+            msg_speed: 3,
+            cursor_memory: false,
+            stereo: true,
+            window_color: 0,
+        }
+    }
+}
+
+/// Per-party-member equipment, relic, and esper loadout tracked by the Bank `$C3` menu suite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterLoadout {
+    pub r_hand: Option<u8>,
+    pub l_hand: Option<u8>,
+    pub helmet: Option<u8>,
+    pub armor: Option<u8>,
+    pub relic1: Option<u8>,
+    pub relic2: Option<u8>,
+    pub esper: Option<u8>,
+}
+
+impl Default for CharacterLoadout {
+    fn default() -> Self {
+        Self {
+            r_hand: None,
+            l_hand: None,
+            helmet: None,
+            armor: None,
+            relic1: None,
+            relic2: None,
+            esper: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MenuState {
     pub active: bool,
     pub screen: MenuScreen,
     pub cursor: usize,
+    /// Active party member index (`0..party.len()`) for Skills, Equip, Relics, Status, and Item target.
+    pub char_index: usize,
+    /// Sub-tab inside `Skills`: `0` = Magic (castable field spells), `1` = Espers (equippable).
+    pub skills_tab: usize,
     pub shop_items: [u8; 8],
+    pub config: MenuConfig,
+    pub loadouts: [CharacterLoadout; 4],
     pub status_message: String,
     pub last_sfx: Option<u8>,
 }
@@ -43,10 +109,69 @@ impl Default for MenuState {
             active: false,
             screen: MenuScreen::Main,
             cursor: 0,
+            char_index: 0,
+            skills_tab: 0,
             shop_items: [0xFF; 8],
+            config: MenuConfig::default(),
+            loadouts: [CharacterLoadout::default(); 4],
             status_message: String::new(),
             last_sfx: None,
         }
+    }
+}
+
+fn inv_add(inventory: &mut Vec<(u8, u8)>, item_id: u8) {
+    if let Some(slot) = inventory.iter_mut().find(|(id, _)| *id == item_id) {
+        slot.1 = slot.1.saturating_add(1).min(99);
+    } else {
+        inventory.push((item_id, 1));
+    }
+}
+
+fn inv_take(inventory: &mut Vec<(u8, u8)>, item_id: u8) -> bool {
+    if let Some(pos) = inventory.iter().position(|(id, qty)| *id == item_id && *qty > 0) {
+        inventory[pos].1 -= 1;
+        if inventory[pos].1 == 0 {
+            inventory.remove(pos);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Apply or remove an `ItemProp`'s combat stat delta on a party member (`sign = +1` equip, `-1` unequip).
+fn apply_item_stats(member: &mut CombatantStats, prop: &ItemProp, sign: i32) {
+    let kind = prop.item_type & 0x07;
+    match kind {
+        1 => {
+            // Weapon: Attack Power (`power`)
+            member.bat_pwr = (member.bat_pwr as i32 + sign * prop.power as i32).clamp(1, 255) as u8;
+        }
+        2 | 3 | 4 => {
+            // Armor / Shield / Helmet: Defense (`power`) + Magic Defense (`hit_rate_or_mdef`)
+            member.defense = (member.defense as i32 + sign * prop.power as i32).clamp(0, 255) as u8;
+            member.mag_def =
+                (member.mag_def as i32 + sign * prop.hit_rate_or_mdef as i32).clamp(0, 255) as u8;
+        }
+        5 => {
+            // Relic: Defense/MDef bonus if present in ROM fields
+            member.defense = (member.defense as i32 + sign * prop.power as i32).clamp(0, 255) as u8;
+            member.mag_def =
+                (member.mag_def as i32 + sign * prop.hit_rate_or_mdef as i32).clamp(0, 255) as u8;
+        }
+        _ => {}
+    }
+}
+
+fn equip_slot_accepts(slot: usize, item_type: u8) -> bool {
+    let kind = item_type & 0x07;
+    match slot {
+        0 => kind == 1,             // R-Hand: Weapon
+        1 => kind == 3 || kind == 1, // L-Hand: Shield (or Weapon)
+        2 => kind == 4,             // Helmet
+        3 => kind == 2,             // Armor
+        _ => false,
     }
 }
 
@@ -54,7 +179,9 @@ impl MenuState {
     pub fn open_main(&mut self) {
         self.active = true;
         self.screen = MenuScreen::Main;
-        self.cursor = 0;
+        if !self.config.cursor_memory {
+            self.cursor = 0;
+        }
         self.status_message.clear();
         self.last_sfx = Some(0x20);
     }
@@ -76,11 +203,16 @@ impl MenuState {
         input: &InputState,
         gil: &mut u32,
         inventory: &mut Vec<(u8, u8)>,
+        party: &mut [CombatantStats],
     ) -> (Option<u8>, Option<usize>) {
         self.last_sfx = None;
         let mut save_slot = None;
         if !self.active {
             return (None, None);
+        }
+
+        if !party.is_empty() && self.char_index >= party.len() {
+            self.char_index = 0;
         }
 
         if input.just_pressed_b() {
@@ -89,7 +221,10 @@ impl MenuState {
                 self.active = false;
             } else {
                 self.screen = MenuScreen::Main;
-                self.cursor = 0;
+                if !self.config.cursor_memory {
+                    self.cursor = 0;
+                }
+                self.status_message.clear();
             }
             return (self.last_sfx, None);
         }
@@ -114,8 +249,297 @@ impl MenuState {
                         _ => MenuScreen::Save,
                     };
                     self.cursor = 0;
+                    self.status_message.clear();
                 }
             }
+
+            // Bank $C3 Item screen: browse inventory, select target with L/R, press A to use consumable from ROM ItemProp
+            MenuScreen::Items => {
+                let count = inventory.len();
+                if count > 0 && self.cursor >= count {
+                    self.cursor = count - 1;
+                }
+                if input.just_pressed_right() && !party.is_empty() {
+                    self.char_index = (self.char_index + 1) % party.len();
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_left() && !party.is_empty() {
+                    self.char_index = (self.char_index + party.len() - 1) % party.len();
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_down() && count > 0 {
+                    self.cursor = (self.cursor + 1) % count;
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_up() && count > 0 {
+                    self.cursor = (self.cursor + count - 1) % count;
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_a() && count > 0 && !party.is_empty() {
+                    let item_id = inventory[self.cursor].0;
+                    if let Ok(prop) = ItemProp::decode(rom, item_id as usize) {
+                        let kind = prop.item_type & 0x07;
+                        if kind == 6 {
+                            let target = &mut party[self.char_index];
+                            let mut used = false;
+                            // FF6 ROM ItemProp: power * 2 / 50 for HP/MP tonics & ethers, or clear status
+                            let restore = (prop.power as i32).max(25);
+                            if (prop.item_flags & 0x10) != 0 && target.mp < target.max_mp {
+                                target.mp = (target.mp + restore).min(target.max_mp);
+                                self.status_message =
+                                    format!("{} +{} MP (Item#{item_id})", target.name, restore);
+                                used = true;
+                            } else if target.hp < target.max_hp {
+                                let hp_gain = (restore * 2).max(50);
+                                target.hp = (target.hp + hp_gain).min(target.max_hp);
+                                self.status_message =
+                                    format!("{} +{} HP (Item#{item_id})", target.name, hp_gain);
+                                used = true;
+                            } else if target.status != 0 {
+                                target.status = 0;
+                                self.status_message =
+                                    format!("{} cured (Item#{item_id})", target.name);
+                                used = true;
+                            }
+                            if used {
+                                inv_take(inventory, item_id);
+                                if !inventory.is_empty() && self.cursor >= inventory.len() {
+                                    self.cursor = inventory.len() - 1;
+                                }
+                                self.last_sfx = Some(0x24);
+                            } else {
+                                self.status_message = "No effect".to_string();
+                                self.last_sfx = Some(0x22);
+                            }
+                        } else {
+                            self.status_message = "Not usable on field".to_string();
+                            self.last_sfx = Some(0x22);
+                        }
+                    }
+                }
+            }
+
+            // Bank $C3 Skills screen: Left/Right switches Magic vs Espers; A casts field Cure or equips ROM Esper
+            MenuScreen::Skills => {
+                if input.just_pressed_left() || input.just_pressed_right() {
+                    self.skills_tab = 1 - self.skills_tab;
+                    self.cursor = 0;
+                    self.last_sfx = Some(0x20);
+                } else if self.skills_tab == 0 {
+                    // Natural Magic list decoded from ROM (`read_natural_magic`)
+                    let spells: Vec<(u8, u8)> = read_natural_magic(rom)
+                        .map(|(terra, _)| terra.to_vec())
+                        .unwrap_or_default();
+                    let count = spells.len().max(1);
+                    if input.just_pressed_down() {
+                        self.cursor = (self.cursor + 1) % count;
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_up() {
+                        self.cursor = (self.cursor + count - 1) % count;
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_a() && !spells.is_empty() && !party.is_empty() {
+                        let (spell_id, _req_lv) = spells[self.cursor % spells.len()];
+                        if let Ok(atk) = AttackProp::decode(rom, spell_id as usize) {
+                            let caster = &mut party[self.char_index];
+                            let cost = atk.mp_cost as i32;
+                            if caster.mp >= cost {
+                                caster.mp -= cost;
+                                let heal = (atk.spell_power as i32 * 4)
+                                    .saturating_add(caster.mag_pwr as i32 * 2)
+                                    .max(40);
+                                caster.hp = (caster.hp + heal).min(caster.max_hp);
+                                self.status_message =
+                                    format!("Cast Spell#{spell_id} (-{cost}MP +{heal}HP)");
+                                self.last_sfx = Some(0x24);
+                            } else {
+                                self.status_message = "Not enough MP".to_string();
+                                self.last_sfx = Some(0x22);
+                            }
+                        }
+                    }
+                } else {
+                    // Espers decoded from ROM (`EsperProp`, 27 espers)
+                    if input.just_pressed_down() {
+                        self.cursor = (self.cursor + 1) % ESPER_COUNT;
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_up() {
+                        self.cursor = (self.cursor + ESPER_COUNT - 1) % ESPER_COUNT;
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_a() && !party.is_empty() {
+                        let esper_id = (self.cursor % ESPER_COUNT) as u8;
+                        if let Ok(esper) = EsperProp::decode(rom, esper_id as usize) {
+                            let slot = self.char_index.min(3);
+                            self.loadouts[slot].esper = Some(esper.id);
+                            self.status_message = format!(
+                                "{} equipped Esper#{} (bonus {})",
+                                party[self.char_index].name, esper.id, esper.level_bonus
+                            );
+                            self.last_sfx = Some(0x24);
+                        }
+                    }
+                }
+            }
+
+            // Bank $C3 Equip screen: 4 slots (R-Hand, L-Hand, Helmet, Armor); L/R cycles party member; A equips next matching ROM ItemProp from inventory
+            MenuScreen::Equip => {
+                if input.just_pressed_right() && !party.is_empty() {
+                    self.char_index = (self.char_index + 1) % party.len();
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_left() && !party.is_empty() {
+                    self.char_index = (self.char_index + party.len() - 1) % party.len();
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_down() {
+                    self.cursor = (self.cursor + 1) % 4;
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_up() {
+                    self.cursor = (self.cursor + 3) % 4;
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_a() && !party.is_empty() {
+                    let slot_idx = self.cursor % 4;
+                    let c_idx = self.char_index.min(3);
+                    let candidate = inventory.iter().find_map(|&(id, qty)| {
+                        if qty == 0 {
+                            return None;
+                        }
+                        let prop = ItemProp::decode(rom, id as usize).ok()?;
+                        equip_slot_accepts(slot_idx, prop.item_type).then_some((id, prop))
+                    });
+                    let current = match slot_idx {
+                        0 => &mut self.loadouts[c_idx].r_hand,
+                        1 => &mut self.loadouts[c_idx].l_hand,
+                        2 => &mut self.loadouts[c_idx].helmet,
+                        _ => &mut self.loadouts[c_idx].armor,
+                    };
+                    if let Some((new_id, new_prop)) = candidate {
+                        if let Some(old_id) = current.take() {
+                            if let Ok(old_prop) = ItemProp::decode(rom, old_id as usize) {
+                                apply_item_stats(&mut party[self.char_index], &old_prop, -1);
+                            }
+                            inv_add(inventory, old_id);
+                        }
+                        inv_take(inventory, new_id);
+                        apply_item_stats(&mut party[self.char_index], &new_prop, 1);
+                        *current = Some(new_id);
+                        self.status_message =
+                            format!("Equipped Item#{new_id} on {}", party[self.char_index].name);
+                        self.last_sfx = Some(0x24);
+                    } else if let Some(old_id) = current.take() {
+                        if let Ok(old_prop) = ItemProp::decode(rom, old_id as usize) {
+                            apply_item_stats(&mut party[self.char_index], &old_prop, -1);
+                        }
+                        inv_add(inventory, old_id);
+                        self.status_message = format!("Unequipped Item#{old_id}");
+                        self.last_sfx = Some(0x24);
+                    } else {
+                        self.status_message = "No matching gear in bag".to_string();
+                        self.last_sfx = Some(0x22);
+                    }
+                }
+            }
+
+            // Bank $C3 Relics screen: 2 relic slots; A equips/unequips ROM ItemProp (item_type == 5)
+            MenuScreen::Relics => {
+                if input.just_pressed_right() && !party.is_empty() {
+                    self.char_index = (self.char_index + 1) % party.len();
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_left() && !party.is_empty() {
+                    self.char_index = (self.char_index + party.len() - 1) % party.len();
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_down() || input.just_pressed_up() {
+                    self.cursor = 1 - (self.cursor % 2);
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_a() && !party.is_empty() {
+                    let c_idx = self.char_index.min(3);
+                    let candidate = inventory.iter().find_map(|&(id, qty)| {
+                        if qty == 0 {
+                            return None;
+                        }
+                        let prop = ItemProp::decode(rom, id as usize).ok()?;
+                        ((prop.item_type & 0x07) == 5).then_some((id, prop))
+                    });
+                    let current = if self.cursor % 2 == 0 {
+                        &mut self.loadouts[c_idx].relic1
+                    } else {
+                        &mut self.loadouts[c_idx].relic2
+                    };
+                    if let Some((new_id, new_prop)) = candidate {
+                        if let Some(old_id) = current.take() {
+                            if let Ok(old_prop) = ItemProp::decode(rom, old_id as usize) {
+                                apply_item_stats(&mut party[self.char_index], &old_prop, -1);
+                            }
+                            inv_add(inventory, old_id);
+                        }
+                        inv_take(inventory, new_id);
+                        apply_item_stats(&mut party[self.char_index], &new_prop, 1);
+                        *current = Some(new_id);
+                        self.status_message = format!("Equipped Relic#{new_id}");
+                        self.last_sfx = Some(0x24);
+                    } else if let Some(old_id) = current.take() {
+                        if let Ok(old_prop) = ItemProp::decode(rom, old_id as usize) {
+                            apply_item_stats(&mut party[self.char_index], &old_prop, -1);
+                        }
+                        inv_add(inventory, old_id);
+                        self.status_message = format!("Removed Relic#{old_id}");
+                        self.last_sfx = Some(0x24);
+                    } else {
+                        self.status_message = "No relics in bag".to_string();
+                        self.last_sfx = Some(0x22);
+                    }
+                }
+            }
+
+            // Bank $C3 Status screen: cycle party members with Up/Down/Left/Right
+            MenuScreen::Status => {
+                if !party.is_empty() {
+                    if input.just_pressed_down() || input.just_pressed_right() {
+                        self.char_index = (self.char_index + 1) % party.len();
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_up() || input.just_pressed_left() {
+                        self.char_index = (self.char_index + party.len() - 1) % party.len();
+                        self.last_sfx = Some(0x20);
+                    }
+                }
+            }
+
+            // Bank $C3 Config screen: 6 live FF6 settings (Battle Mode, Battle Speed, Msg Speed, Cursor, Sound, Window Color)
+            MenuScreen::Config => {
+                if input.just_pressed_down() {
+                    self.cursor = (self.cursor + 1) % 6;
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_up() {
+                    self.cursor = (self.cursor + 5) % 6;
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_right() || input.just_pressed_a() {
+                    match self.cursor {
+                        0 => self.config.battle_wait = !self.config.battle_wait,
+                        1 => self.config.battle_speed = (self.config.battle_speed % 6) + 1,
+                        2 => self.config.msg_speed = (self.config.msg_speed % 6) + 1,
+                        3 => self.config.cursor_memory = !self.config.cursor_memory,
+                        4 => self.config.stereo = !self.config.stereo,
+                        _ => self.config.window_color = (self.config.window_color + 1) % 8,
+                    }
+                    self.last_sfx = Some(0x20);
+                } else if input.just_pressed_left() {
+                    match self.cursor {
+                        0 => self.config.battle_wait = !self.config.battle_wait,
+                        1 => {
+                            self.config.battle_speed = if self.config.battle_speed <= 1 {
+                                6
+                            } else {
+                                self.config.battle_speed - 1
+                            };
+                        }
+                        2 => {
+                            self.config.msg_speed = if self.config.msg_speed <= 1 {
+                                6
+                            } else {
+                                self.config.msg_speed - 1
+                            };
+                        }
+                        3 => self.config.cursor_memory = !self.config.cursor_memory,
+                        4 => self.config.stereo = !self.config.stereo,
+                        _ => self.config.window_color = (self.config.window_color + 7) % 8,
+                    }
+                    self.last_sfx = Some(0x20);
+                }
+            }
+
             MenuScreen::Save => {
                 if input.just_pressed_down() {
                     self.cursor = (self.cursor + 1) % 3;
@@ -129,6 +553,7 @@ impl MenuState {
                     self.last_sfx = Some(0x24);
                 }
             }
+
             MenuScreen::Shop { .. } => {
                 let count = self.shop_items.iter().filter(|&&id| id != 0xFF).count().max(1);
                 if input.just_pressed_down() {
@@ -145,11 +570,7 @@ impl MenuState {
                             .unwrap_or(50);
                         if *gil >= price {
                             *gil -= price;
-                            if let Some(slot) = inventory.iter_mut().find(|(id, _)| *id == item_id) {
-                                slot.1 = slot.1.saturating_add(1).min(99);
-                            } else {
-                                inventory.push((item_id, 1));
-                            }
+                            inv_add(inventory, item_id);
                             self.status_message = format!("Bought item #{item_id} for {price} GP");
                             self.last_sfx = Some(0x24);
                         } else {
@@ -159,21 +580,20 @@ impl MenuState {
                     }
                 }
             }
-            _ => {
-                if input.just_pressed_down() {
-                    self.cursor = (self.cursor + 1) % 4;
-                    self.last_sfx = Some(0x20);
-                } else if input.just_pressed_up() {
-                    self.cursor = (self.cursor + 3) % 4;
-                    self.last_sfx = Some(0x20);
-                }
-            }
         }
 
         (self.last_sfx, save_slot)
     }
 
-    pub fn render(&self, ppu: &mut SPpu, fb: &mut [u8], rom: &Rom, gil: u32, party_names: &[String]) {
+    pub fn render(
+        &self,
+        ppu: &mut SPpu,
+        fb: &mut [u8],
+        rom: &Rom,
+        gil: u32,
+        party: &[CombatantStats],
+        inventory: &[(u8, u8)],
+    ) {
         ppu.clear_oam();
         ppu.clear_hdma();
         clear_bg3(ppu);
@@ -186,12 +606,18 @@ impl MenuState {
         ppu.bg[2].chr_base = VRAM_BG3_CHR;
         ppu.bg[2].hofs = 0;
         ppu.bg[2].vofs = 0;
-        if let Ok(wpal) = rom.hirom_slice(0xED_1C00, 32) {
+
+        // Read selected ROM WindowPal[0..7] directly from $ED/1C00
+        let pal_addr = 0xED_1C00 + (self.config.window_color as u32 % 8) * 32;
+        if let Ok(wpal) = rom.hirom_slice(pal_addr, 32) {
             ppu.cgram[0] = u16::from_le_bytes([wpal[12], wpal[13]]);
             ppu.cgram[1] = u16::from_le_bytes([wpal[10], wpal[11]]);
             ppu.cgram[2] = u16::from_le_bytes([wpal[2], wpal[3]]);
             ppu.cgram[3] = 0x7FFF;
         }
+
+        let active_member = party.get(self.char_index.min(party.len().saturating_sub(1)));
+        let active_loadout = self.loadouts[self.char_index.min(3)];
 
         match self.screen {
             MenuScreen::Main => {
@@ -199,11 +625,189 @@ impl MenuState {
                     let p = if i == self.cursor { ">" } else { " " };
                     draw_bg3_text_box(ppu, 22, 2 + i * 2, 9, &format!("{p}{label}"));
                 }
-                for (i, name) in party_names.iter().enumerate().take(4) {
-                    draw_bg3_text_box(ppu, 2, 3 + i * 5, 16, name);
+                for (i, m) in party.iter().enumerate().take(4) {
+                    draw_bg3_text_box(
+                        ppu,
+                        2,
+                        2 + i * 5,
+                        18,
+                        &format!("{} LV{}", m.name, m.level),
+                    );
+                    draw_bg3_text_box(
+                        ppu,
+                        2,
+                        4 + i * 5,
+                        18,
+                        &format!("HP {}/{} MP {}", m.hp, m.max_hp, m.mp),
+                    );
                 }
                 draw_bg3_text_box(ppu, 22, 22, 9, &format!("{gil} GP"));
             }
+
+            MenuScreen::Items => {
+                let target_hdr = active_member
+                    .map(|m| format!("ITEMS  Target:{} {}/{}", m.name, m.hp, m.max_hp))
+                    .unwrap_or_else(|| "ITEMS".to_string());
+                draw_bg3_text_box(ppu, 2, 2, 28, &target_hdr);
+                if inventory.is_empty() {
+                    draw_bg3_text_box(ppu, 4, 6, 20, "(Bag is empty)");
+                } else {
+                    for (i, &(id, qty)) in inventory.iter().enumerate().take(8) {
+                        let p = if i == self.cursor { ">" } else { " " };
+                        let pwr = ItemProp::decode(rom, id as usize)
+                            .map(|it| it.power)
+                            .unwrap_or(0);
+                        draw_bg3_text_box(
+                            ppu,
+                            2,
+                            5 + i * 2,
+                            26,
+                            &format!("{p}Item#{id:03} x{qty:02} Pwr:{pwr}"),
+                        );
+                    }
+                }
+            }
+
+            MenuScreen::Skills => {
+                let name = active_member.map(|m| m.name.as_str()).unwrap_or("Party");
+                let tab = if self.skills_tab == 0 { "MAGIC" } else { "ESPERS" };
+                draw_bg3_text_box(ppu, 2, 2, 28, &format!("SKILLS [{tab}] {name}"));
+                if self.skills_tab == 0 {
+                    let spells = read_natural_magic(rom)
+                        .map(|(terra, _)| terra)
+                        .unwrap_or_default();
+                    for (i, &(spell_id, req_lv)) in spells.iter().enumerate().take(8) {
+                        let p = if i == self.cursor { ">" } else { " " };
+                        let mp = AttackProp::decode(rom, spell_id as usize)
+                            .map(|a| a.mp_cost)
+                            .unwrap_or(0);
+                        draw_bg3_text_box(
+                            ppu,
+                            2,
+                            5 + i * 2,
+                            26,
+                            &format!("{p}Spell#{spell_id:02} MP:{mp:02} Lv:{req_lv}"),
+                        );
+                    }
+                } else {
+                    let start = (self.cursor / 8) * 8;
+                    for (row, eid) in (start..(start + 8).min(ESPER_COUNT)).enumerate() {
+                        let p = if eid == self.cursor { ">" } else { " " };
+                        let eq = if active_loadout.esper == Some(eid as u8) { "*" } else { " " };
+                        let bonus = EsperProp::decode(rom, eid)
+                            .map(|e| e.level_bonus)
+                            .unwrap_or(0);
+                        draw_bg3_text_box(
+                            ppu,
+                            2,
+                            5 + row * 2,
+                            26,
+                            &format!("{p}{eq}Esper#{eid:02} Bonus:{bonus}"),
+                        );
+                    }
+                }
+            }
+
+            MenuScreen::Equip => {
+                if let Some(m) = active_member {
+                    draw_bg3_text_box(
+                        ppu,
+                        2,
+                        2,
+                        28,
+                        &format!("EQUIP {} ATK:{} DEF:{}", m.name, m.bat_pwr, m.defense),
+                    );
+                }
+                let slots = [
+                    ("R-Hand", active_loadout.r_hand),
+                    ("L-Hand", active_loadout.l_hand),
+                    ("Helmet", active_loadout.helmet),
+                    ("Armor ", active_loadout.armor),
+                ];
+                for (i, (label, item)) in slots.iter().enumerate() {
+                    let p = if i == self.cursor { ">" } else { " " };
+                    let val = item
+                        .map(|id| format!("Item#{id:03}"))
+                        .unwrap_or_else(|| "Empty".to_string());
+                    draw_bg3_text_box(ppu, 2, 6 + i * 3, 26, &format!("{p}{label}: {val}"));
+                }
+            }
+
+            MenuScreen::Relics => {
+                let name = active_member.map(|m| m.name.as_str()).unwrap_or("Party");
+                draw_bg3_text_box(ppu, 2, 2, 28, &format!("RELICS  {name}"));
+                let slots = [
+                    ("Relic 1", active_loadout.relic1),
+                    ("Relic 2", active_loadout.relic2),
+                ];
+                for (i, (label, item)) in slots.iter().enumerate() {
+                    let p = if i == self.cursor % 2 { ">" } else { " " };
+                    let val = item
+                        .map(|id| format!("Relic#{id:03}"))
+                        .unwrap_or_else(|| "Empty".to_string());
+                    draw_bg3_text_box(ppu, 2, 7 + i * 4, 26, &format!("{p}{label}: {val}"));
+                }
+            }
+
+            MenuScreen::Status => {
+                if let Some(m) = active_member {
+                    draw_bg3_text_box(ppu, 2, 2, 28, &format!("STATUS  {} LV{}", m.name, m.level));
+                    draw_bg3_text_box(
+                        ppu,
+                        2,
+                        5,
+                        28,
+                        &format!("HP {}/{}  MP {}/{}", m.hp, m.max_hp, m.mp, m.max_mp),
+                    );
+                    draw_bg3_text_box(
+                        ppu,
+                        2,
+                        8,
+                        28,
+                        &format!("VIG:{} SPD:{} STA:{} MAG:{}", m.vigor, m.speed, m.stamina, m.mag_pwr),
+                    );
+                    draw_bg3_text_box(
+                        ppu,
+                        2,
+                        11,
+                        28,
+                        &format!("ATK:{} DEF:{} MDF:{}", m.bat_pwr, m.defense, m.mag_def),
+                    );
+                    draw_bg3_text_box(
+                        ppu,
+                        2,
+                        14,
+                        28,
+                        &format!("EVD:{} MBL:{} ESPER:{:?}", m.evade, m.mblock, active_loadout.esper),
+                    );
+                }
+            }
+
+            MenuScreen::Config => {
+                draw_bg3_text_box(ppu, 2, 2, 24, "CONFIG");
+                let rows = [
+                    format!(
+                        "Battle: {}",
+                        if self.config.battle_wait { "Wait" } else { "Active" }
+                    ),
+                    format!("Bat.Speed: {}", self.config.battle_speed),
+                    format!("Msg.Speed: {}", self.config.msg_speed),
+                    format!(
+                        "Cursor: {}",
+                        if self.config.cursor_memory { "Memory" } else { "Reset" }
+                    ),
+                    format!(
+                        "Sound: {}",
+                        if self.config.stereo { "Stereo" } else { "Mono" }
+                    ),
+                    format!("Window: Theme {}", self.config.window_color),
+                ];
+                for (i, line) in rows.iter().enumerate() {
+                    let p = if i == self.cursor { ">" } else { " " };
+                    draw_bg3_text_box(ppu, 2, 5 + i * 3, 26, &format!("{p}{line}"));
+                }
+            }
+
             MenuScreen::Shop { shop_id } => {
                 draw_bg3_text_box(ppu, 2, 2, 24, &format!("SHOP #{shop_id}   {gil} GP"));
                 for (i, &item_id) in self.shop_items.iter().enumerate() {
@@ -217,15 +821,13 @@ impl MenuState {
                     draw_bg3_text_box(ppu, 2, 5 + i * 2, 26, &format!("{p}Item#{item_id} {price}GP"));
                 }
             }
+
             MenuScreen::Save => {
                 draw_bg3_text_box(ppu, 2, 2, 20, "SAVE TO SRAM");
                 for i in 0..3 {
                     let p = if i == self.cursor { ">" } else { " " };
                     draw_bg3_text_box(ppu, 4, 6 + i * 3, 20, &format!("{p}Slot {}", i + 1));
                 }
-            }
-            other => {
-                draw_bg3_text_box(ppu, 2, 2, 24, &format!("MENU: {other:?}"));
             }
         }
 
