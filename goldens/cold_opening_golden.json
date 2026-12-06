@@ -74,7 +74,16 @@
       "song_id": 36
     }
   ],
-  "sfx_timeline": [],
+  "sfx_timeline": [
+    {
+      "frame": 6494,
+      "sfx_id": 153
+    },
+    {
+      "frame": 10569,
+      "sfx_id": 193
+    }
+  ],
   "keyframes": [
     {
       "name": "01_title_screen",

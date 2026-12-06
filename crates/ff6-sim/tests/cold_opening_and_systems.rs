@@ -365,6 +365,10 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         .iter()
         .map(|e| e["sfx_id"].as_u64().unwrap() as u8)
         .collect();
+    assert!(
+        !golden_sfx.is_empty(),
+        "SNES9x golden sfx_timeline must be non-empty"
+    );
     let mut sfx_cursor = 0usize;
     for &id in &engine.sfx_timeline {
         if sfx_cursor < golden_sfx.len() && id == golden_sfx[sfx_cursor] {

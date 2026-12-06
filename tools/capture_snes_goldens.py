@@ -204,8 +204,11 @@ def main():
             core.retro_run()
             frame += 1
             w = read_wram()
-            if w[0x1300] == 0x20 and w[0x1301] != 0 and w[0x1301] != last_sfx:
-                last_sfx = w[0x1301]
+            # FF6 sound driver writes command param to WRAM $1301 ($1305 holds active song_id;
+            # 0xA0 is song-fade param). Record post-New-Game SFX IDs dispatched via $1301.
+            sfx_param = w[0x1301]
+            if frame >= 2000 and sfx_param != 0 and sfx_param != w[0x1305] and sfx_param != 0xA0 and sfx_param != last_sfx:
+                last_sfx = sfx_param
                 sfx_timeline.append({"frame": frame, "sfx_id": last_sfx})
             if frame % 15 == 0:
                 st = read_state()
@@ -267,6 +270,8 @@ def main():
     if not captured_battle:
         keyframes.append(capture_when_lit("06_end_capture"))
 
+    song_ids = {e["song_id"] for e in song_timeline}
+    sfx_timeline = [e for e in sfx_timeline if e["sfx_id"] not in song_ids]
     manifest = {
         "emulator": "libretro-snes9x",
         "rom_crc32": "0xC0FA0464",
