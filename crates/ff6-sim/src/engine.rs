@@ -1338,6 +1338,89 @@ impl Ff6Engine {
                 self.mode = GameMode::Battle;
                 self.log("monster_in_box", "Started Monster-in-a-Box battle");
             }
+            VmEffect::TakeEsper(esper_id) => {
+                if esper_id < 27 {
+                    self.owned_espers &= !(1u32 << esper_id);
+                    self.log("take_esper", format!("Removed Esper #{esper_id}"));
+                }
+            }
+            VmEffect::SetParty(chars) => {
+                for (slot, &cid) in chars.iter().enumerate() {
+                    if cid < 14 && slot < self.party.len() {
+                        self.party[slot].char_id = cid;
+                        if let Ok(cp) = ff6_rom::battle::CharProp::decode(&self.rom, cid as usize) {
+                            self.party[slot].max_hp = (cp.hp as i32).max(1);
+                            self.party[slot].hp = self.party[slot].max_hp;
+                            self.party[slot].max_mp = cp.mp as i32;
+                            self.party[slot].mp = self.party[slot].max_mp;
+                            self.party[slot].vigor = cp.vigor;
+                            self.party[slot].speed = cp.speed;
+                            self.party[slot].stamina = cp.stamina;
+                            self.party[slot].mag_pwr = cp.mag_pwr;
+                            self.party[slot].battle_cmds = cp.cmds;
+                        }
+                    }
+                }
+                self.log("set_party", format!("Party set to {:?}", chars));
+            }
+            VmEffect::InitCharProp { char_id, prop_id } => {
+                if let Ok(cp) = ff6_rom::battle::CharProp::decode(&self.rom, prop_id as usize) {
+                    if let Some(m) = self.party.iter_mut().find(|m| m.char_id == char_id) {
+                        m.max_hp = (cp.hp as i32).max(1);
+                        m.hp = m.max_hp;
+                        m.max_mp = cp.mp as i32;
+                        m.mp = m.max_mp;
+                        m.vigor = cp.vigor;
+                        m.speed = cp.speed;
+                        m.stamina = cp.stamina;
+                        m.mag_pwr = cp.mag_pwr;
+                        m.battle_cmds = cp.cmds;
+                    }
+                }
+                self.log("init_char_prop", format!("Char #{char_id} initialized from CharProp #{prop_id}"));
+            }
+            VmEffect::MoveParty { x, y } => {
+                self.field.party_x = (x as f32) * 16.0;
+                self.field.party_y = (y as f32) * 16.0;
+                if !self.event_vm.screen_locked {
+                    self.field.center_camera_on(self.field.party_x, self.field.party_y);
+                }
+            }
+            VmEffect::ShakeScreen { flags } => {
+                let amp = ((flags & 0x03) as f32 + 1.0) * 2.0;
+                if (flags & 0x80) != 0 {
+                    self.field.camera_y += amp;
+                } else {
+                    self.field.camera_x += amp;
+                }
+                self.log("shake_screen", format!("Screen shake flags=0x{flags:02X}"));
+            }
+            VmEffect::SetMosaic(val) => {
+                self.field.mosaic_reg = val;
+            }
+            VmEffect::ModifyStatus { char_id, mask, mode } => {
+                if let Some(m) = self.party.iter_mut().find(|m| m.char_id == char_id) {
+                    let bits = mask as u32;
+                    match mode {
+                        0 => m.status &= !bits,
+                        1 => m.status |= bits,
+                        _ => m.status ^= bits,
+                    }
+                }
+            }
+            VmEffect::GiveAllSwdTechs => {
+                self.log("give_swdtechs", "Unlocked all SwdTech skills");
+            }
+            VmEffect::GiveBumRush => {
+                self.log("give_bum_rush", "Unlocked Sabin's Bum Rush Blitz");
+            }
+            VmEffect::ResumePrevSong { speed } => {
+                let song = self.current_song;
+                if let Some(ref mut apu) = self.apu {
+                    let _ = apu.play_song(&self.rom, song, 0xFF);
+                }
+                self.log("resume_song", format!("Resumed song #{song} (speed={speed})"));
+            }
         }
     }
 

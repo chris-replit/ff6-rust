@@ -1131,3 +1131,99 @@ fn phase15_field_tile_anims_battle_status_espers_and_oam_digits() {
     engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
     assert_eq!(&engine.ppu.cgram[128 + 5 * 16..128 + 6 * 16], &dgfx.heal_pal);
 }
+
+#[test]
+fn phase16_event_vm_actor_queues_and_bank_c0_story_opcodes() {
+    let rom = load_vanilla_rom();
+
+    // 1. Disassembly-verified opcode lengths for fixed $C0..$CF (OR/AND jumps: 1 + 2*N + 3) and $DE/$DF (caseword)
+    assert_eq!(ff6_sim::event_vm::opcode_length(0xC0), 6);
+    assert_eq!(ff6_sim::event_vm::opcode_length(0xC7), 20);
+    assert_eq!(ff6_sim::event_vm::opcode_length(0xC8), 6);
+    assert_eq!(ff6_sim::event_vm::opcode_length(0xCF), 20);
+    assert_eq!(ff6_sim::event_vm::opcode_length(0xDE), 1);
+    assert_eq!(ff6_sim::event_vm::opcode_length(0xDF), 1);
+
+    // 2. Full `ExecObjScript` actor queue semantics: $C7, $C8, $C9, $D5, $D7, $E1, $E4, $DC, $E0, $FF
+    let mut actor = ff6_sim::event_vm::EventActor::new(0);
+    let mut event_bits = vec![0u8; 0xE0];
+    let mut rng = 0x1234_5678u32;
+    actor.queue = vec![
+        0xC7,             // disable walk anim
+        0xC8, 0x03,       // layer priority = 3
+        0xC9, 0x01,       // vehicle = Chocobo
+        0xD5, 0x05, 0x07, // teleport to (5*16, 7*16) = (80, 112)
+        0xD7,             // scroll camera to this actor
+        0xE1, 0x0A,       // set event bit 0x000A
+        0xE2, 0x03,       // set event bit 0x0103
+        0xE4, 0x0A,       // clear event bit 0x000A
+        0xE0, 0x02,       // pause 2 * 4 = 8 frames
+        0xDC,             // jump low (16 frames, height 8)
+        0xFF,             // end
+    ];
+    let jumped = actor.tick(&mut event_bits, &mut rng);
+    assert!(jumped.is_none());
+    assert!(!actor.walk_anim);
+    assert_eq!(actor.layer_prio, 3);
+    assert_eq!(actor.vehicle, 1);
+    assert_eq!((actor.x, actor.y), (80.0, 112.0));
+    assert!(actor.scroll_focus);
+    assert_eq!((event_bits[0x0A >> 3] & (1 << (0x0A & 7))), 0, "$E4 must clear bit 0x000A");
+    assert_ne!((event_bits[0x103 >> 3] & (1 << (0x103 & 7))), 0, "$E2 must set bit 0x0103");
+    assert_eq!(actor.move_frames_left, 8, "$E0 0x02 must pause 8 frames");
+    for _ in 0..8 {
+        actor.tick(&mut event_bits, &mut rng);
+    }
+    actor.tick(&mut event_bits, &mut rng);
+    assert_eq!(actor.jump_height, 8, "$DC must trigger low jump");
+    assert!(actor.jump_frames > 0);
+
+    // 3. Event VM caseword (`+$1EB4`), event variables (`$E8..$EB`), battle flags (`$B7..$B9`), and countdown timer (`$A0`)
+    let mut vm = ff6_sim::event_vm::EventVm::new();
+    vm.set_battle_flag(12, true);
+    assert!(vm.get_battle_flag(12));
+    vm.set_battle_flag(12, false);
+    assert!(!vm.get_battle_flag(12));
+
+    vm.set_caseword(0x0005);
+    assert_eq!(vm.get_caseword(), 0x0005);
+    assert!(vm.get_bit(0x01A0));
+    assert!(!vm.get_bit(0x01A1));
+    assert!(vm.get_bit(0x01A2));
+
+    // Hardware countdown timer ($A0) fires target event PC when frames_left reaches 0
+    vm.timers[0] = ff6_sim::event_vm::EventTimer {
+        active: true,
+        frames_left: 3,
+        event_pc: 0x00_0003,
+        flags: 0x40,
+    };
+    for _ in 0..3 {
+        let _ = vm.tick(&rom);
+    }
+    assert!(!vm.timers[0].active);
+    assert!(vm.active, "Expired countdown timer must launch its configured event PC");
+
+    // 4. Real ROM Figaro Castle / Narshe story map triggers execute cleanly without stalling
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    // Load real ROM Figaro Castle interior (map 0x0033 = 51) and verify real triggers/NPCs/exits decode
+    engine.field.load_map(&engine.rom, &mut engine.ppu, 51, 16, 20, 0);
+    assert!(engine.field.rom_bg1_tiles > 0, "Figaro Castle (map 51) must decode real ROM BG1 tiles");
+    assert!(
+        !engine.field.short_exits.is_empty() || !engine.field.long_exits.is_empty(),
+        "Figaro Castle must decode real ROM exits"
+    );
+    // Execute a real ROM event script from the first trigger on Narshe / Figaro if present
+    if let Some(trig) = engine.field.triggers.first().copied() {
+        engine.event_vm.start_event(trig.event_offset as usize);
+        for _ in 0..30 {
+            let effs = engine.event_vm.tick(&engine.rom);
+            for eff in effs {
+                if matches!(eff, ff6_sim::event_vm::VmEffect::ShowDialog { .. }) {
+                    engine.event_vm.on_dialog_closed(0);
+                }
+            }
+        }
+        assert!(engine.event_vm.executed_ops > 0, "Real ROM Figaro trigger script must execute opcodes");
+    }
+}
