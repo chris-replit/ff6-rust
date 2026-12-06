@@ -75,6 +75,9 @@ pub struct Mode7MarchState {
     /// Per-scanline 5-bit subtractive `hCOLDATA` fog decoded from `OpeningFixedColorHDMATbl` (`$7E/5C23`).
     #[serde(skip)]
     pub fixed_color_fog: Vec<u8>,
+    /// Opening staff credits decoded directly from `CutsceneProg` (`$7E/5D47` `CreditsTextTbl`).
+    #[serde(skip)]
+    pub rom_credits: Vec<String>,
 }
 
 impl Default for Mode7MarchState {
@@ -92,28 +95,20 @@ impl Default for Mode7MarchState {
             armor_y: [0xC0, 0x80, 0x90],
             target_cgram: Vec::new(),
             fixed_color_fog: Vec::new(),
+            rom_credits: Vec::new(),
         }
     }
 }
 
 impl Mode7MarchState {
-    /// Opening Narshe Snowfield staff credit overlay synced to the Magitek March timeline
-    /// (starts at frame 240, after the SNES9x frame-205 golden keyframe).
-    pub fn opening_credit_line(&self) -> Option<&'static str> {
+    /// Opening Narshe Snowfield staff credit overlay decoded from ROM `CutsceneProg` (`$7E/5D47`).
+    /// Starts at frame 240, after the SNES9x frame-205 golden keyframe.
+    pub fn opening_credit_line(&self) -> Option<&str> {
         if !self.active || self.frame < 240 {
             return None;
         }
-        const CREDITS: &[&str] = &[
-            "PRODUCER: HIRONOBU SAKAGUCHI",
-            "DIRECTOR: YOSHINORI KITASE",
-            "DIRECTOR: HIROYUKI ITOU",
-            "MUSIC: NOBUO UEMATSU",
-            "CHARACTER DESIGN: YOSHITAKA AMANO",
-            "BATTLE DIRECTOR: HIROYUKI ITOU",
-            "FINAL FANTASY VI",
-        ];
         let idx = ((self.frame - 240) / 90) as usize;
-        CREDITS.get(idx).copied()
+        self.rom_credits.get(idx).map(|s| s.as_str())
     }
 }
 
@@ -283,6 +278,9 @@ pub struct FieldState {
     pub bg12_anim_counters: [u16; 8],
     #[serde(skip)]
     pub bg12_anim_set: Option<MapBgAnimSet>,
+    /// Live character names (indexed by `char_id 0..14`) synced from ROM `CharName` (`$C4/78C0`) + `$7F` renames.
+    #[serde(default)]
+    pub char_names: Vec<String>,
 }
 
 impl Default for FieldState {
@@ -342,6 +340,7 @@ impl Default for FieldState {
             bg12_anim_id: 0,
             bg12_anim_counters: [0; 8],
             bg12_anim_set: None,
+            char_names: Vec::new(),
         }
     }
 }
@@ -580,6 +579,7 @@ impl FieldState {
                 armor_y: [0xC0, 0x80, 0x90], // OpeningState_00: $3c=$c0, $3d=$80, $3e=$90
                 target_cgram: assets.cgram.to_vec(),
                 fixed_color_fog: assets.fixed_color_fog.to_vec(),
+                rom_credits: assets.credits,
             };
             // OpeningState_00 starts from BlackPal and fades in via CreateFadePalTask (`opening.asm:148-235`)
             ppu.cgram.fill(0);
@@ -1262,7 +1262,7 @@ impl FieldState {
             let wrap_width = if dlg.bottom_window { 28 } else { 30 };
             let pages = split_dialog_pages(&dlg.text);
             let page_raw = pages.get(dlg.page_idx).map(|s| s.as_str()).unwrap_or("");
-            let formatted = format_dialog_for_display(page_raw, wrap_width);
+            let formatted = format_dialog_for_display(page_raw, wrap_width, &self.char_names);
             let visible: String = formatted.chars().take(dlg.revealed_chars).collect();
             // Always ensure crisp white text (color 3) with black outline (color 1) for both captions and dialog
             ppu.cgram[1] = 0x0000;
@@ -1282,75 +1282,52 @@ impl FieldState {
                     }
                     ppu.upload_vram_bytes(VRAM_BG3_CHR + 0x80 * 8, &opaque_font);
                 }
-                // Upload solid blue fill (0xFD), horiz top (0xFC), vert left (0xFB), and rounded TL corner (0xFA)
-                // Clean transparent outside the border, crisp white rim, black inner outline, and HDMA lavender-to-navy fill.
-                let mut bg_tile = [0u8; 16];
-                let mut h_border = [0u8; 16];
-                let mut v_border = [0u8; 16];
-                let mut tl_corner = [0u8; 16];
-                let corner_p0: [u8; 8] = [0x00, 0x00, 0x1F, 0x3F, 0x3F, 0x3C, 0x3C, 0x3C];
-                let corner_p1: [u8; 8] = [0x00, 0x00, 0x1F, 0x3F, 0x3C, 0x3F, 0x3F, 0x3F];
-                for r in 0..8 {
-                    bg_tile[r * 2] = 0x00;
-                    bg_tile[r * 2 + 1] = 0xFF;
-                    if r < 2 {
-                        h_border[r * 2] = 0x00;
-                        h_border[r * 2 + 1] = 0x00;
-                    } else if r == 2 || r == 3 {
-                        h_border[r * 2] = 0xFF;
-                        h_border[r * 2 + 1] = 0xFF;
-                    } else if r == 4 {
-                        h_border[r * 2] = 0xFF;
-                        h_border[r * 2 + 1] = 0x00;
-                    } else {
-                        h_border[r * 2] = 0x00;
-                        h_border[r * 2 + 1] = 0xFF;
+                // Upload real ROM `WindowGfx` (`$ED/0000`, style 0 tiles 0,16,17,19,20,21,24,25,27) converted to 2bpp onto BG3
+                if let Ok(border_tiles) = ff6_rom::field::decode_window_border_2bpp(rom, 0, 2, 1, 3) {
+                    for (i, tile) in border_tiles.iter().enumerate() {
+                        ppu.upload_vram_bytes(VRAM_BG3_CHR + (0xF4 + i as u16) * 8, tile);
                     }
-                    // Left border: cols 0..1 transparent, cols 2..3 white (3), col 4 black (1), cols 5..7 blue fill (2)
-                    v_border[r * 2] = 0x38;
-                    v_border[r * 2 + 1] = 0x37;
-                    tl_corner[r * 2] = corner_p0[r];
-                    tl_corner[r * 2 + 1] = corner_p1[r];
                 }
-                ppu.upload_vram_bytes(VRAM_BG3_CHR + 0xFD * 8, &bg_tile);
-                ppu.upload_vram_bytes(VRAM_BG3_CHR + 0xFC * 8, &h_border);
-                ppu.upload_vram_bytes(VRAM_BG3_CHR + 0xFB * 8, &v_border);
-                ppu.upload_vram_bytes(VRAM_BG3_CHR + 0xFA * 8, &tl_corner);
                 let map_base = VRAM_BG3_MAP as usize;
                 let y_from = row_start.saturating_sub(1);
                 let y_to = (row_start + 5).min(26);
-                // Authentic SNES FF6 vertical lavender-blue to midnight-navy HDMA window gradient on BG3 color 2
+                // Derive the dialog window HDMA gradient directly from ROM `WindowPal` (`$ED/1C00`) style 0
+                let wpal0 = ff6_rom::field::read_window_pal(rom, 0).unwrap_or([0; 16]);
+                let base_r = ((wpal0[6] & 0x1F) as i32 + 6).clamp(0, 31);
+                let base_g = (((wpal0[6] >> 5) & 0x1F) as i32 + 6).clamp(0, 31);
+                let base_b = (((wpal0[6] >> 10) & 0x1F) as i32 + 5).clamp(0, 31);
+                let min_b = (((wpal0[7] >> 10) & 0x1F) as i32 - 11).clamp(0, 31);
                 let grad_top = y_from * 8;
                 let grad_bot = ((y_to + 1) * 8).min(SCREEN_HEIGHT);
                 for y in grad_top..grad_bot {
                     let step = (y.saturating_sub(grad_top + 2) / 3) as i32;
-                    let r = (12 - step).clamp(0, 12) as u16;
-                    let g = (12 - step).clamp(0, 12) as u16;
-                    let b = (22 - step).clamp(5, 22) as u16;
+                    let r = (base_r - step).clamp(0, base_r) as u16;
+                    let g = (base_g - step).clamp(0, base_g) as u16;
+                    let b = (base_b - step).clamp(min_b, base_b) as u16;
                     ppu.hdma[y].cgram_write = Some((2, r | (g << 5) | (b << 10)));
                 }
                 for y in y_from..=y_to {
                     for x in 1..31usize {
-                        let entry: u16 = if y == y_from && x == 1 {
-                            0x2000 | 0x00FA
+                        let tid: u16 = if y == y_from && x == 1 {
+                            0x00F5 // TL
                         } else if y == y_from && x == 30 {
-                            0x6000 | 0x00FA
+                            0x00F7 // TR
                         } else if y == y_to && x == 1 {
-                            0xA000 | 0x00FA
+                            0x00FA // BL
                         } else if y == y_to && x == 30 {
-                            0xE000 | 0x00FA
+                            0x00FC // BR
                         } else if y == y_from {
-                            0x2000 | 0x00FC
+                            0x00F6 // Top
                         } else if y == y_to {
-                            0xA000 | 0x00FC
+                            0x00FB // Bottom
                         } else if x == 1 {
-                            0x2000 | 0x00FB
+                            0x00F8 // Left
                         } else if x == 30 {
-                            0x6000 | 0x00FB
+                            0x00F9 // Right
                         } else {
-                            0x2000 | 0x00FD
+                            0x00F4 // Interior fill
                         };
-                        ppu.vram[map_base + y * 32 + x] = entry;
+                        ppu.vram[map_base + y * 32 + x] = 0x2000 | tid;
                     }
                 }
                 // Draw dialog text using the opaque-blue font bank (+0x80)
@@ -1591,9 +1568,16 @@ pub fn split_dialog_pages(raw: &str) -> Vec<String> {
     }
 }
 
-pub fn format_dialog_for_display(raw: &str, max_width: usize) -> String {
+pub fn format_dialog_for_display(raw: &str, max_width: usize, char_names: &[String]) -> String {
     let mut cleaned = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
+    let resolve_char = |cid: usize, default: &str| -> String {
+        char_names
+            .get(cid)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| default.to_string())
+    };
     while let Some(ch) = chars.next() {
         if ch == '{' {
             let mut tag = String::new();
@@ -1605,20 +1589,20 @@ pub fn format_dialog_for_display(raw: &str, max_width: usize) -> String {
             }
             match tag.as_str() {
                 "n" => cleaned.push('\n'),
-                "terra" => cleaned.push_str("Terra"),
-                "locke" => cleaned.push_str("Locke"),
-                "cyan" => cleaned.push_str("Cyan"),
-                "shadow" => cleaned.push_str("Shadow"),
-                "edgar" => cleaned.push_str("Edgar"),
-                "sabin" => cleaned.push_str("Sabin"),
-                "celes" => cleaned.push_str("Celes"),
-                "strago" => cleaned.push_str("Strago"),
-                "relm" => cleaned.push_str("Relm"),
-                "setzer" => cleaned.push_str("Setzer"),
-                "mog" => cleaned.push_str("Mog"),
-                "gau" => cleaned.push_str("Gau"),
-                "gogo" => cleaned.push_str("Gogo"),
-                "umaro" => cleaned.push_str("Umaro"),
+                "terra" => cleaned.push_str(&resolve_char(0, "TERRA")),
+                "locke" => cleaned.push_str(&resolve_char(1, "LOCKE")),
+                "cyan" => cleaned.push_str(&resolve_char(2, "CYAN")),
+                "shadow" => cleaned.push_str(&resolve_char(3, "SHADOW")),
+                "edgar" => cleaned.push_str(&resolve_char(4, "EDGAR")),
+                "sabin" => cleaned.push_str(&resolve_char(5, "SABIN")),
+                "celes" => cleaned.push_str(&resolve_char(6, "CELES")),
+                "strago" => cleaned.push_str(&resolve_char(7, "STRAGO")),
+                "relm" => cleaned.push_str(&resolve_char(8, "RELM")),
+                "setzer" => cleaned.push_str(&resolve_char(9, "SETZER")),
+                "mog" => cleaned.push_str(&resolve_char(10, "MOG")),
+                "gau" => cleaned.push_str(&resolve_char(11, "GAU")),
+                "gogo" => cleaned.push_str(&resolve_char(12, "GOGO")),
+                "umaro" => cleaned.push_str(&resolve_char(13, "UMARO")),
                 _ => {
                     // Strip {wait:...}, {tab:...}, {page}, {pause}, {choice}, {ctrl:...}, etc.
                 }

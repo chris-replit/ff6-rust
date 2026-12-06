@@ -30,9 +30,18 @@ pub enum MenuScreen {
     Shop { shop_id: u8 },
 }
 
-pub const MAIN_MENU_ITEMS: [&str; 7] = [
-    "Item", "Skills", "Equip", "Relic", "Status", "Config", "Save",
+/// Bank `$C3` `pos_text` ROM addresses for the 7 Main Menu commands (`field_menu.asm:5102-5108`).
+pub const MAIN_MENU_ROM_ADDRS: [u32; 7] = [
+    0xC3_37CB, // Item
+    0xC3_37D2, // Skills
+    0xC3_37DB, // Equip
+    0xC3_37E3, // Relic
+    0xC3_37EB, // Status
+    0xC3_37F4, // Config
+    0xC3_37FD, // Save
 ];
+pub const MAIN_MENU_TIME_ADDR: u32 = 0xC3_3804;
+pub const MAIN_MENU_STEPS_ADDR: u32 = 0xC3_380F;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuConfig {
@@ -234,10 +243,10 @@ impl MenuState {
         match self.screen {
             MenuScreen::Main => {
                 if input.just_pressed_down() {
-                    self.cursor = (self.cursor + 1) % MAIN_MENU_ITEMS.len();
+                    self.cursor = (self.cursor + 1) % MAIN_MENU_ROM_ADDRS.len();
                     self.last_sfx = Some(0x20);
                 } else if input.just_pressed_up() {
-                    self.cursor = (self.cursor + MAIN_MENU_ITEMS.len() - 1) % MAIN_MENU_ITEMS.len();
+                    self.cursor = (self.cursor + MAIN_MENU_ROM_ADDRS.len() - 1) % MAIN_MENU_ROM_ADDRS.len();
                     self.last_sfx = Some(0x20);
                 } else if input.just_pressed_a() {
                     self.last_sfx = Some(0x20);
@@ -326,10 +335,28 @@ impl MenuState {
                     self.cursor = 0;
                     self.last_sfx = Some(0x20);
                 } else if self.skills_tab == 0 {
-                    // Natural Magic list decoded from ROM (`read_natural_magic`)
-                    let spells: Vec<(u8, u8)> = read_natural_magic(rom)
-                        .map(|(terra, _)| terra.to_vec())
-                        .unwrap_or_default();
+                    // Selected character's learned spells (`spell_progress >= 100`) + ROM natural magic for Terra/Celes
+                    let mut spells: Vec<u8> = Vec::new();
+                    if let Some(caster) = party.get(self.char_index) {
+                        for (id, &pct) in caster.spell_progress.iter().enumerate() {
+                            if pct >= 100 && id < 54 {
+                                spells.push(id as u8);
+                            }
+                        }
+                        if let Ok((terra, celes)) = read_natural_magic(rom) {
+                            let nat = match caster.char_id {
+                                0 => &terra[..],
+                                6 => &celes[..],
+                                _ => &[],
+                            };
+                            for &(spell_id, req_lv) in nat {
+                                if caster.level >= req_lv && !spells.contains(&spell_id) {
+                                    spells.push(spell_id);
+                                }
+                            }
+                        }
+                    }
+                    spells.sort_unstable();
                     let count = spells.len().max(1);
                     if input.just_pressed_down() {
                         self.cursor = (self.cursor + 1) % count;
@@ -338,15 +365,17 @@ impl MenuState {
                         self.cursor = (self.cursor + count - 1) % count;
                         self.last_sfx = Some(0x20);
                     } else if input.just_pressed_a() && !spells.is_empty() && !party.is_empty() {
-                        let (spell_id, _req_lv) = spells[self.cursor % spells.len()];
+                        let spell_id = spells[self.cursor % spells.len()];
                         if let Ok(atk) = AttackProp::decode(rom, spell_id as usize) {
                             let caster = &mut party[self.char_index];
                             let cost = atk.mp_cost as i32;
                             if caster.mp >= cost {
                                 caster.mp -= cost;
-                                let heal = (atk.spell_power as i32 * 4)
-                                    .saturating_add(caster.mag_pwr as i32 * 2)
-                                    .max(40);
+                                // Authentic Bank $C2/$C3 Cure formula: Power * 4 + (Level * MagPwr * Power) / 32
+                                let pwr = atk.spell_power as i32;
+                                let heal = (pwr * 4)
+                                    .saturating_add((caster.level as i32 * caster.mag_pwr as i32 * pwr) / 32)
+                                    .max(1);
                                 caster.hp = (caster.hp + heal).min(caster.max_hp);
                                 let sname = ff6_rom::battle::decode_magic_name(rom, spell_id as usize)
                                     .unwrap_or_else(|_| format!("Spell#{spell_id}"));
@@ -669,11 +698,6 @@ impl MenuState {
             for c in 0..4 {
                 ppu.cgram[hand_pal_base + 12 + c] = u16::from_le_bytes([cpal[c * 2], cpal[c * 2 + 1]]);
             }
-        } else {
-            ppu.cgram[hand_pal_base + 12] = 0x1463;
-            ppu.cgram[hand_pal_base + 13] = 0x7FFE;
-            ppu.cgram[hand_pal_base + 14] = 0x6314;
-            ppu.cgram[hand_pal_base + 15] = 0x4E6F;
         }
 
         // Draw exact Bank `$C3` (`reference/ff6disasm/src/menu/*.asm`) multi-window layouts on BG1
@@ -737,9 +761,10 @@ impl MenuState {
 
         match self.screen {
             MenuScreen::Main => {
-                for (i, label) in MAIN_MENU_ITEMS.iter().enumerate() {
+                for (i, &addr) in MAIN_MENU_ROM_ADDRS.iter().enumerate() {
                     let row = 1 + i * 2;
-                    draw_bg3_text_box(ppu, 24, row, 7, label);
+                    let label = ff6_rom::field::decode_c3_pos_text(rom, addr).unwrap_or_default();
+                    draw_bg3_text_box(ppu, 24, row, 7, &label);
                     if i == self.cursor {
                         hand_pos = Some((22 * 8 - 1, (row as i16) * 8 - 4));
                     }
@@ -763,14 +788,17 @@ impl MenuState {
                         &format!("MP {:>4}/{:>4}", m.mp, m.max_mp),
                     );
                 }
-                draw_bg3_text_box(ppu, 23, 17, 4, "Time");
+                let time_lbl = ff6_rom::field::decode_c3_pos_text(rom, MAIN_MENU_TIME_ADDR).unwrap_or_default();
+                let steps_lbl = ff6_rom::field::decode_c3_pos_text(rom, MAIN_MENU_STEPS_ADDR).unwrap_or_default();
+                draw_bg3_text_box(ppu, 23, 17, 4, &time_lbl);
                 draw_bg3_text_box(ppu, 27, 18, 4, "0:00");
-                draw_bg3_text_box(ppu, 22, 21, 9, "Steps  0");
+                draw_bg3_text_box(ppu, 22, 21, 9, &format!("{steps_lbl:<6} 0"));
                 draw_bg3_text_box(ppu, 22, 23, 9, &format!("{gil:>6} GP"));
             }
 
             MenuScreen::Items => {
-                draw_bg3_text_box(ppu, 2, 1, 4, "Item");
+                let item_lbl = ff6_rom::field::decode_c3_pos_text(rom, MAIN_MENU_ROM_ADDRS[0]).unwrap_or_default();
+                draw_bg3_text_box(ppu, 2, 1, 6, &item_lbl);
                 draw_bg3_text_box(ppu, 9, 1, 21, "USE   ARRANGE   RARE");
                 let target_hdr = active_member
                     .map(|m| format!("Target: {}  HP {}/{}", m.name, m.hp, m.max_hp))
@@ -793,7 +821,8 @@ impl MenuState {
 
             MenuScreen::Skills => {
                 let name = active_member.map(|m| m.name.as_str()).unwrap_or("Party");
-                draw_bg3_text_box(ppu, 2, 1, 6, "Skills");
+                let skills_lbl = ff6_rom::field::decode_c3_pos_text(rom, MAIN_MENU_ROM_ADDRS[1]).unwrap_or_default();
+                draw_bg3_text_box(ppu, 2, 1, 6, &skills_lbl);
                 let tab_hdr = if self.skills_tab == 0 {
                     "*Magic   Espers"
                 } else {
@@ -902,7 +931,8 @@ impl MenuState {
             }
 
             MenuScreen::Status => {
-                draw_bg3_text_box(ppu, 2, 1, 6, "Status");
+                let status_lbl = ff6_rom::field::decode_c3_pos_text(rom, MAIN_MENU_ROM_ADDRS[4]).unwrap_or_default();
+                draw_bg3_text_box(ppu, 2, 1, 6, &status_lbl);
                 if let Some(m) = active_member {
                     draw_bg3_text_box(ppu, 9, 4, 20, &format!("{:<8} LV {:>2}", m.name, m.level));
                     draw_bg3_text_box(ppu, 9, 6, 20, &format!("HP {:>4}/{:>4}", m.hp, m.max_hp));

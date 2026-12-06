@@ -630,6 +630,8 @@ pub struct OpeningMarchAssets {
     pub horizon_y: usize,
     /// Per-scanline 5-bit subtractive `hCOLDATA` intensity decoded from `OpeningFixedColorHDMATbl` (`$7E/5C23`).
     pub fixed_color_fog: [u8; 224],
+    /// Opening staff credits lines decoded directly from `CutsceneProg` (`$7E/5D47` `CreditsTextTbl`).
+    pub credits: Vec<String>,
 }
 
 impl OpeningMarchAssets {
@@ -763,6 +765,51 @@ impl OpeningMarchAssets {
             hdma_pos += 2;
         }
 
+        // Decode opening staff credits directly from `CutsceneProg` `CreditsTextTbl` (`$7E/5D47` = cut_buf + 0x0D47).
+        // Each record is `(addr_lo, addr_hi, delay)` pointing into `$7E/5000..`; text records have a 4-byte header + null-terminated ASCII.
+        let mut credits = Vec::new();
+        let mut cur_role = String::new();
+        let mut tbl_off = 0x0D47usize;
+        while tbl_off + 2 < cut_buf.len() && credits.len() < 48 {
+            let ptr = u16::from_le_bytes([cut_buf[tbl_off], cut_buf[tbl_off + 1]]) as usize;
+            let delay = cut_buf[tbl_off + 2];
+            tbl_off += 3;
+            if ptr < 0x5000 {
+                break;
+            }
+            let rec = ptr - 0x5000;
+            if rec + 4 >= cut_buf.len() {
+                break;
+            }
+            let mut s = String::new();
+            let mut p = rec + 4;
+            while p < cut_buf.len() && cut_buf[p] != 0 && s.len() < 40 {
+                let b = cut_buf[p];
+                match b {
+                    0x01 => s.push(' '),
+                    0x02..=0x1B => s.push((b'A' + (b - 0x02)) as char),
+                    0x1D..=0x36 => s.push((b'a' + (b - 0x1D)) as char),
+                    0x37 => s.push('.'),
+                    0x38 => s.push('-'),
+                    _ => {}
+                }
+                p += 1;
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                cur_role.clear();
+            } else if trimmed.chars().all(|c| !c.is_ascii_uppercase()) {
+                cur_role = trimmed.to_ascii_uppercase();
+            } else if !cur_role.is_empty() {
+                credits.push(format!("{cur_role}: {trimmed}"));
+            } else {
+                credits.push(trimmed.to_string());
+            }
+            if delay == 0 {
+                break;
+            }
+        }
+
         Ok(Self {
             m7_tilemap,
             m7_tiles_8bpp,
@@ -775,6 +822,7 @@ impl OpeningMarchAssets {
             march_frames,
             horizon_y,
             fixed_color_fog,
+            credits,
         })
     }
 }
@@ -1134,6 +1182,65 @@ impl MenuWindowAssets {
             palette_rgba,
         })
     }
+}
+
+/// Decode a Bank `$C3` `pos_text` label (2-byte VRAM destination + null-terminated small-font text).
+pub fn decode_c3_pos_text(rom: &Rom, addr: u32) -> Result<String> {
+    let raw = rom.hirom_slice(addr + 2, 32)?;
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    Ok(crate::codec::text::decode_fixed_text_en(&raw[..end]))
+}
+
+/// Read the 16 BGR555 colors for window style `0..8` directly from ROM `WindowPal` (`$ED/1C00`).
+pub fn read_window_pal(rom: &Rom, style_id: usize) -> Result<[u16; 16]> {
+    let idx = style_id.min(7);
+    let raw = rom.hirom_slice(WINDOW_PAL_ADDR + (idx as u32) * 32, 32)?;
+    let mut pal = [0u16; 16];
+    for c in 0..16 {
+        pal[c] = u16::from_le_bytes([raw[c * 2], raw[c * 2 + 1]]) & 0x7FFF;
+    }
+    Ok(pal)
+}
+
+/// Real ROM `WindowGfx` (`$ED/0000`) border & fill tiles converted directly to SNES 2bpp format for BG3.
+/// Order: `[bg, tl, top, tr, left, right, bl, bot, br]` (ROM tiles `0, 16, 17, 19, 20, 21, 24, 25, 27`).
+pub fn decode_window_border_2bpp(
+    rom: &Rom,
+    style_id: usize,
+    fill_idx: u8,
+    border_idx: u8,
+    hi_idx: u8,
+) -> Result<[[u8; 16]; 9]> {
+    let idx = style_id.min(7);
+    let raw_gfx = rom.hirom_slice(WINDOW_GFX_ADDR + (idx as u32) * 0x0380, 0x0380)?;
+    const ROM_TILES: [usize; 9] = [0, 16, 17, 19, 20, 21, 24, 25, 27];
+    let mut out = [[0u8; 16]; 9];
+    for (slot, &rom_tile) in ROM_TILES.iter().enumerate() {
+        let px = crate::codec::gfx::decode_tile_4bpp(&raw_gfx[rom_tile * 32..(rom_tile + 1) * 32]);
+        for row in 0..8usize {
+            let mut p0 = 0u8;
+            let mut p1 = 0u8;
+            for col in 0..8usize {
+                let v = px[row * 8 + col];
+                let mapped = match v {
+                    0 => 0,
+                    1 => hi_idx,
+                    2..=5 => border_idx,
+                    _ => fill_idx,
+                };
+                let bit = 7 - col;
+                if (mapped & 1) != 0 {
+                    p0 |= 1 << bit;
+                }
+                if (mapped & 2) != 0 {
+                    p1 |= 1 << bit;
+                }
+            }
+            out[slot][row * 2] = p0;
+            out[slot][row * 2 + 1] = p1;
+        }
+    }
+    Ok(out)
 }
 
 /// Real ROM LZSS-decompressed `TitleOpeningGfx` (`$D8/F000`) containing title flames & intro tiles/tilemaps.

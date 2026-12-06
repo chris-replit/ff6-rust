@@ -1208,7 +1208,9 @@ impl BattleState {
                                 self.party[slot].stats.name, bidx
                             ));
                         } else {
-                            self.combat_log.push("Incorrect Blitz input!".to_string());
+                            let msg = ff6_rom::battle::decode_attack_msg(rom, 67, None)
+                                .unwrap_or_default();
+                            self.combat_log.push(msg);
                             self.last_sfx = Some(0x22);
                         }
                         self.blitz_buffer.clear();
@@ -1396,16 +1398,23 @@ impl BattleState {
                                 if let Some(pos) =
                                     inventory.iter().position(|&(id, q)| id == item_id && q > 0)
                                 {
-                                    let power = ItemProp::decode(rom, item_id as usize)
-                                        .map(|p| (p.power as i32).max(50))
-                                        .unwrap_or(50);
                                     let t = self.cursor_target.min(self.party.len().saturating_sub(1));
-                                    if item_id == 0xEB || item_id == 0xEC {
-                                        self.party[t].stats.mp =
-                                            (self.party[t].stats.mp + power).min(self.party[t].stats.max_mp);
-                                    } else {
-                                        self.party[t].stats.hp =
-                                            (self.party[t].stats.hp + power).min(self.party[t].stats.max_hp);
+                                    if let Ok(prop) = ItemProp::decode(rom, item_id as usize) {
+                                        let power = (prop.power as i32).max(1);
+                                        // ROM ItemProp.item_flags ($D8/5000 byte 19): bit 3 = restores MP, bit 4 = restores HP, bit 5 = cures status
+                                        let heals_mp = (prop.item_flags & 0x08) != 0;
+                                        let heals_hp = (prop.item_flags & 0x10) != 0 || (!heals_mp && prop.power > 0);
+                                        if heals_mp {
+                                            self.party[t].stats.mp =
+                                                (self.party[t].stats.mp + power).min(self.party[t].stats.max_mp);
+                                        }
+                                        if heals_hp {
+                                            self.party[t].stats.hp =
+                                                (self.party[t].stats.hp + power).min(self.party[t].stats.max_hp);
+                                        }
+                                        if (prop.item_flags & 0x20) != 0 {
+                                            self.party[t].stats.status = 0;
+                                        }
                                     }
                                     inventory[pos].1 -= 1;
                                     if inventory[pos].1 == 0 {
@@ -1462,7 +1471,9 @@ impl BattleState {
                                                 frames_left: 45,
                                             });
                                         } else {
-                                            self.combat_log.push("Nothing to steal!".to_string());
+                                            let msg = ff6_rom::battle::decode_attack_msg(rom, 2, None)
+                                                .unwrap_or_default();
+                                            self.combat_log.push(msg);
                                         }
                                     }
                                 }
@@ -1532,11 +1543,12 @@ impl BattleState {
                                 self.execute_attack_targeted(rom, true, slot, false, t, atk_id, rules);
                             }
                             BattleAction::Slot => {
-                                // Real Bank `$C2` `SlotAttackTbl` (action_2.asm:432)
-                                const SLOT_TBL: [u8; 8] = [0x92, 0x92, 0x3D, 0xFF, 0x7D, 0x7E, 0x7F, 0x7A];
+                                // Real ROM Bank `$C2` `SlotAttackTbl` (`$C2/4E4A`, action_2.asm:432)
+                                let slot_tbl = ff6_rom::battle::read_slot_attack_table(rom)
+                                    .unwrap_or([0x94, 0x94, 0x43, 0xFF, 0x80, 0x7F, 0x81, 0xFE]);
                                 let roll = (self.next_rng_u8() & 7) as usize;
-                                let atk_id = SLOT_TBL[roll];
-                                if atk_id == 0x7A {
+                                let atk_id = slot_tbl[roll];
+                                if atk_id == 0xFE {
                                     // Lagomorph heals all alive party members!
                                     for p in &mut self.party {
                                         if p.alive {
@@ -1549,7 +1561,7 @@ impl BattleState {
                                     ));
                                 } else {
                                     let t = self.pick_alive_enemy_target();
-                                    let resolved = if atk_id == 0xFF { 0x3D } else { atk_id };
+                                    let resolved = if atk_id == 0xFF { 0x43 } else { atk_id };
                                     self.combat_log.push(format!(
                                         "{} rolled Slot -> attack 0x{resolved:02X}!",
                                         self.party[slot].stats.name
@@ -1892,9 +1904,13 @@ impl BattleState {
                 }
             }
             if let Ok((terra, celes)) = read_natural_magic(rom) {
-                let nat = if unit.stats.name == "Celes" { celes } else { terra };
-                for &(spell_id, _) in &nat {
-                    if !spells.contains(&spell_id) {
+                let nat = match unit.stats.char_id {
+                    0 => &terra[..],
+                    6 => &celes[..],
+                    _ => &[],
+                };
+                for &(spell_id, req_lv) in nat {
+                    if unit.stats.level >= req_lv && !spells.contains(&spell_id) {
                         spells.push(spell_id);
                     }
                 }
@@ -1906,35 +1922,28 @@ impl BattleState {
     }
 
     /// Build submenu entries `(label, rom_attack_id, optional_consumed_item_id)` for
-    /// SwdTech (`7`), Throw (`8`), Tools (`9`), and Blitz (`10`).
+    /// MagiTek (`23`), SwdTech (`7`), Throw (`8`), Tools (`9`), and Blitz (`10`) directly from ROM name tables.
     pub fn special_submenu_entries(
         rom: &Rom,
         cmd_id: u8,
         inventory: &[(u8, u8)],
     ) -> Vec<(String, u8, Option<u8>)> {
         match cmd_id {
-            23 => [
-                ("Fire Beam", 0x83),
-                ("Ice Beam", 0x85),
-                ("Bolt Beam", 0x84),
-                ("Heal Force", 0x87),
-            ]
-            .into_iter()
-            .map(|(n, id)| (n.to_string(), id, None))
-            .collect(),
-            7 => [
-                ("Dispatch", 0x55),
-                ("Retort", 0x56),
-                ("Slash", 0x57),
-                ("QuadraSlam", 0x58),
-                ("Empowerer", 0x59),
-                ("Stunner", 0x5A),
-                ("QuadraSlic", 0x5B),
-                ("Cleave", 0x5C),
-            ]
-            .into_iter()
-            .map(|(n, id)| (n.to_string(), id, None))
-            .collect(),
+            23 => [0x83u8, 0x85, 0x84, 0x87]
+                .into_iter()
+                .map(|id| {
+                    let name = ff6_rom::battle::decode_attack_name(rom, id as usize)
+                        .unwrap_or_default();
+                    (name, id, None)
+                })
+                .collect(),
+            7 => (0..8usize)
+                .map(|i| {
+                    let name = ff6_rom::battle::decode_bushido_name(rom, i)
+                        .unwrap_or_default();
+                    (name, 0x55 + i as u8, None)
+                })
+                .collect(),
             9 => {
                 // Real ROM Tools items ($A3..=$AA -> attack IDs $66..=$6D)
                 let owned: Vec<_> = inventory
@@ -1942,33 +1951,30 @@ impl BattleState {
                     .filter(|(iid, q)| *q > 0 && (0xA3..=0xAA).contains(iid))
                     .map(|&(iid, _)| {
                         let name = decode_item_name(rom, iid as usize)
-                            .unwrap_or_else(|_| "Tool".to_string());
+                            .unwrap_or_default();
                         (name, 0x66 + (iid - 0xA3), None)
                     })
                     .collect();
                 if owned.is_empty() {
-                    vec![
-                        (decode_item_name(rom, 0xA4).unwrap_or_else(|_| "AutoCrossb".into()), 0x67, None),
-                        (decode_item_name(rom, 0xA7).unwrap_or_else(|_| "Drill".into()), 0x6A, None),
-                        (decode_item_name(rom, 0xA8).unwrap_or_else(|_| "Chainsaw".into()), 0x6B, None),
-                    ]
+                    [0xA4u8, 0xA7, 0xA8]
+                        .into_iter()
+                        .map(|iid| {
+                            let name = decode_item_name(rom, iid as usize).unwrap_or_default();
+                            (name, 0x66 + (iid - 0xA3), None)
+                        })
+                        .collect()
                 } else {
                     owned
                 }
             }
-            10 => [
-                ("Pummel", 0x5D),
-                ("AuraBolt", 0x5E),
-                ("Suplex", 0x5F),
-                ("Fire Dance", 0x60),
-                ("Mantra", 0x61),
-                ("Air Blade", 0x62),
-                ("Spiraler", 0x63),
-                ("Bum Rush", 0x64),
-            ]
-            .into_iter()
-            .map(|(n, id)| (n.to_string(), id, None))
-            .collect(),
+            10 => (0..8usize)
+                .map(|i| {
+                    let atk_id = 0x5D + i as u8;
+                    let name = ff6_rom::battle::decode_attack_name(rom, atk_id as usize)
+                        .unwrap_or_default();
+                    (name, atk_id, None)
+                })
+                .collect(),
             8 => {
                 let throwable: Vec<_> = inventory
                     .iter()
@@ -2456,19 +2462,27 @@ impl BattleState {
         // Exact SNES FF6 lavender-blue to midnight-navy battle window HDMA gradient on color 1 (`y = 152..215` only,
         // leaving BG1 palette 0 on scanlines `0..151` completely untouched!).
         let _ = (r0, g0, b0);
+        // Derive the battle window HDMA lavender-to-navy gradient from ROM `WindowPal` (`$ED/1C00`) style 0
+        // (col 6 = base interior tint, col 7 = deeper interior tint).
+        let wpal0 = ff6_rom::field::read_window_pal(rom, 0).unwrap_or([0; 16]);
+        let base_r = ((wpal0[6] & 0x1F) as i32 + 7).clamp(0, 31);
+        let base_g = (((wpal0[6] >> 5) & 0x1F) as i32 + 7).clamp(0, 31);
+        let base_b = (((wpal0[6] >> 10) & 0x1F) as i32 + 7).clamp(0, 31);
+        let min_b = (((wpal0[7] >> 10) & 0x1F) as i32 - 11).clamp(0, 31);
         for y in 152..214usize {
             let step = ((y.saturating_sub(154) * 3) / 8) as i32;
-            let r = (13 - step).clamp(0, 13) as u16;
-            let g = (13 - step).clamp(0, 13) as u16;
-            let b = (24 - step).clamp(5, 24) as u16;
-            let color = r | (g << 5) | (b << 10);
-            ppu.hdma[y].cgram_write = Some((1, color));
+            let r = (base_r - step).clamp(0, base_r) as u16;
+            let g = (base_g - step).clamp(0, base_g) as u16;
+            let b = (base_b - step).clamp(min_b, base_b) as u16;
+            ppu.hdma[y].cgram_write = Some((1, r | (g << 5) | (b << 10)));
         }
 
         // Party battle sprites on OBJ using real ROM `_c2c745` (`$C2/C745`) character battle pose frames
         // plus real ROM status-ailment visuals (Invisible, Float, Imp, Sleep, Petrify/Frozen palettes, Poison/Zombie/Berserk tints).
         // Iterate bottom-to-top (front-most party member first) so lower OAM indices draw cleanly in front
-        let mut oam_i = 0usize;
+        // Reserve OAM slots 0..2 for the pointing-hand cursor and overhead `▼` turn pointer
+        // (lower OAM index = higher priority on SNES PPU, matching `cursor_sprite.asm` `$0300..$031F`).
+        let mut oam_i = 2usize;
         for p in self.party.iter().rev() {
             let st = p.stats.status;
             // Vanish / Invisible or Jump airborne hides alive sprites
@@ -2714,84 +2728,41 @@ impl BattleState {
             }
         }
 
-        // Upload authentic rounded silver window frame + graphical 2bpp ATB gauge tiles onto BG3
+        // Upload real ROM `WindowGfx` (`$ED/0000`, style 0 tiles 0,16,17,19,20,21,24,25,27) converted to 2bpp onto BG3
         // (`upload_battle_bg` already uploaded opaque `small_font.en.2bpp` with color 1 = HDMA blue gradient).
-        // Color 1 = HDMA gradient blue fill, Color 2 = silver shadow/outline, Color 3 = bright white highlight
+        // Color 1 = HDMA gradient blue fill, Color 2 = ROM WindowPal bevel, Color 3 = bright highlight.
         {
-            let mut bg_tile = [0u8; 16];
-            let mut h_border = [0u8; 16];
-            let mut v_border = [0u8; 16];
-            let mut tl_corner = [0u8; 16];
-            let mut atb_empty = [0u8; 16];
-            let mut atb_full = [0u8; 16];
-            let corner_p0: [u8; 8] = [0x00, 0x1F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F];
-            let corner_p1: [u8; 8] = [0x1F, 0x3F, 0x3F, 0x3C, 0x38, 0x30, 0x30, 0x30];
-            for r in 0..8 {
-                bg_tile[r * 2] = 0xFF;
-                bg_tile[r * 2 + 1] = 0x00;
-                if r == 0 {
-                    h_border[r * 2] = 0xFF;
-                    h_border[r * 2 + 1] = 0xFF;
-                } else if r == 1 {
-                    h_border[r * 2] = 0x00;
-                    h_border[r * 2 + 1] = 0xFF;
-                } else {
-                    h_border[r * 2] = 0xFF;
-                    h_border[r * 2 + 1] = 0x00;
-                }
-                v_border[r * 2] = 0xEF;
-                v_border[r * 2 + 1] = 0x18;
-                tl_corner[r * 2] = corner_p0[r];
-                tl_corner[r * 2 + 1] = corner_p1[r];
-                // Graphical ATB bar (rows 2 & 5 silver frame, rows 3..4 white filled or blue trough)
-                if r == 2 || r == 5 {
-                    atb_empty[r * 2] = 0x00;
-                    atb_empty[r * 2 + 1] = 0xFF;
-                    atb_full[r * 2] = 0x00;
-                    atb_full[r * 2 + 1] = 0xFF;
-                } else if r == 3 || r == 4 {
-                    atb_empty[r * 2] = 0xFF;
-                    atb_empty[r * 2 + 1] = 0x00;
-                    atb_full[r * 2] = 0xFF;
-                    atb_full[r * 2 + 1] = 0xFF;
-                } else {
-                    atb_empty[r * 2] = 0xFF;
-                    atb_empty[r * 2 + 1] = 0x00;
-                    atb_full[r * 2] = 0xFF;
-                    atb_full[r * 2 + 1] = 0x00;
+            if let Ok(border_tiles) = ff6_rom::field::decode_window_border_2bpp(rom, 0, 1, 2, 3) {
+                for (i, tile) in border_tiles.iter().enumerate() {
+                    ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR + (0xF4 + i as u16) * 8, tile);
                 }
             }
-            ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR + 0xF8 * 8, &atb_empty);
-            ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR + 0xF9 * 8, &atb_full);
-            ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR + 0xFA * 8, &tl_corner);
-            ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR + 0xFB * 8, &v_border);
-            ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR + 0xFC * 8, &h_border);
-            ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR + 0xFD * 8, &bg_tile);
 
             let map_base = crate::field::VRAM_BG3_MAP as usize;
             let draw_bg3_frame = |ppu: &mut SPpu, x0: usize, y0: usize, x1: usize, y1: usize| {
                 for y in y0..=y1 {
                     for x in x0..=x1 {
-                        let entry: u16 = if y == y0 && x == x0 {
-                            0x2000 | 0x00FA
+                        // Tiles 0xF4..=0xFC = [bg, tl, top, tr, left, right, bl, bot, br] directly from ROM WindowGfx
+                        let tid: u16 = if y == y0 && x == x0 {
+                            0x00F5 // TL
                         } else if y == y0 && x == x1 {
-                            0x6000 | 0x00FA
+                            0x00F7 // TR
                         } else if y == y1 && x == x0 {
-                            0xA000 | 0x00FA
+                            0x00FA // BL
                         } else if y == y1 && x == x1 {
-                            0xE000 | 0x00FA
+                            0x00FC // BR
                         } else if y == y0 {
-                            0x2000 | 0x00FC
+                            0x00F6 // Top
                         } else if y == y1 {
-                            0xA000 | 0x00FC
+                            0x00FB // Bottom
                         } else if x == x0 {
-                            0x2000 | 0x00FB
+                            0x00F8 // Left
                         } else if x == x1 {
-                            0x6000 | 0x00FB
+                            0x00F9 // Right
                         } else {
-                            0x2000 | 0x00FD
+                            0x00F4 // Interior fill
                         };
-                        ppu.vram[map_base + y * 32 + x] = entry;
+                        ppu.vram[map_base + y * 32 + x] = 0x2000 | tid;
                     }
                 }
             };
@@ -2804,9 +2775,9 @@ impl BattleState {
                 draw_bg3_frame(ppu, 1, 1, 30, 3);
                 for y in 8..32usize {
                     let step = (y.saturating_sub(10) / 2) as i32;
-                    let r = (12 - step).clamp(0, 12) as u16;
-                    let g = (12 - step).clamp(0, 12) as u16;
-                    let b = (22 - step).clamp(5, 22) as u16;
+                    let r = (base_r - step).clamp(0, base_r) as u16;
+                    let g = (base_g - step).clamp(0, base_g) as u16;
+                    let b = (base_b - step).clamp(min_b, base_b) as u16;
                     ppu.hdma[y].cgram_write = Some((1, r | (g << 5) | (b << 10)));
                 }
             }
@@ -2851,9 +2822,12 @@ impl BattleState {
         }
 
         // Upload real ROM pointing-hand cursor (`MenuSpriteGfx` $ED/5AC0 tiles 0,1 / 16,17) to OBJ tiles 0x80..0x91
+        // and real ROM downward turn-pointer arrow (`MenuSpriteGfx` tiles 3,4 / 19,20) to OBJ tiles 0x82..0x93.
         if let Ok(mspr) = rom.hirom_slice(0xED_5AC0, 0x0400) {
             ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR + 0x80 * 16, &mspr[0..64]);
             ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR + 0x90 * 16, &mspr[16 * 32..18 * 32]);
+            ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR + 0x82 * 16, &mspr[3 * 32..5 * 32]);
+            ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR + 0x92 * 16, &mspr[19 * 32..21 * 32]);
         }
         // Load exact ROM `CursorPal` (`$D8/E8B8`, 4 BGR555 words) into OBJ palette 5 colors 12..15
         let hand_pal = 128 + 5 * 16;
@@ -2861,28 +2835,26 @@ impl BattleState {
             for c in 0..4 {
                 ppu.cgram[hand_pal + 12 + c] = u16::from_le_bytes([cpal[c * 2], cpal[c * 2 + 1]]);
             }
-        } else {
-            ppu.cgram[hand_pal + 12] = 0x1463;
-            ppu.cgram[hand_pal + 13] = 0x7FFE;
-            ppu.cgram[hand_pal + 14] = 0x6314;
-            ppu.cgram[hand_pal + 15] = 0x4E6F;
         }
         let mut battle_hand_pos: Option<(i16, i16)> = None;
 
         if self.victory_frames > 0 {
             let msg = if self.victory_frames > 60 {
-                format!("Gained {} Exp. points.", self.exp_earned)
+                ff6_rom::battle::decode_attack_msg(rom, 39, Some(self.exp_earned))
+                    .unwrap_or_default()
             } else {
-                format!("Found {} GP.", self.gil_earned)
+                ff6_rom::battle::decode_attack_msg(rom, 38, Some(self.gil_earned))
+                    .unwrap_or_default()
             };
             draw_bg3_text_box(ppu, 3, 2, 26, &msg);
         } else if let Some(slot) = self.active_actor_slot {
             match self.ui_phase {
                 BattleUiPhase::Command => {
                     if self.party[slot].is_magitek {
-                        let cmds = ["Fight", "MagiTek", "Item"];
-                        for (i, c) in cmds.iter().enumerate() {
-                            draw_bg3_text_box(ppu, 3, 20 + i, 8, c);
+                        let cmd_ids = [0usize, 29, 1]; // ROM BattleCmdName ($D8/CEA0): Fight (0), MagiTek (29), Item (1)
+                        for (i, &cid) in cmd_ids.iter().enumerate() {
+                            let name = decode_battle_cmd_name(rom, cid).unwrap_or_default();
+                            draw_bg3_text_box(ppu, 3, 20 + i, 8, &name);
                             if i == self.cursor_cmd {
                                 battle_hand_pos = Some((8, ((20 + i) as i16) * 8 - 4));
                             }
@@ -2890,8 +2862,11 @@ impl BattleState {
                     } else {
                         for i in 0..4usize {
                             let cmd_id = self.party[slot].stats.battle_cmds[i];
+                            if cmd_id == 0xFF {
+                                continue;
+                            }
                             let name = decode_battle_cmd_name(rom, cmd_id as usize)
-                                .unwrap_or_else(|_| "Fight".to_string());
+                                .unwrap_or_default();
                             draw_bg3_text_box(ppu, 3, 20 + i, 8, &name);
                             if i == self.cursor_cmd {
                                 battle_hand_pos = Some((8, ((20 + i) as i16) * 8 - 4));
@@ -2908,15 +2883,11 @@ impl BattleState {
                             .map(|a| a.mp_cost)
                             .unwrap_or(0);
                         let name = decode_magic_name(rom, spell_id as usize)
-                            .unwrap_or_else(|_| format!("SP#{spell_id:02X}"));
-                        let pfx = if idx == self.cursor_sub { ">" } else { " " };
-                        draw_bg3_text_box(
-                            ppu,
-                            1,
-                            20 + row,
-                            13,
-                            &format!("{pfx}{name:<7} {mp:>2}MP"),
-                        );
+                            .unwrap_or_default();
+                        draw_bg3_text_box(ppu, 2, 20 + row, 10, &format!("{name:<7}{mp:>2}"));
+                        if idx == self.cursor_sub {
+                            battle_hand_pos = Some((4, ((20 + row) as i16) * 8 - 4));
+                        }
                     }
                 }
                 BattleUiPhase::SpecialSelect { cmd_id } => {
@@ -2925,17 +2896,20 @@ impl BattleState {
                     for (row, (name, _, _)) in entries.iter().skip(start).take(5).enumerate() {
                         let idx = start + row;
                         let short: String = name.chars().take(10).collect();
-                        let pfx = if idx == self.cursor_sub { ">" } else { " " };
-                        draw_bg3_text_box(ppu, 1, 20 + row, 13, &format!("{pfx}{short:<10}"));
+                        draw_bg3_text_box(ppu, 2, 20 + row, 10, &format!("{short:<10}"));
+                        if idx == self.cursor_sub {
+                            battle_hand_pos = Some((4, ((20 + row) as i16) * 8 - 4));
+                        }
                     }
                 }
                 BattleUiPhase::BlitzInput => {
-                    draw_bg3_text_box(ppu, 1, 20, 13, "BLITZ INPUT");
+                    let blitz_lbl = decode_battle_cmd_name(rom, 10).unwrap_or_default();
+                    draw_bg3_text_box(ppu, 2, 20, 10, &blitz_lbl);
                     draw_bg3_text_box(
                         ppu,
-                        1,
+                        2,
                         22,
-                        13,
+                        10,
                         &format!("Keys:{} + A", self.blitz_buffer.len()),
                     );
                 }
@@ -2944,27 +2918,24 @@ impl BattleState {
                     let bar: String = (1..=8)
                         .map(|i| if i <= lvl { char::from(b'0' + i as u8) } else { '-' })
                         .collect();
-                    draw_bg3_text_box(ppu, 1, 20, 13, "SWDTECH");
-                    draw_bg3_text_box(ppu, 1, 22, 13, &format!("[{bar}]"));
+                    let swd_lbl = decode_battle_cmd_name(rom, 7).unwrap_or_default();
+                    draw_bg3_text_box(ppu, 2, 20, 10, &swd_lbl);
+                    draw_bg3_text_box(ppu, 2, 22, 10, &format!("[{bar}]"));
                 }
                 BattleUiPhase::ItemSelect => {
                     if inventory.is_empty() {
-                        draw_bg3_text_box(ppu, 1, 20, 12, " No Items");
+                        draw_bg3_text_box(ppu, 2, 20, 10, " No Items");
                     } else {
                         let start = self.cursor_sub.saturating_sub(3);
                         for (row, &(item_id, qty)) in inventory.iter().skip(start).take(5).enumerate() {
                             let idx = start + row;
                             let name = decode_item_name(rom, item_id as usize)
-                                .unwrap_or_else(|_| format!("IT#{item_id:02X}"));
-                            let short: String = name.chars().take(8).collect();
-                            let pfx = if idx == self.cursor_sub { ">" } else { " " };
-                            draw_bg3_text_box(
-                                ppu,
-                                1,
-                                20 + row,
-                                13,
-                                &format!("{pfx}{short:<8}x{qty:<2}"),
-                            );
+                                .unwrap_or_default();
+                            let short: String = name.chars().take(7).collect();
+                            draw_bg3_text_box(ppu, 2, 20 + row, 10, &format!("{short:<7}{qty:>2}"));
+                            if idx == self.cursor_sub {
+                                battle_hand_pos = Some((4, ((20 + row) as i16) * 8 - 4));
+                            }
                         }
                     }
                 }
@@ -2980,19 +2951,36 @@ impl BattleState {
             }
         }
         if let Some((hx, hy)) = battle_hand_pos {
-            if oam_i < 128 {
-                ppu.oam[oam_i] = OamEntry {
-                    x: hx,
-                    y: hy,
-                    tile: 0x80,
-                    palette: 5,
-                    priority: 3,
-                    hflip: false,
-                    vflip: false,
-                    large: true,
-                    visible: true,
-                };
-                oam_i += 1;
+            ppu.oam[0] = OamEntry {
+                x: hx,
+                y: hy,
+                tile: 0x80,
+                palette: 5,
+                priority: 3,
+                hflip: false,
+                vflip: false,
+                large: true,
+                visible: true,
+            };
+        }
+        // Real ROM overhead downward `▼` turn pointer (`cursor_sprite.asm:243-256`, `MenuSpriteGfx` tiles 3,4/19,20)
+        if self.victory_frames == 0 {
+            if let Some(slot) = self.active_actor_slot {
+                if let Some(p) = self.party.get(slot) {
+                    let bob = ((self.battle_frames / 8) & 3) as i16;
+                    let bob_y = if bob == 3 { 1 } else { bob };
+                    ppu.oam[1] = OamEntry {
+                        x: (p.x + 8).clamp(0, 239),
+                        y: (p.y - 16 + bob_y).clamp(0, 200),
+                        tile: 0x82,
+                        palette: 5,
+                        priority: 3,
+                        hflip: false,
+                        vflip: false,
+                        large: true,
+                        visible: true,
+                    };
+                }
             }
         }
 

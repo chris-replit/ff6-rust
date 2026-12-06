@@ -1462,3 +1462,78 @@ pub fn decode_dance_bg(rom: &Rom, dance_id: usize) -> Result<u8> {
 pub fn decode_battle_bg_dance(rom: &Rom, bg_id: usize) -> Result<u8> {
     rom.hirom_u8(BATTLE_BG_DANCE_ADDR + (bg_id.min(55) as u32))
 }
+
+pub const BUSHIDO_NAME_ADDR: u32 = 0xCF_3C40;
+pub const BUSHIDO_NAME_LEN: usize = 12;
+pub const ATTACK_NAME_ADDR: u32 = 0xE6_F7B9;
+pub const ATTACK_NAME_LEN: usize = 10;
+pub const ATTACK_MSG_PTRS_ADDR: u32 = 0xD1_F7A0;
+pub const SLOT_ATTACK_TBL_ADDR: u32 = 0xC2_4E4A;
+
+/// Decode Cyan's SwdTech/Bushido name (`0..8`) from ROM `BushidoName` (`$CF/3C40`, 12 bytes/entry).
+pub fn decode_bushido_name(rom: &Rom, bushido_id: usize) -> Result<String> {
+    let idx = bushido_id.min(7);
+    let raw = rom.hirom_slice(
+        BUSHIDO_NAME_ADDR + (idx * BUSHIDO_NAME_LEN) as u32,
+        BUSHIDO_NAME_LEN,
+    )?;
+    Ok(crate::codec::text::decode_fixed_text_en(raw))
+}
+
+/// Decode a special attack name (Blitz, MagiTek, Lore, etc., `attack_id >= 0x51`) from ROM
+/// `AttackName` (`$E6/F7B9`, 10 bytes/entry, indexed by `attack_id - 0x51`).
+pub fn decode_attack_name(rom: &Rom, attack_id: usize) -> Result<String> {
+    if attack_id < 0x51 {
+        return decode_magic_name(rom, attack_id);
+    }
+    let idx = (attack_id - 0x51).min(174);
+    let raw = rom.hirom_slice(
+        ATTACK_NAME_ADDR + (idx * ATTACK_NAME_LEN) as u32,
+        ATTACK_NAME_LEN,
+    )?;
+    Ok(crate::codec::text::decode_fixed_text_en(raw))
+}
+
+/// Decode Setzer's 8-entry Slot attack table directly from ROM `SlotAttackTbl` (`$C2/4E4A`).
+pub fn read_slot_attack_table(rom: &Rom) -> Result<[u8; 8]> {
+    let b = rom.hirom_slice(SLOT_ATTACK_TBL_ADDR, 8)?;
+    let mut out = [0u8; 8];
+    out.copy_from_slice(b);
+    Ok(out)
+}
+
+/// Decode a battle status/victory message from ROM `AttackMsg` (`$D1/F000`, pointers at `$D1/F7A0`),
+/// substituting optional `<10>` / `<11>` numeric arguments (e.g. EXP / GP).
+pub fn decode_attack_msg(rom: &Rom, msg_id: usize, num_arg: Option<u32>) -> Result<String> {
+    let ptr = rom.hirom_u16(ATTACK_MSG_PTRS_ADDR + (msg_id as u32) * 2)? as u32;
+    let addr = 0xD1_0000 | ptr;
+    let slice = rom.hirom_slice(addr, 64)?;
+    let mut out = String::new();
+    for &b in slice {
+        match b {
+            0x00 | 0x07 => break,
+            0x10 | 0x11 => {
+                if let Some(n) = num_arg {
+                    out.push_str(&n.to_string());
+                }
+            }
+            0x80..=0x99 => out.push((b'A' + (b - 0x80)) as char),
+            0x9A..=0xB3 => out.push((b'a' + (b - 0x9A)) as char),
+            0xB4..=0xBD => out.push((b'0' + (b - 0xB4)) as char),
+            0xBE => out.push('!'),
+            0xBF => out.push('?'),
+            0xC0 => out.push('/'),
+            0xC1 => out.push(':'),
+            0xC2 => out.push('"'),
+            0xC3 => out.push('\''),
+            0xC4 => out.push('-'),
+            0xC5 => out.push('.'),
+            0xC6 => out.push(','),
+            0xCB => out.push('('),
+            0xCC => out.push(')'),
+            0xFE | 0xFF => out.push(' '),
+            _ => {}
+        }
+    }
+    Ok(out.trim().to_string())
+}

@@ -155,6 +155,10 @@ impl Ff6Engine {
             title_assets,
             title_opening_assets,
         };
+        engine.field.char_names = engine.roster.iter().map(|c| c.name.clone()).collect();
+        if let Ok(march) = ff6_rom::field::OpeningMarchAssets::decode(&engine.rom) {
+            engine.field.mode7_march.rom_credits = march.credits;
+        }
         engine.log("boot", "Title screen initialized (cold boot)");
         if let Some(song) = engine.title_assets.as_ref().map(|a| a.title_song) {
             engine.play_song(song);
@@ -740,7 +744,7 @@ impl Ff6Engine {
                 let pages = crate::field::split_dialog_pages(&dlg.text);
                 let wrap_width = if dlg.bottom_window { 28 } else { 30 };
                 let cur_page = pages.get(dlg.page_idx).map(|s| s.as_str()).unwrap_or("");
-                let cur_len = crate::field::format_dialog_for_display(cur_page, wrap_width).chars().count();
+                let cur_len = crate::field::format_dialog_for_display(cur_page, wrap_width, &self.field.char_names).chars().count();
                 if dlg.revealed_chars < cur_len {
                     dlg.revealed_chars = cur_len;
                 } else if dlg.page_idx + 1 < pages.len() {
@@ -1489,6 +1493,9 @@ impl Ff6Engine {
                         if let Some(m) = self.roster.iter_mut().find(|m| m.char_id == char_id) {
                             m.name = name.clone();
                         }
+                        if let Some(slot_name) = self.field.char_names.get_mut(char_id as usize) {
+                            *slot_name = name;
+                        }
                     }
                 }
                 self.log("set_char_name", format!("Char #{char_id} named from CharName #{name_id}"));
@@ -1663,27 +1670,8 @@ impl Ff6Engine {
 }
 
 fn build_full_roster(rom: &Rom) -> Vec<CombatantStats> {
-    let chars: &[(usize, &str, [u8; 4])] = &[
-        (0, "Terra", [0, 2, 3, 1]),   // Fight, Magic, Morph, Item
-        (1, "Locke", [0, 5, 2, 1]),   // Fight, Steal, Magic, Item
-        (2, "Cyan", [0, 7, 2, 1]),    // Fight, SwdTech, Magic, Item
-        (3, "Shadow", [0, 8, 2, 1]),  // Fight, Throw, Magic, Item
-        (4, "Edgar", [0, 9, 2, 1]),   // Fight, Tools, Magic, Item
-        (5, "Sabin", [0, 10, 2, 1]),  // Fight, Blitz, Magic, Item
-        (6, "Celes", [0, 11, 2, 1]),  // Fight, Runic, Magic, Item
-        (7, "Strago", [0, 12, 2, 1]), // Fight, Lore, Magic, Item
-        (8, "Relm", [0, 13, 2, 1]),   // Fight, Sketch, Magic, Item
-        (9, "Setzer", [0, 15, 2, 1]), // Fight, Slot, Magic, Item
-        (10, "Mog", [0, 19, 2, 1]),   // Fight, Dance, Magic, Item
-        (11, "Gau", [0, 16, 2, 1]),   // Fight, Rage, Magic, Item
-        (12, "Gogo", [0, 18, 2, 1]),  // Fight, Mimic, Magic, Item
-        (13, "Umaro", [0, 21, 1, 21]),
-        (14, "WEDGE", [0, 2, 1, 21]),
-        (15, "VICKS", [0, 2, 1, 21]),
-    ];
-    chars
-        .iter()
-        .map(|&(id, fallback, cmds)| {
+    (0..16usize)
+        .map(|id| {
             let prop_id = match id {
                 14 => 32, // WEDGE
                 15 => 33, // VICKS
@@ -1692,9 +1680,7 @@ fn build_full_roster(rom: &Rom) -> Vec<CombatantStats> {
             let c = CharProp::decode(rom, prop_id).expect("valid ROM CharProp");
             let (level, max_hp, max_mp) = ff6_rom::battle::compute_init_hp_mp(rom, &c, 3);
             let name = ff6_rom::battle::read_char_name(rom, prop_id)
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| fallback.to_string());
+                .expect("valid ROM CharName");
             CombatantStats {
                 name,
                 is_monster: false,
@@ -1719,14 +1705,14 @@ fn build_full_roster(rom: &Rom) -> Vec<CombatantStats> {
                 back_row: false,
                 is_undead: false,
                 exp: 0,
-                battle_cmds: cmds,
+                battle_cmds: c.cmds,
                 esper: None,
                 spell_progress: vec![0u8; 54],
                 morph_active: false,
                 relic_flags: 0,
                 immune_status: 0,
                 char_id: id as u8,
-                weapon_id: 0,
+                weapon_id: c.weapon,
             }
         })
         .collect()

@@ -1044,13 +1044,13 @@ fn phase15_field_tile_anims_battle_status_espers_and_oam_digits() {
     engine.battle.start_formation(&engine.rom, 0, party, false);
     engine.battle.upload_battle_bg(&engine.rom, &mut engine.ppu, 0);
     engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
-    let base_y = engine.ppu.oam[0].y;
+    let base_y = engine.ppu.oam[2].y;
     let base_pal: [u16; 16] = engine.ppu.cgram[128..144].try_into().unwrap();
 
     // Float raises sprite Y
     engine.battle.party[0].stats.status = ff6_sim::battle::STATUS_FLOAT;
     engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
-    assert!(engine.ppu.oam[0].y <= base_y - 6, "STATUS_FLOAT must raise party sprite Y");
+    assert!(engine.ppu.oam[2].y <= base_y - 6, "STATUS_FLOAT must raise party sprite Y");
 
     // Petrify loads real ROM PetrifyPal ($C2/CFEC)
     engine.battle.party[0].stats.status = ff6_sim::battle::STATUS_PETRIFY;
