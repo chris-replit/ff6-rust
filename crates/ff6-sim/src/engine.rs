@@ -1551,14 +1551,16 @@ impl Ff6Engine {
         self.ppu.bg[0].vofs = 0;
         self.ppu.bg[1].map_base = 0x1000; // Flames BG2 ($1100)
         self.ppu.bg[1].chr_base = 0x2000;
-        // Animate BG2/BG3 flames gently after frame 2 so initial golden keyframe stays pixel-identical
+        // Animate BG2/BG3 flames gently inside the logo stencil after frame 2 (frame 0..2 stays pixel-identical to golden)
         let flame_v = if self.title_frames > 2 {
-            ((self.title_frames / 4) & 0xFF) as i32
+            let phase = ((self.title_frames / 6) & 15) as i32;
+            if phase < 8 { phase } else { 15 - phase }
         } else {
             0
         };
         let flame_h = if self.title_frames > 2 {
-            (((self.title_frames / 6) & 7) as i32 - 4).abs()
+            let phase = ((self.title_frames / 8) & 7) as i32;
+            if phase < 4 { phase } else { 7 - phase }
         } else {
             0
         };
@@ -1568,6 +1570,10 @@ impl Ff6Engine {
         self.ppu.bg[2].chr_base = 0x2000;
         self.ppu.bg[2].hofs = 0;
         self.ppu.bg[2].vofs = flame_v >> 1;
+        // Clip scanlines above the logo stencil (`y < 64`) so flames only illuminate the letters and never bleed above
+        for y in 0..64usize {
+            self.ppu.hdma[y].brightness = Some(0);
+        }
         if let Some(assets) = &self.title_assets {
             self.ppu.vram.copy_from_slice(&assets.vram);
             for i in 0..128usize {
