@@ -46,6 +46,10 @@ pub struct DialogWindow {
     pub wait_for_input: bool,
     pub bottom_window: bool,
     pub frames_shown: u32,
+    #[serde(default)]
+    pub choice_cursor: u8,
+    #[serde(default)]
+    pub num_choices: u8,
 }
 
 /// Mode 7 Magitek March cutscene state.
@@ -101,6 +105,8 @@ pub struct WorldMapState {
     pub heading_deg: f32,
     pub altitude: f32,
     pub in_airship: bool,
+    #[serde(default)]
+    pub on_chocobo: bool,
     pub rom_tilemap_bytes: usize,
     pub rom_tiles_bytes: usize,
     pub rom_airship_bytes: usize,
@@ -118,6 +124,7 @@ impl Default for WorldMapState {
             heading_deg: 0.0,
             altitude: 0.0,
             in_airship: false,
+            on_chocobo: false,
             rom_tilemap_bytes: 0,
             rom_tiles_bytes: 0,
             rom_airship_bytes: 0,

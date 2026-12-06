@@ -663,16 +663,30 @@ impl Ff6Engine {
             self.log("mode7_end", "Mode 7 Magitek March completed");
         }
 
+        let mut cursor_sfx = false;
         if let Some(dlg) = &mut self.field.dialog {
+            if dlg.num_choices > 1 {
+                if self.input.just_pressed_down() {
+                    dlg.choice_cursor = (dlg.choice_cursor + 1) % dlg.num_choices;
+                    cursor_sfx = true;
+                } else if self.input.just_pressed_up() {
+                    dlg.choice_cursor = (dlg.choice_cursor + dlg.num_choices - 1) % dlg.num_choices;
+                    cursor_sfx = true;
+                }
+            }
             if self.input.just_pressed_a() && dlg.frames_shown >= 4 {
                 if dlg.revealed_chars < dlg.text.len() {
                     dlg.revealed_chars = dlg.text.len();
                 } else {
+                    let chosen = dlg.choice_cursor;
                     self.field.dialog = None;
-                    self.event_vm.on_dialog_closed(0);
-                    self.play_sfx(0x20);
+                    self.event_vm.on_dialog_closed(chosen);
+                    cursor_sfx = true;
                 }
             }
+        }
+        if cursor_sfx {
+            self.play_sfx(0x20);
         }
 
         let effects = self.event_vm.tick(&self.rom);
@@ -849,6 +863,8 @@ impl Ff6Engine {
                                 frames_shown: 0,
                                 wait_for_input: true,
                                 bottom_window: true,
+                                choice_cursor: 0,
+                                num_choices: 0,
                             });
                             self.log("treasure", format!("gil={amt} bit={}", chest.bit_id));
                         }
@@ -863,6 +879,8 @@ impl Ff6Engine {
                                 frames_shown: 0,
                                 wait_for_input: true,
                                 bottom_window: true,
+                                choice_cursor: 0,
+                                num_choices: 0,
                             });
                             self.log("treasure", format!("item={item_id:#04X} ({item_name}) bit={}", chest.bit_id));
                         }
@@ -885,6 +903,8 @@ impl Ff6Engine {
                                 frames_shown: 0,
                                 wait_for_input: true,
                                 bottom_window: true,
+                                choice_cursor: 0,
+                                num_choices: 0,
                             });
                         }
                     }
@@ -927,14 +947,45 @@ impl Ff6Engine {
         ok
     }
 
+    /// Mount a Chocobo on the Mode 7 World Map (2x speed, zero random encounters, Techno de Chocobo).
+    pub fn mount_chocobo(&mut self) {
+        if self.field.world_map.active {
+            self.field.world_map.in_airship = false;
+            self.field.world_map.altitude = 0.0;
+            self.field.world_map.on_chocobo = true;
+            self.play_song(0x08); // Techno de Chocobo
+            self.log("chocobo", "Mounted Chocobo on World Map");
+        }
+    }
+
+    /// Rest at an Inn: deduct `cost` Gil if affordable, restore all party HP/MP, clear curable statuses.
+    pub fn rest_at_inn(&mut self, cost: u32) -> bool {
+        if self.gil < cost {
+            return false;
+        }
+        self.gil -= cost;
+        for m in &mut self.party {
+            m.hp = m.max_hp;
+            m.mp = m.max_mp;
+            m.status = 0;
+        }
+        self.play_song(0x1B); // Good Night (Inn fanfare)
+        self.log("inn", format!("Rested at Inn (-{cost} GP)"));
+        true
+    }
+
     fn tick_world_map_input(&mut self) {
         let mut toggled_airship = None;
         let mut moved_on_foot = false;
         let mut foot_tile = (0u8, 0u8);
         let mut wor = false;
+        let mut riding_chocobo = false;
         {
             let wm = &mut self.field.world_map;
-            if self.input.just_pressed_a() {
+            if wm.on_chocobo && self.input.just_pressed_b() {
+                wm.on_chocobo = false;
+            }
+            if self.input.just_pressed_a() && !wm.on_chocobo {
                 if wm.in_airship {
                     let tx = (wm.x / 16.0) as u8;
                     let ty = (wm.y / 16.0) as u8;
@@ -950,7 +1001,13 @@ impl Ff6Engine {
                     toggled_airship = Some(true);
                 }
             }
-            let spd = if wm.in_airship { 3.0 } else { 1.0 };
+            let spd = if wm.in_airship {
+                3.0
+            } else if wm.on_chocobo {
+                2.0
+            } else {
+                1.0
+            };
             if self.input.held.left { wm.heading_deg = (wm.heading_deg - 3.0).rem_euclid(360.0); }
             if self.input.held.right { wm.heading_deg = (wm.heading_deg + 3.0).rem_euclid(360.0); }
             if self.input.held.up {
@@ -961,7 +1018,13 @@ impl Ff6Engine {
                 let nty = (ny / 16.0) as u8;
                 let can_step = wm.in_airship
                     || self.field.short_exits.iter().any(|e| e.x == ntx && e.y == nty)
-                    || wm.rom_data.as_ref().map(|d| d.is_walkable(ntx, nty)).unwrap_or(true);
+                    || wm.rom_data.as_ref().map(|d| {
+                        if wm.on_chocobo {
+                            d.is_chocobo_walkable(ntx, nty)
+                        } else {
+                            d.is_walkable(ntx, nty)
+                        }
+                    }).unwrap_or(true);
                 if can_step {
                     wm.x = nx;
                     wm.y = ny;
@@ -969,6 +1032,7 @@ impl Ff6Engine {
                         moved_on_foot = true;
                         foot_tile = (ntx, nty);
                         wor = wm.world_of_ruin;
+                        riding_chocobo = wm.on_chocobo;
                     }
                 }
             }
@@ -980,6 +1044,7 @@ impl Ff6Engine {
                 self.field.check_exit(foot_tile.0, foot_tile.1)
             {
                 self.field.world_map.active = false;
+                self.field.world_map.on_chocobo = false;
                 self.field.load_map(&self.rom, &mut self.ppu, dest_map, dest_x, dest_y, dest_facing);
                 self.log(
                     "world_map_enter",
@@ -988,10 +1053,12 @@ impl Ff6Engine {
                 return;
             }
             // 2. Real ROM 8x8 sector World Map random encounters (`WorldBattleGroup`, $CF/5400)
-            let has_moogle_charm = self
-                .party
-                .iter()
-                .any(|m| (m.relic_flags & crate::rules::RELIC_MOOGLE_CHARM) != 0);
+            // Suppressed while riding a Chocobo or equipping Moogle Charm
+            let has_moogle_charm = riding_chocobo
+                || self
+                    .party
+                    .iter()
+                    .any(|m| (m.relic_flags & crate::rules::RELIC_MOOGLE_CHARM) != 0);
             if !has_moogle_charm {
                 self.field.encounter_accum = self.field.encounter_accum.saturating_add(160);
             }
@@ -1030,7 +1097,7 @@ impl Ff6Engine {
         }
     }
 
-    fn apply_vm_effect(&mut self, eff: VmEffect) {
+    pub fn apply_vm_effect(&mut self, eff: VmEffect) {
         match eff {
             VmEffect::LoadMap { map_id, x, y, facing, with_fade } => {
                 self.field.load_map(&self.rom, &mut self.ppu, map_id, x, y, facing);
@@ -1057,6 +1124,7 @@ impl Ff6Engine {
             }
             VmEffect::ShowDialog { dialog_id, text, wait_for_input, bottom_window } => {
                 self.log("dialog", format!("id={dialog_id}: {}", text.chars().take(48).collect::<String>()));
+                let num_choices = if text.contains('\n') { 2 } else { 0 };
                 self.field.dialog = Some(DialogWindow {
                     dialog_id,
                     text,
@@ -1064,6 +1132,8 @@ impl Ff6Engine {
                     wait_for_input,
                     bottom_window,
                     frames_shown: 0,
+                    choice_cursor: 0,
+                    num_choices,
                 });
             }
             VmEffect::PlaySong { song_id, .. } => self.play_song(song_id),
@@ -1172,6 +1242,86 @@ impl Ff6Engine {
                         ch.level = ch.level.max(avg);
                     }
                 }
+            }
+            VmEffect::UnequipAll(char_id) => {
+                let slot = (char_id as usize).min(self.menu.loadouts.len().saturating_sub(1));
+                if let Some(lo) = self.menu.loadouts.get_mut(slot) {
+                    let removed = [
+                        lo.r_hand.take(),
+                        lo.l_hand.take(),
+                        lo.helmet.take(),
+                        lo.armor.take(),
+                        lo.relic1.take(),
+                        lo.relic2.take(),
+                    ];
+                    for id in removed.into_iter().flatten() {
+                        if let Some(e) = self.inventory.iter_mut().find(|(i, _)| *i == id) {
+                            e.1 = e.1.saturating_add(1);
+                        } else {
+                            self.inventory.push((id, 1));
+                        }
+                    }
+                }
+                self.sync_party_equipment();
+                self.log("unequip_all", format!("Unequipped char {char_id}"));
+            }
+            VmEffect::OptimizeEquip(char_id) => {
+                let slot = (char_id as usize).min(self.menu.loadouts.len().saturating_sub(1));
+                // Pick highest-power weapon (item_type==1) and highest-defense armor (item_type==2) from inventory
+                let mut best_weapon: Option<(usize, u8, u8)> = None;
+                let mut best_armor: Option<(usize, u8, u8)> = None;
+                for (idx, &(iid, qty)) in self.inventory.iter().enumerate() {
+                    if qty == 0 {
+                        continue;
+                    }
+                    if let Ok(prop) = ff6_rom::battle::ItemProp::decode(&self.rom, iid as usize) {
+                        if prop.item_type == 1 && best_weapon.map(|b| prop.power > b.2).unwrap_or(true) {
+                            best_weapon = Some((idx, iid, prop.power));
+                        } else if prop.item_type == 2 && best_armor.map(|b| prop.power > b.2).unwrap_or(true) {
+                            best_armor = Some((idx, iid, prop.power));
+                        }
+                    }
+                }
+                if let Some((_, wid, _)) = best_weapon {
+                    if let Some(lo) = self.menu.loadouts.get_mut(slot) {
+                        lo.r_hand = Some(wid);
+                    }
+                    if let Some(pos) = self.inventory.iter().position(|(id, q)| *id == wid && *q > 0) {
+                        self.inventory[pos].1 -= 1;
+                        if self.inventory[pos].1 == 0 {
+                            self.inventory.remove(pos);
+                        }
+                    }
+                }
+                if let Some((_, aid, _)) = best_armor {
+                    if let Some(lo) = self.menu.loadouts.get_mut(slot) {
+                        lo.armor = Some(aid);
+                    }
+                    if let Some(pos) = self.inventory.iter().position(|(id, q)| *id == aid && *q > 0) {
+                        self.inventory[pos].1 -= 1;
+                        if self.inventory[pos].1 == 0 {
+                            self.inventory.remove(pos);
+                        }
+                    }
+                }
+                self.sync_party_equipment();
+                self.log("optimize_equip", format!("Optimized equip for char {char_id}"));
+            }
+            VmEffect::OpenNameMenu(char_id) => {
+                self.log("name_menu", format!("Name menu for char {char_id}"));
+            }
+            VmEffect::OpenSaveMenu => {
+                self.menu.open_main();
+                self.menu.screen = crate::menu::MenuScreen::Save;
+                self.mode = GameMode::Menu;
+                self.log("save_menu", "Opened Save menu from Event VM");
+            }
+            VmEffect::MonsterInBox => {
+                self.sync_party_equipment();
+                self.battle.start_formation(&self.rom, 0x0024, self.party.clone(), false);
+                self.battle.upload_battle_bg(&self.rom, &mut self.ppu, 0);
+                self.mode = GameMode::Battle;
+                self.log("monster_in_box", "Started Monster-in-a-Box battle");
             }
         }
     }

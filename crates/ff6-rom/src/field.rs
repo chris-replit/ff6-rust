@@ -365,6 +365,11 @@ impl WorldMapRomData {
         (self.tile_prop_at(tx, ty) & 0x0001) == 0
     }
 
+    /// True when a Chocobo can walk onto `(tx, ty)` (`WorldTileProp` bit 1 == 0).
+    pub fn is_chocobo_walkable(&self, tx: u8, ty: u8) -> bool {
+        (self.tile_prop_at(tx, ty) & 0x0002) == 0
+    }
+
     /// True when the Airship can land on `(tx, ty)` (`WorldTileProp` bit 2 == 0).
     pub fn is_landable(&self, tx: u8, ty: u8) -> bool {
         (self.tile_prop_at(tx, ty) & 0x0004) == 0

@@ -675,3 +675,71 @@ fn phase8_relics_equipment_stats_and_animated_spell_vfx() {
     assert!((engine.field.party_y - start_y - 4.0).abs() < 0.01, "Sprint Shoes must double walk speed to 4.0 px/frame");
     assert_eq!(engine.mode, GameMode::Field, "Moogle Charm must suppress field random encounters");
 }
+
+#[test]
+fn phase9_town_services_dialog_choices_equip_opcodes_and_chocobo() {
+    let rom = load_vanilla_rom();
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    engine.mode = GameMode::Field;
+    engine.event_vm.active = false;
+    engine.field.mode7_march.active = false;
+
+    // 1. Interactive dialog choice cursor (Down -> choice 1 -> A -> EventVm::last_choice == 1)
+    engine.field.dialog = Some(ff6_sim::field::DialogWindow {
+        dialog_id: 1,
+        text: "Stay at the Inn?\nYes\nNo".to_string(),
+        revealed_chars: 24,
+        wait_for_input: true,
+        bottom_window: true,
+        frames_shown: 10,
+        choice_cursor: 0,
+        num_choices: 2,
+    });
+    let mut down = Joypad::default();
+    down.down = true;
+    engine.tick(down);
+    let mut a = Joypad::default();
+    a.a = true;
+    engine.tick(a);
+    assert!(engine.field.dialog.is_none());
+    assert_eq!(engine.event_vm.last_choice, 1, "Dialog choice Down->A must pass choice index 1 to EventVm");
+
+    // 2. Inn rest deducts Gil and restores HP, MP, and status
+    engine.gil = 500;
+    engine.party[0].hp = 5;
+    engine.party[0].mp = 1;
+    engine.party[0].status = 0x0001; // Poison
+    assert!(engine.rest_at_inn(100));
+    assert_eq!(engine.gil, 400);
+    assert_eq!(engine.party[0].hp, engine.party[0].max_hp);
+    assert_eq!(engine.party[0].mp, engine.party[0].max_mp);
+    assert_eq!(engine.party[0].status, 0);
+
+    // 3. OptimizeEquip ($9C) & UnequipAll ($8D)
+    engine.inventory.push((0x01, 1)); // MithrilKnife / weapon (item_type==1)
+    engine.apply_vm_effect(ff6_sim::event_vm::VmEffect::OptimizeEquip(0));
+    assert!(engine.menu.loadouts[0].r_hand.is_some(), "OptimizeEquip must equip best weapon from inventory");
+    let equipped_w = engine.menu.loadouts[0].r_hand.unwrap();
+    engine.apply_vm_effect(ff6_sim::event_vm::VmEffect::UnequipAll(0));
+    assert!(engine.menu.loadouts[0].r_hand.is_none(), "UnequipAll must clear weapon slot");
+    assert!(engine.inventory.iter().any(|(id, q)| *id == equipped_w && *q > 0), "UnequipAll must return item to inventory");
+
+    // 4. Chocobo riding on World Map: 2x speed, zero encounters, dismount on B
+    assert!(engine.enter_world_map());
+    engine.field.world_map.heading_deg = 180.0; // South (+Y) into Narshe snowfield
+    engine.field.world_map.x = 84.0 * 16.0;
+    engine.field.world_map.y = 35.0 * 16.0;
+    engine.mount_chocobo();
+    assert!(engine.field.world_map.on_chocobo);
+    let y0 = engine.field.world_map.y;
+    engine.field.encounter_accum = 4050;
+    let mut up = Joypad::default();
+    up.up = true;
+    engine.tick(up);
+    assert!((engine.field.world_map.y - y0 - 2.0).abs() < 0.01, "Chocobo must move at 2.0 px/frame");
+    assert_eq!(engine.mode, GameMode::Field, "Chocobo riding must suppress World Map encounters");
+    let mut b = Joypad::default();
+    b.b = true;
+    engine.tick(b);
+    assert!(!engine.field.world_map.on_chocobo, "Pressing B must dismount Chocobo");
+}

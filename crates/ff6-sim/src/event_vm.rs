@@ -63,6 +63,11 @@ pub enum VmEffect {
     SwitchParty(u8),
     GiveEsper(u8),
     NormalizeLevel(u8),
+    UnequipAll(u8),
+    OptimizeEquip(u8),
+    OpenNameMenu(u8),
+    OpenSaveMenu,
+    MonsterInBox,
 }
 
 /// Active actor / NPC / camera object controlled by Event VM queues (`$00..$34`).
@@ -630,6 +635,36 @@ impl EventVm {
                 0x8C => {
                     self.pc += 1;
                     effects.push(VmEffect::RestoreMp);
+                }
+                // $8D: Unequip all items from character (`EventCmd_8d`)
+                0x8D => {
+                    let char_id = self.read_u8(rom, self.pc + 1);
+                    self.pc += 2;
+                    effects.push(VmEffect::UnequipAll(char_id));
+                }
+                // $8E: Monster-in-a-box battle (`EventCmd_8e`)
+                0x8E => {
+                    self.pc += 1;
+                    effects.push(VmEffect::MonsterInBox);
+                    break;
+                }
+                // $98: Character Name Change menu (`EventCmd_98`)
+                0x98 => {
+                    let char_id = self.read_u8(rom, self.pc + 1);
+                    self.pc += 2;
+                    effects.push(VmEffect::OpenNameMenu(char_id));
+                }
+                // $9C: Optimize character equipment (`EventCmd_9c`)
+                0x9C => {
+                    let char_id = self.read_u8(rom, self.pc + 1);
+                    self.pc += 2;
+                    effects.push(VmEffect::OptimizeEquip(char_id));
+                }
+                // $AB: Open Game Load / Save menu (`EventCmd_ab`)
+                0xAB => {
+                    self.pc += 1;
+                    effects.push(VmEffect::OpenSaveMenu);
+                    break;
                 }
                 // $91..$96: Timed pauses (15, 30, 45, 60, 120 frames)
                 0x91 => { self.pc += 1; self.wait_frames = 15; break; }
