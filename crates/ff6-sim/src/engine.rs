@@ -1246,6 +1246,7 @@ impl Ff6Engine {
                 let is_magitek = self.event_vm.party_in_magitek;
                 self.battle.start_formation(&self.rom, form_id, self.party.clone(), is_magitek);
                 self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
+                self.field.dialog = None;
                 self.mode = GameMode::Battle;
                 // Exact `field/battle.asm:28-32`: play SFX::BATTLE_SFX ($C0/C0F7) unless bit 6 ($40) of $078a disables it
                 if (bg_override & 0x40) == 0 {

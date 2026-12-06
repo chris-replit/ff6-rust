@@ -204,105 +204,120 @@ fn setup_engine(cli: &Cli, overlay: &mut DevOverlayState) -> Result<Ff6Engine, S
                 engine.mode = GameMode::Battle;
             }
             "playthrough-capture" => {
-                // Real cold New Game ($CA/0003) visual storyboard capture into /tmp/ff6_story/
+                // Full real cold New Game ($CA/0003) visual storyboard capture into /tmp/ff6_story/
+                // Plays all the way through prologue captions -> Narshe cliff -> Mode 7 march ->
+                // Narshe gate (Map 19) -> real first battle -> victory -> post-battle Map 19 -> all Menus.
                 let out_dir = std::path::Path::new("/tmp/ff6_story");
                 let _ = std::fs::remove_dir_all(out_dir);
                 let _ = std::fs::create_dir_all(out_dir);
                 let mut shot_idx = 0usize;
-                let mut last_map = u16::MAX;
-                let mut map_captured = false;
-                let mut magitek_up_captured = false;
+                let mut last_caption_id = u16::MAX;
                 let mut last_dlg_id = u16::MAX;
-                let mut captured_interactive = false;
+                let mut magitek_up_captured = false;
+                let mut mode7_captured = false;
+                let mut battle_cmd_captured = false;
+                let mut battle_target_captured = false;
+                let mut won_first_battle = false;
+                let mut post_battle_frames = 0u32;
+                let mut in_battle_last = false;
                 engine.start_new_game();
-                for f in 0..7200u32 {
+                for f in 0..18000u32 {
                     let mut pad = ff6_sim::Joypad::default();
-                    if engine.field.dialog.is_some() && f % 60 == 59 {
+                    if engine.mode == GameMode::Battle {
+                        if !battle_cmd_captured && engine.battle.active_actor_slot.is_some() {
+                            battle_cmd_captured = true;
+                            let _ = write_png(&out_dir.join("20_battle_cmd.png"), &engine.framebuffer);
+                            println!("shot 20_battle_cmd.png: f={f} form={}", engine.battle.formation_id);
+                            pad.a = true;
+                        } else if battle_cmd_captured && !battle_target_captured {
+                            battle_target_captured = true;
+                            let _ = write_png(&out_dir.join("21_battle_target.png"), &engine.framebuffer);
+                            println!("shot 21_battle_target.png: f={f}");
+                            pad.a = true;
+                        } else if f % 6 == 0 {
+                            pad.a = true;
+                        }
+                    } else if engine.field.dialog.is_some() && f % 60 == 59 {
                         pad.a = true;
+                    } else if engine.field.map_id == 19 && (!engine.event_vm.active || engine.event_vm.user_controlled) {
+                        // Walk north in Narshe to trigger the real first battle and inspect post-battle Narshe
+                        pad.up = true;
                     }
                     engine.tick(pad);
-                    if engine.field.map_id != last_map {
-                        last_map = engine.field.map_id;
-                        map_captured = false;
-                    }
-                    if !map_captured && engine.field.fade_level >= 15 && f > 60 {
-                        map_captured = true;
-                        shot_idx += 1;
-                        let vis_actors = engine.event_vm.actors.iter().filter(|a| a.visible && a.id < 0x30).count();
-                        let name = format!("{shot_idx:02}_map{:02X}_f{f}.png", engine.field.map_id);
-                        let _ = write_png(&out_dir.join(&name), &engine.framebuffer);
-                        println!(
-                            "shot {name}: mode={:?} actors={vis_actors} npcs={} magitek={} dlg={}",
-                            engine.mode,
-                            engine.field.npcs.len(),
-                            engine.event_vm.party_in_magitek,
-                            engine.field.dialog.is_some()
-                        );
-                    }
-                    if !magitek_up_captured && engine.field.map_id == 18 && engine.field.fade_level >= 15 {
-                        let magitek_up = engine
-                            .event_vm
-                            .actors
-                            .iter()
-                            .filter(|a| a.visible && a.id < 0x30 && (a.vehicle != 0) && (a.facing & 3) == 0)
-                            .count();
-                        if magitek_up >= 3 {
-                            magitek_up_captured = true;
-                            let _ = write_png(&out_dir.join("04b_magitek_up_map12.png"), &engine.framebuffer);
-                            println!("shot 04b_magitek_up_map12.png: magitek_up={magitek_up} f={f}");
-                        }
-                    }
-                    if let Some(d) = &engine.field.dialog {
-                        if d.bottom_window && d.dialog_id != last_dlg_id && d.revealed_chars >= 20 {
-                            last_dlg_id = d.dialog_id;
-                            shot_idx += 1;
-                            let name = format!("{shot_idx:02}_dlg{:03X}_map{:02X}.png", d.dialog_id, engine.field.map_id);
-                            let _ = write_png(&out_dir.join(&name), &engine.framebuffer);
-                            println!("shot {name}: text={:?}", &d.text[..d.text.len().min(60)]);
-                        }
-                    }
-                    if !captured_interactive && f > 1200 && (!engine.event_vm.active || engine.event_vm.user_controlled) {
-                        captured_interactive = true;
-                        let _ = captured_interactive;
-                        shot_idx += 1;
-                        let name = format!("{shot_idx:02}_interactive_map{:02X}.png", engine.field.map_id);
-                        let _ = write_png(&out_dir.join(&name), &engine.framebuffer);
-                        break;
-                    }
-                }
-                // Capture Battle Command Open + Battle Target Select (Formation 0 = 2x Guard, Magitek opening)
-                engine.event_vm.active = false;
-                engine.battle.start_formation(&engine.rom, 0, engine.party.clone(), true);
-                engine.battle.upload_battle_bg(&engine.rom, &mut engine.ppu, 0x05);
-                engine.mode = GameMode::Battle;
-                for _ in 0..140 {
-                    engine.tick(ff6_sim::Joypad::default());
-                    if engine.battle.active_actor_slot.is_some() {
-                        break;
-                    }
-                }
-                let _ = write_png(&out_dir.join("08_battle_cmd.png"), &engine.framebuffer);
-                // Press A to open TargetSelect on Guard
-                engine.tick(ff6_sim::Joypad { a: true, ..Default::default() });
-                engine.tick(ff6_sim::Joypad::default());
-                let _ = write_png(&out_dir.join("09_battle_target.png"), &engine.framebuffer);
 
-                // Capture Main Menu, Skills OOM, Status Menu
+                    if in_battle_last && engine.mode == GameMode::Field {
+                        won_first_battle = true;
+                        post_battle_frames = 0;
+                    }
+                    in_battle_last = engine.mode == GameMode::Battle;
+
+                    if engine.mode == GameMode::Field && engine.field.fade_level >= 15 {
+                        if !magitek_up_captured && engine.field.map_id == 18 {
+                            let magitek_up = engine
+                                .event_vm
+                                .actors
+                                .iter()
+                                .filter(|a| a.visible && a.id < 0x30 && a.vehicle != 0 && (a.facing & 3) == 0)
+                                .count();
+                            if magitek_up >= 3 {
+                                magitek_up_captured = true;
+                                let _ = write_png(&out_dir.join("10_magitek_up_map12.png"), &engine.framebuffer);
+                                println!("shot 10_magitek_up_map12.png: f={f}");
+                            }
+                        }
+                        if !mode7_captured && engine.field.mode7_march.active && engine.field.mode7_march.frame >= 260 {
+                            mode7_captured = true;
+                            let _ = write_png(&out_dir.join("15_mode7_march.png"), &engine.framebuffer);
+                            println!("shot 15_mode7_march.png: f={f}");
+                        }
+                        if let Some(d) = &engine.field.dialog {
+                            if !d.bottom_window && d.dialog_id != last_caption_id && d.revealed_chars >= 45 {
+                                last_caption_id = d.dialog_id;
+                                shot_idx += 1;
+                                let name = format!("0{shot_idx}_caption_{:03X}_map{:02X}.png", d.dialog_id, engine.field.map_id);
+                                let _ = write_png(&out_dir.join(&name), &engine.framebuffer);
+                                println!("shot {name}: text={:?}", &d.text[..d.text.len().min(60)]);
+                            } else if d.bottom_window && d.dialog_id != last_dlg_id && d.revealed_chars >= 20 {
+                                last_dlg_id = d.dialog_id;
+                                shot_idx += 1;
+                                let name = format!("{shot_idx:02}_dlg_{:03X}_map{:02X}.png", d.dialog_id, engine.field.map_id);
+                                let _ = write_png(&out_dir.join(&name), &engine.framebuffer);
+                                println!("shot {name}: text={:?}", &d.text[..d.text.len().min(60)]);
+                            }
+                        }
+                        if won_first_battle {
+                            post_battle_frames += 1;
+                            if post_battle_frames == 20 {
+                                let _ = write_png(&out_dir.join("22_post_battle_map13.png"), &engine.framebuffer);
+                                println!(
+                                    "shot 22_post_battle_map13.png: f={f} map={} xy=({:.0},{:.0}) magitek={}",
+                                    engine.field.map_id,
+                                    engine.field.party_x,
+                                    engine.field.party_y,
+                                    engine.field.party_in_magitek
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Capture all Menu screens from the live post-battle state
                 engine.mode = GameMode::Menu;
                 engine.menu.active = true;
-                engine.menu.screen = ff6_sim::menu::MenuScreen::Main;
-                engine.tick(ff6_sim::Joypad::default());
-                let _ = write_png(&out_dir.join("10_menu_main.png"), &engine.framebuffer);
-
-                engine.menu.screen = ff6_sim::menu::MenuScreen::Skills;
-                engine.menu.status_message = "Not enough MP".to_string();
-                engine.tick(ff6_sim::Joypad::default());
-                let _ = write_png(&out_dir.join("11_menu_skills_oom.png"), &engine.framebuffer);
-
-                engine.menu.status_message.clear();
-                engine.menu.screen = ff6_sim::menu::MenuScreen::Status;
-                engine.tick(ff6_sim::Joypad::default());
-                let _ = write_png(&out_dir.join("12_menu_status.png"), &engine.framebuffer);
+                for (name, scr, status) in [
+                    ("30_menu_main.png", ff6_sim::menu::MenuScreen::Main, ""),
+                    ("31_menu_items.png", ff6_sim::menu::MenuScreen::Items, ""),
+                    ("32_menu_skills_oom.png", ff6_sim::menu::MenuScreen::Skills, "Not enough MP"),
+                    ("33_menu_equip.png", ff6_sim::menu::MenuScreen::Equip, ""),
+                    ("34_menu_relic.png", ff6_sim::menu::MenuScreen::Relics, ""),
+                    ("35_menu_status.png", ff6_sim::menu::MenuScreen::Status, ""),
+                ] {
+                    engine.menu.screen = scr;
+                    engine.menu.status_message = status.to_string();
+                    engine.tick(ff6_sim::Joypad::default());
+                    let _ = write_png(&out_dir.join(name), &engine.framebuffer);
+                }
                 return Ok(engine);
             }
             "menu-main" | "menu-items" | "menu-skills" | "menu-equip" | "menu-status" => {
