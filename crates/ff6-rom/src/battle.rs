@@ -1282,3 +1282,96 @@ pub fn decode_monster_gfx(rom: &Rom, monster_id: usize) -> Result<MonsterGfxData
         tiles,
     })
 }
+
+/// Real ROM `MonsterGfxProp` base index for the 27 summoned Espers (`384 = Ramuh .. 410 = Phoenix`).
+pub const ESPER_MONSTER_GFX_BASE: usize = 384;
+/// Real ROM `PetrifyPal` (`$C2/CFEC`): 12 BGR555 colors for petrified party sprites.
+pub const PETRIFY_PAL_ADDR: u32 = 0xC2_CFEC;
+/// Real ROM `FrozenPal` (`$C2/D004`): 11 BGR555 colors for frozen party sprites.
+pub const FROZEN_PAL_ADDR: u32 = 0xC2_D004;
+/// Real ROM `StatusGfx` (`$D2/E000`): LZSS-compressed 4bpp battle status & damage digit sheet (`$7F/A400`).
+pub const STATUS_GFX_LZ_ADDR: u32 = 0xD2_E000;
+/// Real ROM `DmgNumBounceTbl` (`$C2/CF93`): 65-byte Y-offset bounce curve for battle damage numerals.
+pub const DMG_NUM_BOUNCE_TBL_ADDR: u32 = 0xC2_CF93;
+/// Real ROM `battle_font_pal` (`$ED/62C0`): 4-color battle font & numeral palettes (damage white / heal green).
+pub const BATTLE_FONT_PAL_ADDR: u32 = 0xED_62C0;
+
+/// Decode a summoned Esper's real ROM battle sprite tiles and 16-color BGR555 palette (`MonsterGfxProp[384 + esper_id]`).
+pub fn decode_esper_gfx(rom: &Rom, esper_id: u8) -> Result<MonsterGfxData> {
+    decode_monster_gfx(rom, ESPER_MONSTER_GFX_BASE + (esper_id as usize).min(26))
+}
+
+/// Decode a real ROM 11/12-color status override palette (`PetrifyPal` `$C2/CFEC` or `FrozenPal` `$C2/D004`).
+pub fn decode_status_palette(rom: &Rom, addr: u32, color_count: usize) -> Result<[u16; 16]> {
+    let mut pal = [0u16; 16];
+    let n = color_count.min(15);
+    for i in 0..n {
+        pal[i + 1] = rom.hirom_u16(addr + (i as u32) * 2)?;
+    }
+    Ok(pal)
+}
+
+/// Real ROM battle damage numeral 4bpp sprite tiles (`0..=9` + `MISS`) and `DmgNumBounceTbl` physics curve.
+#[derive(Debug, Clone)]
+pub struct BattleDamageDigitsGfx {
+    pub digits: [[u8; 32]; 10],
+    pub miss: [[u8; 32]; 2],
+    pub bounce_tbl: [u8; 65],
+    pub damage_pal: [u16; 16],
+    pub heal_pal: [u16; 16],
+}
+
+/// Decode the real ROM battle damage digits (`StatusGfx` `$D2/E000`, offsets `+0x1800` MISS and `+0x1840..+0x1980` `0..9`),
+/// the 65-frame bounce table (`DmgNumBounceTbl` `$C2/CF93`), and damage/heal palettes (`$ED/62C0`).
+pub fn decode_battle_damage_digits(rom: &Rom) -> Result<BattleDamageDigitsGfx> {
+    let tail = rom.hirom_tail(STATUS_GFX_LZ_ADDR)?;
+    let decomp = crate::codec::lzss::decompress(tail)?;
+    let mut miss = [[0u8; 32]; 2];
+    if decomp.len() >= 0x1840 {
+        miss[0].copy_from_slice(&decomp[0x1800..0x1820]);
+        miss[1].copy_from_slice(&decomp[0x1820..0x1840]);
+    }
+    let mut digits = [[0u8; 32]; 10];
+    for d in 0..10 {
+        let off = 0x1840 + d * 32;
+        if off + 32 <= decomp.len() {
+            digits[d].copy_from_slice(&decomp[off..off + 32]);
+        }
+    }
+    let mut bounce_tbl = [0u8; 65];
+    let bslice = rom.hirom_slice(DMG_NUM_BOUNCE_TBL_ADDR, 65)?;
+    bounce_tbl.copy_from_slice(bslice);
+
+    // Build 16-color OBJ palettes from battle_font_pal ($ED/62C0):
+    // Words 20..23 = white damage (transparent, dark shadow, mid gray, pure white)
+    // Words 24..27 = green heal (transparent, dark shadow, mid gray, bright green)
+    let mut damage_pal = [0u16; 16];
+    let mut heal_pal = [0u16; 16];
+    let white_c = rom.hirom_u16(BATTLE_FONT_PAL_ADDR + 23 * 2).unwrap_or(0x7FFF);
+    let green_c = rom.hirom_u16(BATTLE_FONT_PAL_ADDR + 27 * 2).unwrap_or(0x03E0);
+    let shadow_c = rom.hirom_u16(BATTLE_FONT_PAL_ADDR + 21 * 2).unwrap_or(0x4210);
+    let mid_c = rom.hirom_u16(BATTLE_FONT_PAL_ADDR + 22 * 2).unwrap_or(0x5294);
+    // StatusGfx 4bpp digits use color indices 1 (outline/black), 2 (shadow), 3 (foreground), and 15 (white/highlight)
+    damage_pal[1] = 0x0421; // crisp near-black outline
+    damage_pal[2] = shadow_c;
+    damage_pal[3] = white_c;
+    damage_pal[4] = mid_c;
+    for i in 5..16 {
+        damage_pal[i] = white_c;
+    }
+    heal_pal[1] = 0x0421;
+    heal_pal[2] = shadow_c;
+    heal_pal[3] = green_c;
+    heal_pal[4] = mid_c;
+    for i in 5..16 {
+        heal_pal[i] = green_c;
+    }
+
+    Ok(BattleDamageDigitsGfx {
+        digits,
+        miss,
+        bounce_tbl,
+        damage_pal,
+        heal_pal,
+    })
+}

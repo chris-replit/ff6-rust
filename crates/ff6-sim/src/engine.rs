@@ -460,6 +460,7 @@ impl Ff6Engine {
         let saved_cy = self.field.camera_y;
         let saved_layer = self.field.party_layer;
         let saved_enc = self.field.encounter_accum;
+        let saved_anim_counters = self.field.bg12_anim_counters;
         let x = (saved_px / 16.0) as u8;
         let y = (saved_py / 16.0) as u8;
         let facing = self.field.party_facing;
@@ -470,6 +471,8 @@ impl Ff6Engine {
         self.field.camera_y = saved_cy;
         self.field.party_layer = saved_layer;
         self.field.encounter_accum = saved_enc;
+        self.field.bg12_anim_counters = saved_anim_counters;
+        self.field.upload_bg_anim_tiles(&self.rom, &mut self.ppu);
         if self.mode == GameMode::Battle {
             self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
         }

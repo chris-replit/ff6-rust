@@ -12,10 +12,10 @@ use ff6_rom::{
         text::{small_font_tile_index, SMALL_FONT_EN_GFX_ADDR},
     },
     field::{
-        decode_long_exits, decode_map_event_triggers, decode_map_npcs, decode_short_exits,
-        decode_treasures, read_map_sprite_gfx, DecodedMapAssets, LongExit, MapEventTrigger,
-        MapNpc, MapParallax, MapProp, OpeningMarchAssets, ShortExit, TreasureChest,
-        WorldMapRomData,
+        decode_long_exits, decode_map_bg_anim_set, decode_map_event_triggers, decode_map_npcs,
+        decode_short_exits, decode_treasures, read_map_anim_tile_frame, read_map_sprite_gfx,
+        DecodedMapAssets, LongExit, MapBgAnimSet, MapEventTrigger, MapNpc, MapParallax, MapProp,
+        OpeningMarchAssets, ShortExit, TreasureChest, WorldMapRomData,
     },
     Rom,
 };
@@ -227,6 +227,12 @@ pub struct FieldState {
     pub random_battles: bool,
     #[serde(default)]
     pub encounter_accum: u16,
+    #[serde(default)]
+    pub bg12_anim_id: u8,
+    #[serde(default)]
+    pub bg12_anim_counters: [u16; 8],
+    #[serde(skip)]
+    pub bg12_anim_set: Option<MapBgAnimSet>,
 }
 
 impl Default for FieldState {
@@ -280,6 +286,9 @@ impl Default for FieldState {
             loaded_once: false,
             random_battles: false,
             encounter_accum: 0,
+            bg12_anim_id: 0,
+            bg12_anim_counters: [0; 8],
+            bg12_anim_set: None,
         }
     }
 }
@@ -321,6 +330,13 @@ impl FieldState {
             self.bg3_foreground = prop.bg3_foreground;
             self.random_battles = prop.random_battles;
             self.encounter_accum = 0;
+            self.bg12_anim_id = prop.bg12_anim & 0x1F;
+            self.bg12_anim_counters = [0; 8];
+            self.bg12_anim_set = if self.bg12_anim_id != 0 {
+                decode_map_bg_anim_set(rom, self.bg12_anim_id).ok()
+            } else {
+                None
+            };
             self.center_camera_on(self.party_x, self.party_y);
             self.upload_map_to_ppu(rom, ppu, &prop);
             // Match hardware spawn Z-layer from the spawn tile's MapTileProp
@@ -550,6 +566,25 @@ impl FieldState {
                 ppu.upload_vram_bytes(word_addr, &tiles);
             }
         }
+
+        // 8. Upload initial frame of real ROM animated BG1/BG2 tile banks (`MapBGAnimProp` / `MapAnimGfx`) to VRAM `$2800`
+        self.upload_bg_anim_tiles(rom, ppu);
+    }
+
+    /// Upload the current animated BG1/BG2 tile frames (`MapBGAnimProp` `$C0/91FF` + `MapAnimGfx` `$E6/0000`)
+    /// into VRAM `$2800..$2A00` (8 slots × 4 tiles × 32 bytes), matching `TfrBGAnimGfx` (`anim.asm:467`).
+    pub fn upload_bg_anim_tiles(&self, rom: &Rom, ppu: &mut SPpu) {
+        let Some(ref set) = self.bg12_anim_set else {
+            return;
+        };
+        for (slot_idx, slot) in set.slots.iter().enumerate().take(8) {
+            let frame_idx = ((self.bg12_anim_counters[slot_idx] >> 9) & 3) as usize;
+            let byte_off = slot.frame_offsets[frame_idx];
+            if let Ok(bytes) = read_map_anim_tile_frame(rom, byte_off) {
+                let vram_word = 0x2800u16 + (slot_idx as u16) * 0x40;
+                ppu.upload_vram_bytes(vram_word, bytes);
+            }
+        }
     }
 
     /// Expand a 16x16 ROM `SubTilemap` + 2048-byte `MapTileset` into a 32x32 8x8 SNES BG tilemap in VRAM,
@@ -607,6 +642,14 @@ impl FieldState {
 
     pub fn tick(&mut self) -> (bool, bool) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
+        // Advance real ROM BG1/BG2 animated tile bank counters on even frames (`TfrBGAnimGfx` in `reset.asm:332`)
+        if (self.frame_counter & 1) == 0 {
+            if let Some(ref set) = self.bg12_anim_set {
+                for (i, slot) in set.slots.iter().enumerate().take(8) {
+                    self.bg12_anim_counters[i] = self.bg12_anim_counters[i].wrapping_add(slot.speed);
+                }
+            }
+        }
         let mut fade_finished = false;
         let target_accum = self.fade_target.min(15) << 4;
         if self.fade_accum != target_accum {
@@ -736,6 +779,11 @@ impl FieldState {
         ppu.bg[2].chr_base = VRAM_BG3_CHR;
         ppu.bg[2].hofs = 0;
         ppu.bg[2].vofs = 0;
+
+        // Refresh real ROM animated BG1/BG2 tile banks in VRAM `$2800..$2A00` (`TfrBGAnimGfx`)
+        if self.bg12_anim_id != 0 {
+            self.upload_bg_anim_tiles(rom, ppu);
+        }
 
         // Exact SNES FF6 field HDMA top/bottom overscan blanking (0..7, 215..224)
         // and Window 1 horizontal overscan mask ($2126 = 0x08, $2127 = 0xF7)

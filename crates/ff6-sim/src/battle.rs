@@ -7,12 +7,13 @@ use ff6_ppu::{OamEntry, SPpu, LAYER_BG1, LAYER_BG2, LAYER_BG3, LAYER_OBJ};
 use ff6_rom::{
     battle::{
         decode_attack_anim_script, decode_attack_vfx_asset, decode_battle_char_palette,
-        decode_battle_char_pose, decode_battle_cmd_name, decode_battle_event_script,
-        decode_blitz_codes, decode_bushido_levels, decode_esper_name, decode_item_name,
-        decode_magic_name, decode_monster_ai, decode_monster_gfx, decode_monster_name,
-        decode_weapon_vfx_asset, read_battle_magic_points, read_natural_magic, AnimInstruction,
-        AttackAnimProp, AttackProp, BattleFormation, ItemProp, MonsterAiOp, MonsterItems,
-        MonsterProp,
+        decode_battle_char_pose, decode_battle_cmd_name, decode_battle_damage_digits,
+        decode_battle_event_script, decode_blitz_codes, decode_bushido_levels, decode_esper_gfx,
+        decode_esper_name, decode_item_name, decode_magic_name, decode_monster_ai,
+        decode_monster_gfx, decode_monster_name, decode_status_palette, decode_weapon_vfx_asset,
+        read_battle_magic_points, read_natural_magic, AnimInstruction, AttackAnimProp, AttackProp,
+        BattleDamageDigitsGfx, BattleFormation, ItemProp, MonsterAiOp, MonsterItems, MonsterProp,
+        FROZEN_PAL_ADDR, PETRIFY_PAL_ADDR,
     },
     codec::gfx::read_vehicle_gfx,
     field::{decode_map_sprite_palettes, read_map_sprite_gfx, BattleBgAssets},
@@ -31,6 +32,25 @@ const VRAM_BATTLE_BG1_CHR: u16 = 0x1000; // Exact LoadBattleBG layout: gfx_0=$10
 const VRAM_BATTLE_BG2_CHR: u16 = 0x3400; // Enemy monster 4bpp tiles (0x3400..0x4800 = 320 tiles; preserves VRAM_BG3_CHR 0x3000 & gfx_2 0x4800)
 const VRAM_BATTLE_BG3_CHR: u16 = 0x5800; // 2bpp opaque battle font
 const VRAM_BATTLE_BG2_MAP: u16 = 0x6400; // Enemy monster BG2 tilemap
+
+// Authentic FF6 32-bit status bitmask flags (`$3EE4..$3EE7`) used for battle sprite visuals & palettes
+pub const STATUS_ZOMBIE: u32 = 0x0000_0002;
+pub const STATUS_POISON: u32 = 0x0000_0004;
+pub const STATUS_INVISIBLE: u32 = 0x0000_0010;
+pub const STATUS_IMP: u32 = 0x0000_0020;
+pub const STATUS_PETRIFY: u32 = 0x0000_0040;
+pub const STATUS_BERSERK: u32 = 0x0020_0000;
+pub const STATUS_FLOAT: u32 = 0x0100_0000;
+pub const STATUS_SLEEP: u32 = 0x0200_0000;
+pub const STATUS_FROZEN: u32 = 0x0800_0000;
+
+/// Active Esper summon visual state (`MonsterGfxProp[384 + esper_id]`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ActiveSummon {
+    pub esper_id: u8,
+    pub frames_left: u8,
+    pub total_frames: u8,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BattleAction {
@@ -426,6 +446,8 @@ pub struct BattleState {
     #[serde(default)]
     pub esper_summoned: bool,
     #[serde(default)]
+    pub active_summon: Option<ActiveSummon>,
+    #[serde(default)]
     pub last_action_atk: u8,
     #[serde(default)]
     pub blitz_buffer: Vec<u8>,
@@ -437,6 +459,8 @@ pub struct BattleState {
     pub floating_damages: Vec<FloatingDamage>,
     #[serde(skip)]
     pub enemy_bg2_tiles: Vec<Vec<(usize, u16)>>,
+    #[serde(skip)]
+    pub dmg_digits_gfx: Option<BattleDamageDigitsGfx>,
 }
 
 impl Default for BattleState {
@@ -464,12 +488,14 @@ impl Default for BattleState {
             drops_earned: Vec::new(),
             runic_slot: None,
             esper_summoned: false,
+            active_summon: None,
             last_action_atk: 0xEF,
             blitz_buffer: Vec::new(),
             swdtech_gauge: 0,
             battle_frames: 0,
             floating_damages: Vec::new(),
             enemy_bg2_tiles: Vec::new(),
+            dmg_digits_gfx: None,
         }
     }
 }
@@ -499,6 +525,7 @@ impl BattleState {
         self.drops_earned.clear();
         self.runic_slot = None;
         self.esper_summoned = false;
+        self.active_summon = None;
         self.last_action_atk = 0xEF;
         self.blitz_buffer.clear();
         self.swdtech_gauge = 0;
@@ -601,12 +628,18 @@ impl BattleState {
             return None;
         }
 
-        // Tick floating damage numbers
+        // Tick floating damage numbers & active Esper summon visual
         self.battle_frames = self.battle_frames.wrapping_add(1);
         self.floating_damages.retain_mut(|d| {
             d.frames_left = d.frames_left.saturating_sub(1);
             d.frames_left > 0
         });
+        if let Some(ref mut sum) = self.active_summon {
+            sum.frames_left = sum.frames_left.saturating_sub(1);
+            if sum.frames_left == 0 {
+                self.active_summon = None;
+            }
+        }
 
         // Tick party & enemy pose timers and settle resting poses (Idle / LowHpKneel / Ko)
         for u in self.party.iter_mut().chain(self.enemies.iter_mut()) {
@@ -840,6 +873,11 @@ impl BattleState {
                         if !self.esper_summoned {
                             if let Some(eid) = self.party[slot].stats.esper {
                                 self.esper_summoned = true;
+                                self.active_summon = Some(ActiveSummon {
+                                    esper_id: eid,
+                                    frames_left: 60,
+                                    total_frames: 60,
+                                });
                                 let ename = decode_esper_name(rom, eid as usize)
                                     .unwrap_or_else(|_| format!("Esper#{eid}"));
                                 self.combat_log.push(format!(
@@ -1873,6 +1911,16 @@ impl BattleState {
                 }
             }
         }
+        // 4. Decode and upload real ROM battle damage digits (`StatusGfx` $D2/E000 -> OBJ tiles 0xF0..=0xFB)
+        if let Ok(dgfx) = decode_battle_damage_digits(rom) {
+            for (d, tile_bytes) in dgfx.digits.iter().enumerate() {
+                ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR + (0xF0 + d as u16) * 16, tile_bytes);
+            }
+            for (m, tile_bytes) in dgfx.miss.iter().enumerate() {
+                ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR + (0xFA + m as u16) * 16, tile_bytes);
+            }
+            self.dmg_digits_gfx = Some(dgfx);
+        }
     }
 
     pub fn render(&self, rom: &Rom, ppu: &mut SPpu, fb: &mut [u8], inventory: &[(u8, u8)]) {
@@ -1961,9 +2009,15 @@ impl BattleState {
         }
 
         // Party battle sprites on OBJ using real ROM `_c2c745` (`$C2/C745`) character battle pose frames
+        // plus real ROM status-ailment visuals (Invisible, Float, Imp, Sleep, Petrify/Frozen palettes, Poison/Zombie/Berserk tints).
         let mut oam_i = 0usize;
         for p in &self.party {
-            let (dx, dy) = match p.pose {
+            let st = p.stats.status;
+            // Vanish / Invisible hides alive sprites
+            if p.alive && (st & STATUS_INVISIBLE) != 0 {
+                continue;
+            }
+            let (dx, mut dy) = match p.pose {
                 BattlePose::AttackLunge => (-16, 0),
                 BattlePose::CastMagic => (-10, 0),
                 BattlePose::HitRecoil => (8, 0),
@@ -1971,6 +2025,10 @@ impl BattleState {
                 BattlePose::Ko => (0, 8),
                 _ => (0, 0),
             };
+            // Float status raises sprite above ground with gentle sinusoidal bob
+            if p.alive && (st & STATUS_FLOAT) != 0 {
+                dy -= 6 + if (self.battle_frames & 16) != 0 { 1 } else { 0 };
+            }
             if p.is_magitek {
                 if oam_i < 128 {
                     ppu.oam[oam_i] = OamEntry {
@@ -1987,9 +2045,27 @@ impl BattleState {
                     oam_i += 1;
                 }
             } else if oam_i + 6 <= 128 {
-                let pose_id = p.pose.rom_pose_id(self.battle_frames);
+                // Imp status swaps sprite to real ROM Imp (`CharGfxPtrs[15]`)
+                let render_char_id = if p.alive && (st & STATUS_IMP) != 0 {
+                    15u8
+                } else {
+                    p.stats.char_id
+                };
+                // Refresh OBJ CGRAM palette with authentic status override / tint
+                if let Ok(base_pal) = decode_battle_char_palette(rom, render_char_id) {
+                    let final_pal = apply_status_palette_tint(rom, &base_pal, if p.alive { st } else { 0 });
+                    let cgram_base = 128 + (p.slot & 3) * 16;
+                    ppu.cgram[cgram_base..cgram_base + 16].copy_from_slice(&final_pal);
+                }
+                let pose_id = if p.alive && (st & STATUS_SLEEP) != 0 && p.pose == BattlePose::Idle {
+                    20 // NEAR_FATAL / sleeping kneel
+                } else if p.alive && (st & (STATUS_PETRIFY | STATUS_FROZEN)) != 0 {
+                    4 // Frozen/petrified static standing pose
+                } else {
+                    p.pose.rom_pose_id(self.battle_frames)
+                };
                 let tile_base = (p.slot as u16) * 8;
-                if let Ok(pose_tiles) = decode_battle_char_pose(rom, p.stats.char_id, pose_id) {
+                if let Ok(pose_tiles) = decode_battle_char_pose(rom, render_char_id, pose_id) {
                     for (t, bytes) in pose_tiles.iter().enumerate() {
                         let vram_word = VRAM_BATTLE_OBJ_CHR + (tile_base + t as u16) * 16;
                         ppu.upload_vram_bytes(vram_word, bytes);
@@ -2057,6 +2133,42 @@ impl BattleState {
                             };
                             oam_i += 1;
                         }
+                    }
+                }
+            }
+        }
+
+        // Real ROM Esper Summon sprite (`MonsterGfxProp[384 + esper_id]`) rendered on OBJ tiles 0x40..0x9F, palette 4
+        if let Some(sum) = self.active_summon {
+            if let Ok(esper_gfx) = decode_esper_gfx(rom, sum.esper_id) {
+                let pal_base = 128 + 4 * 16;
+                ppu.cgram[pal_base..pal_base + 16].copy_from_slice(&esper_gfx.palette);
+                let max_tiles = esper_gfx.tiles.len().min(96);
+                let dim_px = (esper_gfx.grid_dim as i16) * 8;
+                let base_x = (128 - dim_px / 2).clamp(8, 184);
+                let bob = if (self.battle_frames & 8) != 0 { -2 } else { 0 };
+                let base_y = (72 - dim_px / 2 + bob).clamp(8, 120);
+                for (idx, &(gx, gy, ref tile_bytes)) in esper_gfx.tiles.iter().take(max_tiles).enumerate() {
+                    if oam_i >= 120 {
+                        break; // Reserve OAM slots for damage digits
+                    }
+                    let tile_id = 0x40u16 + idx as u16;
+                    ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR + tile_id * 16, tile_bytes);
+                    let sx = base_x + (gx as i16) * 8;
+                    let sy = base_y + (gy as i16) * 8;
+                    if (0..=248).contains(&sx) && (0..=144).contains(&sy) {
+                        ppu.oam[oam_i] = OamEntry {
+                            x: sx,
+                            y: sy,
+                            tile: tile_id,
+                            palette: 4,
+                            priority: 2,
+                            hflip: false,
+                            vflip: false,
+                            large: false,
+                            visible: true,
+                        };
+                        oam_i += 1;
                     }
                 }
             }
@@ -2225,15 +2337,131 @@ impl BattleState {
             }
         }
 
-        // Render active floating damage/heal numbers above targets on BG3
-        for dmg in &self.floating_damages {
-            let rise = if dmg.frames_left < 30 { 1 } else { 0 };
-            let ty = dmg.tile_y.saturating_sub(rise).min(18);
-            draw_bg3_text_box(ppu, dmg.tile_x, ty, dmg.text.len().max(4), &dmg.text);
+        // Render active floating damage/heal numbers using real ROM OAM digit sprites (`StatusGfx` $D2/E000)
+        // and `DmgNumBounceTbl` ($C2/CF93) bounce physics; fall back to BG3 for non-numeric callouts (e.g. REFLECT).
+        if !self.floating_damages.is_empty() {
+            let owned_dgfx;
+            let dgfx_opt = if let Some(ref cached) = self.dmg_digits_gfx {
+                Some(cached)
+            } else {
+                owned_dgfx = decode_battle_damage_digits(rom).ok();
+                if let Some(ref d) = owned_dgfx {
+                    for (idx, tile_bytes) in d.digits.iter().enumerate() {
+                        ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR + (0xF0 + idx as u16) * 16, tile_bytes);
+                    }
+                    for (m, tile_bytes) in d.miss.iter().enumerate() {
+                        ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR + (0xFA + m as u16) * 16, tile_bytes);
+                    }
+                }
+                owned_dgfx.as_ref()
+            };
+            if let Some(dgfx) = dgfx_opt {
+                for dmg in &self.floating_damages {
+                    let elapsed = 45u8.saturating_sub(dmg.frames_left.min(45)) as usize;
+                    let base_x = (dmg.tile_x as i16) * 8;
+                    let base_y = ((dmg.tile_y as i16) * 8).clamp(20, 144);
+                    if dmg.text == "MISS" {
+                        let pal_base = 128 + 5 * 16;
+                        ppu.cgram[pal_base..pal_base + 16].copy_from_slice(&dgfx.damage_pal);
+                        let bounce = dgfx.bounce_tbl[elapsed.min(64)] as i16;
+                        for k in 0..2u16 {
+                            if oam_i < 128 {
+                                ppu.oam[oam_i] = OamEntry {
+                                    x: (base_x + (k as i16) * 8).clamp(0, 247),
+                                    y: (base_y - bounce).clamp(0, 215),
+                                    tile: 0xFA + k,
+                                    palette: 5,
+                                    priority: 3,
+                                    hflip: false,
+                                    vflip: false,
+                                    large: false,
+                                    visible: true,
+                                };
+                                oam_i += 1;
+                            }
+                        }
+                    } else {
+                        let is_heal = dmg.text.starts_with('+');
+                        let digit_str = dmg.text.trim_start_matches('+');
+                        if !digit_str.is_empty() && digit_str.bytes().all(|b| b.is_ascii_digit()) {
+                            let pal_idx: u8 = if is_heal {
+                                // Use OBJ palette 5 for heals unless mixed with damage; load heal_pal into slot 5 when heal
+                                let pal_base = 128 + 5 * 16;
+                                ppu.cgram[pal_base..pal_base + 16].copy_from_slice(&dgfx.heal_pal);
+                                5
+                            } else {
+                                let pal_base = 128 + 5 * 16;
+                                ppu.cgram[pal_base..pal_base + 16].copy_from_slice(&dgfx.damage_pal);
+                                5
+                            };
+                            for (di, b) in digit_str.bytes().enumerate() {
+                                if oam_i >= 128 {
+                                    break;
+                                }
+                                let d = (b - b'0') as u16;
+                                // Authentic 2-frame wave stagger per digit across `DmgNumBounceTbl`
+                                let t = elapsed.saturating_sub(di * 2).min(64);
+                                let bounce = dgfx.bounce_tbl[t] as i16;
+                                ppu.oam[oam_i] = OamEntry {
+                                    x: (base_x + (di as i16) * 8).clamp(0, 247),
+                                    y: (base_y - bounce).clamp(0, 215),
+                                    tile: 0xF0 + d,
+                                    palette: pal_idx,
+                                    priority: 3,
+                                    hflip: false,
+                                    vflip: false,
+                                    large: false,
+                                    visible: true,
+                                };
+                                oam_i += 1;
+                            }
+                        } else {
+                            let rise = if dmg.frames_left < 30 { 1 } else { 0 };
+                            let ty = dmg.tile_y.saturating_sub(rise).min(18);
+                            draw_bg3_text_box(ppu, dmg.tile_x, ty, dmg.text.len().max(4), &dmg.text);
+                        }
+                    }
+                }
+            }
         }
 
         ppu.render_frame(fb);
     }
+}
+
+/// Apply authentic FF6 status-ailment CGRAM palette override (`PetrifyPal` `$C2/CFEC`, `FrozenPal` `$C2/D004`)
+/// or BGR555 channel tint (Poison purple, Zombie pale green, Berserk crimson).
+fn apply_status_palette_tint(rom: &Rom, base: &[u16; 16], status: u32) -> [u16; 16] {
+    if (status & STATUS_PETRIFY) != 0 {
+        if let Ok(pal) = decode_status_palette(rom, PETRIFY_PAL_ADDR, 12) {
+            return pal;
+        }
+    }
+    if (status & STATUS_FROZEN) != 0 {
+        if let Ok(pal) = decode_status_palette(rom, FROZEN_PAL_ADDR, 11) {
+            return pal;
+        }
+    }
+    let mut out = *base;
+    if (status & (STATUS_POISON | STATUS_ZOMBIE | STATUS_BERSERK)) == 0 {
+        return out;
+    }
+    for c in out.iter_mut().skip(1) {
+        let r = (*c & 0x1F) as u16;
+        let g = ((*c >> 5) & 0x1F) as u16;
+        let b = ((*c >> 10) & 0x1F) as u16;
+        let (nr, ng, nb) = if (status & STATUS_ZOMBIE) != 0 {
+            let lum = (r + g + b) / 3;
+            ((lum * 3 / 4).min(31), (lum + 4).min(31), (lum / 2).min(31))
+        } else if (status & STATUS_POISON) != 0 {
+            ((r + 6).min(31), g / 2, (b + 8).min(31))
+        } else {
+            // Berserk crimson tint
+            ((r + 10).min(31), (g * 2) / 3, (b * 2) / 3)
+        };
+        *c = (nr & 0x1F) | ((ng & 0x1F) << 5) | ((nb & 0x1F) << 10);
+    }
+    out
 }
 
 fn monster_to_unit(

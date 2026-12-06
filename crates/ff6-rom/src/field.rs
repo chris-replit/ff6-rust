@@ -1042,3 +1042,53 @@ impl BattleBgAssets {
         })
     }
 }
+
+/// `MapBGAnimPropPtrs` (`$C0/91D5`): 20+1 `u16` byte offsets relative to `MAP_BG_ANIM_PROP_ADDR`.
+pub const MAP_BG_ANIM_PROP_PTRS_ADDR: u32 = 0xC0_91D5;
+/// `MapBGAnimProp` (`$C0/91FF`): 10-byte animated tile-bank descriptors (up to 8 slots per set).
+pub const MAP_BG_ANIM_PROP_ADDR: u32 = 0xC0_91FF;
+/// `MapAnimGfx` (`$E6/0000`): uncompressed 4bpp animated BG1/BG2 field tile frames (`0x80` bytes = 4 tiles per frame).
+pub const MAP_ANIM_GFX_ADDR: u32 = 0xE6_0000;
+
+/// Single animated tile-bank slot (4 consecutive 8×8 4bpp tiles = `0x80` bytes in VRAM `$2800 + slot * 0x40`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MapBgAnimSlot {
+    pub speed: u16,
+    pub frame_offsets: [u16; 4],
+}
+
+/// Decoded `MapBGAnimProp` animation set (up to 8 animated 4-tile slots).
+#[derive(Debug, Clone)]
+pub struct MapBgAnimSet {
+    pub anim_id: u8,
+    pub slots: Vec<MapBgAnimSlot>,
+}
+
+/// Decode a real ROM BG1/BG2 field tile animation set from `MapBGAnimPropPtrs` (`$C0/91D5`) / `MapBGAnimProp` (`$C0/91FF`).
+pub fn decode_map_bg_anim_set(rom: &Rom, anim_id: u8) -> Result<MapBgAnimSet> {
+    let idx = (anim_id & 0x1F) as u32;
+    if idx >= 20 {
+        return Ok(MapBgAnimSet { anim_id, slots: Vec::new() });
+    }
+    let start_off = rom.hirom_u16(MAP_BG_ANIM_PROP_PTRS_ADDR + idx * 2)? as u32;
+    let end_off = rom.hirom_u16(MAP_BG_ANIM_PROP_PTRS_ADDR + (idx + 1) * 2)? as u32;
+    let count = ((end_off.saturating_sub(start_off)) / 10).min(8) as usize;
+    let mut slots = Vec::with_capacity(count);
+    for s in 0..count {
+        let b = rom.hirom_slice(MAP_BG_ANIM_PROP_ADDR + start_off + (s as u32) * 10, 10)?;
+        let speed = u16::from_le_bytes([b[0], b[1]]);
+        let frame_offsets = [
+            u16::from_le_bytes([b[2], b[3]]),
+            u16::from_le_bytes([b[4], b[5]]),
+            u16::from_le_bytes([b[6], b[7]]),
+            u16::from_le_bytes([b[8], b[9]]),
+        ];
+        slots.push(MapBgAnimSlot { speed, frame_offsets });
+    }
+    Ok(MapBgAnimSet { anim_id, slots })
+}
+
+/// Read one 128-byte (4 × 8×8 4bpp tiles) frame from `MapAnimGfx` (`$E6/0000`).
+pub fn read_map_anim_tile_frame(rom: &Rom, byte_offset: u16) -> Result<&[u8]> {
+    rom.hirom_slice(MAP_ANIM_GFX_ADDR + byte_offset as u32, 0x80)
+}

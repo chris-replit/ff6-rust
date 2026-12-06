@@ -992,3 +992,142 @@ fn phase14_field_16x24_walk_sprites_and_rom_world_chocobo() {
     let vram_up: Vec<u16> = engine.ppu.vram[(ff6_sim::field::VRAM_OBJ_CHR as usize + 0x1000)..(ff6_sim::field::VRAM_OBJ_CHR as usize + 0x1080)].to_vec();
     assert_ne!(vram_down, vram_up, "Turning from Down to Up must upload distinct _c2c745 walk tiles");
 }
+
+#[test]
+fn phase15_field_tile_anims_battle_status_espers_and_oam_digits() {
+    let rom = load_vanilla_rom();
+
+    // 1. Real ROM Animated Field Tile Banks (`MapBGAnimProp` $C0/91FF + `MapAnimGfx` $E6/0000)
+    let anim_set = ff6_rom::field::decode_map_bg_anim_set(&rom, 1).unwrap();
+    assert!(!anim_set.slots.is_empty(), "MapBGAnimProp[1] must decode real animation slots");
+    let anim_map_id = (1u16..300)
+        .find(|&id| {
+            ff6_rom::field::MapProp::decode(&rom, id as usize)
+                .map(|p| (p.bg12_anim & 0x1F) != 0)
+                .unwrap_or(false)
+        })
+        .expect("ROM must contain maps with bg12_anim != 0");
+
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    engine.field.load_map(&engine.rom, &mut engine.ppu, anim_map_id, 10, 10, 2);
+    assert_ne!(engine.field.bg12_anim_id, 0);
+    let vram_t0: Vec<u16> = engine.ppu.vram[0x2800..0x2A00].to_vec();
+    assert!(vram_t0.iter().any(|&w| w != 0), "Animated field tiles must populate VRAM $2800..$2A00");
+    // Advance 4 frames (2 even frames) so `TfrBGAnimGfx` counter advances from frame 0 -> frame 1
+    for _ in 0..4 {
+        engine.field.tick();
+    }
+    engine.field.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &[]);
+    let vram_t1: Vec<u16> = engine.ppu.vram[0x2800..0x2A00].to_vec();
+    assert_ne!(vram_t0, vram_t1, "Field tile animation bank in VRAM $2800..$2A00 must cycle over time");
+
+    // 2. Real ROM Battle Status Visuals (PetrifyPal, FrozenPal, Float, Invisible, Imp, Poison/Zombie/Berserk)
+    let petrify_pal = ff6_rom::battle::decode_status_palette(&engine.rom, ff6_rom::battle::PETRIFY_PAL_ADDR, 12).unwrap();
+    let frozen_pal = ff6_rom::battle::decode_status_palette(&engine.rom, ff6_rom::battle::FROZEN_PAL_ADDR, 11).unwrap();
+    assert!(petrify_pal[1..12].iter().any(|&c| c != 0));
+    assert!(frozen_pal[1..12].iter().any(|&c| c != 0));
+
+    let party = vec![engine.party[0].clone()];
+    engine.battle.start_formation(&engine.rom, 0, party, false);
+    engine.battle.upload_battle_bg(&engine.rom, &mut engine.ppu, 0);
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    let base_y = engine.ppu.oam[0].y;
+    let base_pal: [u16; 16] = engine.ppu.cgram[128..144].try_into().unwrap();
+
+    // Float raises sprite Y
+    engine.battle.party[0].stats.status = ff6_sim::battle::STATUS_FLOAT;
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    assert!(engine.ppu.oam[0].y <= base_y - 6, "STATUS_FLOAT must raise party sprite Y");
+
+    // Petrify loads real ROM PetrifyPal ($C2/CFEC)
+    engine.battle.party[0].stats.status = ff6_sim::battle::STATUS_PETRIFY;
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    assert_eq!(&engine.ppu.cgram[128..144], &petrify_pal, "STATUS_PETRIFY must apply real ROM PetrifyPal");
+    assert_ne!(&engine.ppu.cgram[128..144], &base_pal);
+
+    // Poison tints OBJ CGRAM palette
+    engine.battle.party[0].stats.status = ff6_sim::battle::STATUS_POISON;
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    assert_ne!(&engine.ppu.cgram[128..144], &base_pal, "STATUS_POISON must tint party OBJ palette");
+
+    // Imp swaps to CharGfxPtrs[15]
+    engine.battle.party[0].stats.status = ff6_sim::battle::STATUS_IMP;
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    let imp_vram: Vec<u16> = engine.ppu.vram[0..128].to_vec();
+    engine.battle.party[0].stats.status = 0;
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    let normal_vram: Vec<u16> = engine.ppu.vram[0..128].to_vec();
+    assert_ne!(imp_vram, normal_vram, "STATUS_IMP must render real ROM Imp sprite tiles");
+
+    // Invisible hides party sprite
+    engine.battle.party[0].stats.status = ff6_sim::battle::STATUS_INVISIBLE;
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    let visible_party_oam = engine.ppu.oam.iter().filter(|o| o.visible && o.tile < 32).count();
+    assert_eq!(visible_party_oam, 0, "STATUS_INVISIBLE must hide the party member's OAM tiles");
+    engine.battle.party[0].stats.status = 0;
+
+    // 3. Real ROM Esper Summon Sprites (`MonsterGfxProp[384 + esper_id]`)
+    for eid in [0u8, 1, 2, 13, 26] {
+        let egfx = ff6_rom::battle::decode_esper_gfx(&engine.rom, eid).unwrap();
+        assert!(!egfx.tiles.is_empty(), "Esper #{eid} must decode real ROM tiles");
+    }
+    engine.battle.active_summon = Some(ff6_sim::battle::ActiveSummon {
+        esper_id: 1, // Ifrit
+        frames_left: 60,
+        total_frames: 60,
+    });
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    let esper_oam = engine.ppu.oam.iter().filter(|o| o.visible && o.palette == 4 && (0x40..0xA0).contains(&o.tile)).count();
+    assert!(esper_oam >= 8, "Active Esper summon must render real ROM Esper OAM tiles (got {esper_oam})");
+    engine.battle.active_summon = None;
+
+    // 4. Real ROM OAM Battle Damage Digits (`StatusGfx` $D2/E000 + `DmgNumBounceTbl` $C2/CF93)
+    let dgfx = ff6_rom::battle::decode_battle_damage_digits(&engine.rom).unwrap();
+    assert_eq!(dgfx.bounce_tbl[0], 3);
+    assert_eq!(dgfx.bounce_tbl[9], 16);
+    for d in 0..10 {
+        assert!(dgfx.digits[d].iter().any(|&b| b != 0), "Digit {d} must decode non-empty 4bpp tile");
+    }
+    assert!(dgfx.miss[0].iter().any(|&b| b != 0), "MISS tile must decode non-empty 4bpp tile");
+
+    engine.battle.floating_damages.push(ff6_sim::battle::FloatingDamage {
+        tile_x: 12,
+        tile_y: 10,
+        text: "256".to_string(),
+        frames_left: 45,
+    });
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    let digit_oams_t0: Vec<_> = engine
+        .ppu
+        .oam
+        .iter()
+        .filter(|o| o.visible && (0xF0..=0xF9).contains(&o.tile))
+        .copied()
+        .collect();
+    assert_eq!(digit_oams_t0.len(), 3, "Damage '256' must render 3 real ROM OAM digit sprites");
+    assert_eq!((digit_oams_t0[0].tile, digit_oams_t0[1].tile, digit_oams_t0[2].tile), (0xF2, 0xF5, 0xF6));
+    assert_eq!(&engine.ppu.cgram[128 + 5 * 16..128 + 6 * 16], &dgfx.damage_pal);
+
+    // Advance 9 frames to peak of `DmgNumBounceTbl` (bounce = 16 vs 3)
+    engine.battle.floating_damages[0].frames_left = 36;
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    let digit_oams_t9: Vec<_> = engine
+        .ppu
+        .oam
+        .iter()
+        .filter(|o| o.visible && (0xF0..=0xF9).contains(&o.tile))
+        .copied()
+        .collect();
+    assert!(digit_oams_t9[0].y < digit_oams_t0[0].y, "OAM damage digits must bounce upward along DmgNumBounceTbl");
+
+    // Heal '+120' switches to green heal palette
+    engine.battle.floating_damages.clear();
+    engine.battle.floating_damages.push(ff6_sim::battle::FloatingDamage {
+        tile_x: 20,
+        tile_y: 12,
+        text: "+120".to_string(),
+        frames_left: 40,
+    });
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    assert_eq!(&engine.ppu.cgram[128 + 5 * 16..128 + 6 * 16], &dgfx.heal_pal);
+}
