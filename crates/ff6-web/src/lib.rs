@@ -17,7 +17,7 @@ impl WebFf6 {
     pub fn new(rom_bytes: &[u8]) -> Result<WebFf6, JsValue> {
         let rom = Rom::from_bytes(rom_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(Self {
-            engine: Ff6Engine::new_with_apu(rom, false),
+            engine: Ff6Engine::new_with_apu(rom, true),
         })
     }
 

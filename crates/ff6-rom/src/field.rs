@@ -567,6 +567,12 @@ pub struct OpeningMarchAssets {
     pub m7_tiles_8bpp: Vec<u8>,
     /// Magitek armor 4bpp sprite tiles (`TitleOpeningGfx` `$7F/0000`, `0x0940` bytes -> VRAM `$6400`).
     pub armor_obj_gfx: Vec<u8>,
+    /// Mode 1 Narshe sky/mountain/town 4bpp CHR tiles (`$7F/53C0`, `0x2200` bytes -> VRAM `$4000`, `LoadOpeningGfx`).
+    pub sky_chr_4bpp: Vec<u8>,
+    /// Mode 1 Narshe sky/mountain BG1 tilemap (`$7F/23C0`, `0x0400` u16 words with priority bit -> VRAM `$7C00`).
+    pub sky_map_bg1: Vec<u16>,
+    /// Mode 1 Narshe town BG2 tilemap (`$7F/75C0`, `0x01B8` u16 words -> VRAM `$7000`).
+    pub sky_map_bg2: Vec<u16>,
     /// Full 256-entry BGR555 CGRAM populated from `OpeningBGPal1/2/3` (`$7E/6410..$646F`),
     /// `TownPal1` (`$7E/7BD3`), and `OpeningArmorPal` (`$7E/6470`).
     pub cgram: [u16; 256],
@@ -656,6 +662,27 @@ impl OpeningMarchAssets {
         let armor_len = 0x0940usize.min(gfx_buf.len());
         let armor_obj_gfx = gfx_buf[..armor_len].to_vec();
 
+        // Exact `LoadOpeningGfx` (`cutscene_main.asm:1558-1588`):
+        // - `$7F/53C0` (0x2200 bytes) -> VRAM `$4000` (Mode 1 sky/mountain/town 4bpp CHR)
+        // - `$7F/23C0` (0x0800 bytes, OR `$2000`) -> VRAM `$7C00` (Mode 1 sky/mountain BG1 tilemap)
+        // - `$7F/75C0` (0x0370 bytes) -> VRAM `$7000` (Mode 1 Narshe town BG2 tilemap)
+        let sky_chr_4bpp = gfx_buf
+            .get(0x53C0..(0x53C0 + 0x2200).min(gfx_buf.len()))
+            .unwrap_or(&[])
+            .to_vec();
+        let sky_map_bg1: Vec<u16> = gfx_buf
+            .get(0x23C0..(0x23C0 + 0x0800).min(gfx_buf.len()))
+            .unwrap_or(&[])
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]) | 0x2000)
+            .collect();
+        let sky_map_bg2: Vec<u16> = gfx_buf
+            .get(0x75C0..(0x75C0 + 0x0370).min(gfx_buf.len()))
+            .unwrap_or(&[])
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+
         // Exact EN frame counts from `CutsceneProg` (`OpeningState_00` @ $5A41, `OpeningState_01` @ $5A53)
         let read_u16 = |off: usize, fallback: u16| -> u32 {
             if off + 1 < cut_buf.len() {
@@ -694,6 +721,9 @@ impl OpeningMarchAssets {
             m7_tilemap,
             m7_tiles_8bpp,
             armor_obj_gfx,
+            sky_chr_4bpp,
+            sky_map_bg1,
+            sky_map_bg2,
             cgram,
             intro_frames,
             march_frames,
@@ -701,6 +731,20 @@ impl OpeningMarchAssets {
             fixed_color_fog,
         })
     }
+}
+
+pub const MAP_SPRITE_GFX_PTRS_LO_ADDR: u32 = 0xC0_D0F2;
+pub const MAP_SPRITE_GFX_PTRS_HI_ADDR: u32 = 0xC0_D23C;
+
+/// Read `num_tiles` 4bpp 8×8 character/NPC sprite tiles (`num_tiles * 32` bytes) from ROM
+/// via `MapSpriteGfxPtrsLo` (`$C0/D0F2`) and `MapSpriteGfxPtrsHi` (`$C0/D23C`).
+pub fn read_map_sprite_gfx(rom: &Rom, sprite_id: u8, num_tiles: usize) -> Result<Vec<u8>> {
+    let idx = sprite_id as u32;
+    let lo = rom.hirom_u16(MAP_SPRITE_GFX_PTRS_LO_ADDR + idx * 2)? as u32;
+    let bank = rom.hirom_u8(MAP_SPRITE_GFX_PTRS_HI_ADDR + idx * 2)? as u32;
+    let hirom_addr = (bank << 16) | lo;
+    let bytes = rom.hirom_slice(hirom_addr, num_tiles * 32)?;
+    Ok(bytes.to_vec())
 }
 
 /// Decoded real-ROM Battle Background (`$E7/0000` `BattleBGProp`, `$E7/0150` `BattleBGPal`,

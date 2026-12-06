@@ -286,7 +286,8 @@ impl SPpu {
         obj_line: &[(u8, u8); SCREEN_WIDTH],
         backdrop: [u8; 4],
     ) -> ([u8; 4], u8) {
-        if self.bg_mode == 7 {
+        let eff_mode = hdma.bg_mode.unwrap_or(self.bg_mode);
+        if eff_mode == 7 {
             // Mode 7: BG1 affine + OBJ
             let (obj_c, obj_p) = if (layer_mask & LAYER_OBJ) != 0 {
                 obj_line[x]

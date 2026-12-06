@@ -1,15 +1,21 @@
 //! `ff6-host` — Cross-platform desktop host (`winit`, `wgpu`, `cpal`, `gilrs`, `egui`)
-//! with F1/F2 save states, F5 mod hot-reload, frame-step, `--scenario`/`--srm`/`--mod-dir` CLI flags,
+//! with real GPU framebuffer & egui rendering, live `cpal` SPC700/S-DSP audio, `gilrs` gamepad input,
+//! F1/F2 save states, F5 mod hot-reload, frame-step, `--scenario`/`--srm`/`--mod-dir` CLI flags,
 //! and headless verification runner.
+
+mod renderer;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
+use ff6_apu::SpscRingBuffer;
 use ff6_mod::{Dnd5eRuleset, LuauHost, ModRegistry};
 use ff6_ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use ff6_rom::Rom;
 use ff6_sim::{Ff6Engine, GameMode, Joypad, VanillaRuleset};
+use renderer::WgpuRenderer;
 
 #[derive(Debug, Parser)]
 #[command(name = "ff6-host", about = "1:1 Rust Final Fantasy VI Engine & Modding Host")]
@@ -243,26 +249,233 @@ fn run_headless(cli: &Cli, engine: &mut Ff6Engine, frames: u32) -> Result<(), St
     Ok(())
 }
 
+/// Linearly resample interleaved stereo `src_32khz` (32,000 Hz) to `dst_rate` Hz.
+fn resample_stereo_32khz(src_32khz: &[f32], dst_rate: u32) -> Vec<f32> {
+    let src_frames = src_32khz.len() / 2;
+    if src_frames == 0 || dst_rate == 0 {
+        return Vec::new();
+    }
+    if dst_rate == 32_000 {
+        return src_32khz.to_vec();
+    }
+    let dst_frames = ((src_frames as u64 * dst_rate as u64) / 32_000).max(1) as usize;
+    let mut out = Vec::with_capacity(dst_frames * 2);
+    let step = (src_frames as f64) / (dst_frames as f64);
+    for i in 0..dst_frames {
+        let pos = i as f64 * step;
+        let idx = (pos as usize).min(src_frames.saturating_sub(1));
+        let next = (idx + 1).min(src_frames.saturating_sub(1));
+        let frac = (pos - idx as f64) as f32;
+        let l = src_32khz[idx * 2] * (1.0 - frac) + src_32khz[next * 2] * frac;
+        let r = src_32khz[idx * 2 + 1] * (1.0 - frac) + src_32khz[next * 2 + 1] * frac;
+        out.push(l);
+        out.push(r);
+    }
+    out
+}
+
+/// Start a live `cpal` stereo output stream draining `ring`. Returns `(stream, sample_rate)`.
+fn start_cpal_audio(ring: Arc<SpscRingBuffer>) -> Option<(cpal::Stream, u32)> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+    let host = cpal::default_host();
+    let device = host.default_output_device()?;
+    let supported = device.default_output_config().ok()?;
+    let sample_rate = supported.sample_rate().0;
+    let channels = supported.channels() as usize;
+    let config: cpal::StreamConfig = supported.clone().into();
+
+    let err_fn = |err| eprintln!("cpal audio stream error: {err}");
+
+    let stream = match supported.sample_format() {
+        cpal::SampleFormat::F32 => {
+            let rb = ring.clone();
+            device
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [f32], _| {
+                        let frames = data.len() / channels.max(1);
+                        let mut tmp = vec![0.0f32; frames * 2];
+                        let got = rb.pop_slice(&mut tmp);
+                        for s in &mut tmp[got..] {
+                            *s = 0.0;
+                        }
+                        for f in 0..frames {
+                            let l = tmp[f * 2];
+                            let r = tmp[f * 2 + 1];
+                            for ch in 0..channels {
+                                data[f * channels + ch] = if ch == 0 { l } else { r };
+                            }
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?
+        }
+        cpal::SampleFormat::I16 => {
+            let rb = ring.clone();
+            device
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [i16], _| {
+                        let frames = data.len() / channels.max(1);
+                        let mut tmp = vec![0.0f32; frames * 2];
+                        let got = rb.pop_slice(&mut tmp);
+                        for s in &mut tmp[got..] {
+                            *s = 0.0;
+                        }
+                        for f in 0..frames {
+                            let l = (tmp[f * 2].clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                            let r = (tmp[f * 2 + 1].clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                            for ch in 0..channels {
+                                data[f * channels + ch] = if ch == 0 { l } else { r };
+                            }
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?
+        }
+        cpal::SampleFormat::U16 => {
+            let rb = ring.clone();
+            device
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [u16], _| {
+                        let frames = data.len() / channels.max(1);
+                        let mut tmp = vec![0.0f32; frames * 2];
+                        let got = rb.pop_slice(&mut tmp);
+                        for s in &mut tmp[got..] {
+                            *s = 0.0;
+                        }
+                        for f in 0..frames {
+                            let l = ((tmp[f * 2].clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                            let r = ((tmp[f * 2 + 1].clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                            for ch in 0..channels {
+                                data[f * channels + ch] = if ch == 0 { l } else { r };
+                            }
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?
+        }
+        _ => return None,
+    };
+
+    stream.play().ok()?;
+    Some((stream, sample_rate))
+}
+
+fn combine_joypads(a: Joypad, b: Joypad) -> Joypad {
+    Joypad {
+        up: a.up || b.up,
+        down: a.down || b.down,
+        left: a.left || b.left,
+        right: a.right || b.right,
+        a: a.a || b.a,
+        b: a.b || b.b,
+        x: a.x || b.x,
+        y: a.y || b.y,
+        l: a.l || b.l,
+        r: a.r || b.r,
+        start: a.start || b.start,
+        select: a.select || b.select,
+    }
+}
+
 /// Interactive desktop loop (`winit` + `wgpu` + `cpal` + `gilrs` + `egui`).
 fn run_windowed(engine: Ff6Engine, overlay: DevOverlayState) -> Result<(), String> {
     use winit::application::ApplicationHandler;
-    use winit::event::{ElementState, KeyEvent, WindowEvent};
+    use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
     use winit::keyboard::{KeyCode, PhysicalKey};
     use winit::window::{Window, WindowId};
 
-    // Initialize optional cpal audio host & gilrs gamepad reader cleanly
-    let _audio_host = cpal::default_host();
+    let audio_ring = SpscRingBuffer::new(32768);
+    let audio_stream = start_cpal_audio(audio_ring.clone());
+    let audio_sample_rate = audio_stream.as_ref().map(|(_, sr)| *sr).unwrap_or(48_000);
     let gilrs = gilrs::Gilrs::new().ok();
 
     struct App {
         engine: Ff6Engine,
         overlay: DevOverlayState,
-        joy: Joypad,
+        key_joy: Joypad,
+        pad_joy: Joypad,
         egui_ctx: egui::Context,
+        egui_events: Vec<egui::Event>,
+        cursor_pos: egui::Pos2,
+        pixels_per_point: f32,
         window: Option<Arc<Window>>,
-        _instance: wgpu::Instance,
+        renderer: Option<WgpuRenderer>,
         gilrs: Option<gilrs::Gilrs>,
+        audio_ring: Arc<SpscRingBuffer>,
+        audio_sample_rate: u32,
+        _audio_stream: Option<(cpal::Stream, u32)>,
+        last_tick: Instant,
+        accum: Duration,
+    }
+
+    impl App {
+        fn poll_gamepad(&mut self) {
+            let Some(g) = &mut self.gilrs else {
+                return;
+            };
+            while let Some(ev) = g.next_event() {
+                match ev.event {
+                    gilrs::EventType::ButtonPressed(btn, _) => {
+                        Self::set_pad_button(&mut self.pad_joy, btn, true);
+                    }
+                    gilrs::EventType::ButtonReleased(btn, _) => {
+                        Self::set_pad_button(&mut self.pad_joy, btn, false);
+                    }
+                    gilrs::EventType::AxisChanged(axis, val, _) => match axis {
+                        gilrs::Axis::LeftStickX => {
+                            self.pad_joy.left = val < -0.35;
+                            self.pad_joy.right = val > 0.35;
+                        }
+                        gilrs::Axis::LeftStickY => {
+                            self.pad_joy.up = val > 0.35;
+                            self.pad_joy.down = val < -0.35;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+
+        fn set_pad_button(pad: &mut Joypad, btn: gilrs::Button, pressed: bool) {
+            match btn {
+                gilrs::Button::DPadUp => pad.up = pressed,
+                gilrs::Button::DPadDown => pad.down = pressed,
+                gilrs::Button::DPadLeft => pad.left = pressed,
+                gilrs::Button::DPadRight => pad.right = pressed,
+                gilrs::Button::South => pad.a = pressed,
+                gilrs::Button::East => pad.b = pressed,
+                gilrs::Button::North => pad.x = pressed,
+                gilrs::Button::West => pad.y = pressed,
+                gilrs::Button::LeftTrigger => pad.l = pressed,
+                gilrs::Button::RightTrigger => pad.r = pressed,
+                gilrs::Button::Start => pad.start = pressed,
+                gilrs::Button::Select => pad.select = pressed,
+                _ => {}
+            }
+        }
+
+        fn pump_audio_frame(&mut self) {
+            let Some(apu) = &mut self.engine.apu else {
+                return;
+            };
+            // Render 1/60s at native 32 kHz (534 stereo frames) and resample to device rate
+            let mut raw = [0.0f32; 534 * 2];
+            apu.render_f32(&mut raw);
+            let resampled = resample_stereo_32khz(&raw, self.audio_sample_rate);
+            let _ = self.audio_ring.push_slice(&resampled);
+        }
     }
 
     impl ApplicationHandler for App {
@@ -275,7 +488,13 @@ fn run_windowed(engine: Ff6Engine, overlay: DevOverlayState) -> Result<(), Strin
                         (SCREEN_HEIGHT * 3) as f64,
                     ));
                 if let Ok(win) = event_loop.create_window(attrs) {
-                    self.window = Some(Arc::new(win));
+                    let win = Arc::new(win);
+                    self.pixels_per_point = win.scale_factor() as f32;
+                    match WgpuRenderer::new(win.clone()) {
+                        Ok(r) => self.renderer = Some(r),
+                        Err(e) => eprintln!("wgpu renderer init failed: {e}"),
+                    }
+                    self.window = Some(win);
                 }
             }
         }
@@ -283,6 +502,37 @@ fn run_windowed(engine: Ff6Engine, overlay: DevOverlayState) -> Result<(), Strin
         fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
             match event {
                 WindowEvent::CloseRequested => event_loop.exit(),
+                WindowEvent::Resized(new_size) => {
+                    if let Some(r) = &mut self.renderer {
+                        r.resize(new_size.width, new_size.height);
+                    }
+                }
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    self.pixels_per_point = scale_factor as f32;
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.cursor_pos = egui::pos2(
+                        position.x as f32 / self.pixels_per_point,
+                        position.y as f32 / self.pixels_per_point,
+                    );
+                    self.egui_events.push(egui::Event::PointerMoved(self.cursor_pos));
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    let egui_btn = match button {
+                        MouseButton::Left => Some(egui::PointerButton::Primary),
+                        MouseButton::Right => Some(egui::PointerButton::Secondary),
+                        MouseButton::Middle => Some(egui::PointerButton::Middle),
+                        _ => None,
+                    };
+                    if let Some(btn) = egui_btn {
+                        self.egui_events.push(egui::Event::PointerButton {
+                            pos: self.cursor_pos,
+                            button: btn,
+                            pressed: state == ElementState::Pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                }
                 WindowEvent::KeyboardInput {
                     event:
                         KeyEvent {
@@ -294,17 +544,18 @@ fn run_windowed(engine: Ff6Engine, overlay: DevOverlayState) -> Result<(), Strin
                 } => {
                     let pressed = state == ElementState::Pressed;
                     match code {
-                        KeyCode::ArrowUp => self.joy.up = pressed,
-                        KeyCode::ArrowDown => self.joy.down = pressed,
-                        KeyCode::ArrowLeft => self.joy.left = pressed,
-                        KeyCode::ArrowRight => self.joy.right = pressed,
-                        KeyCode::KeyZ | KeyCode::Enter => self.joy.a = pressed,
-                        KeyCode::KeyX | KeyCode::Backspace => self.joy.b = pressed,
-                        KeyCode::KeyA => self.joy.x = pressed,
-                        KeyCode::KeyS => self.joy.y = pressed,
-                        KeyCode::KeyQ => self.joy.l = pressed,
-                        KeyCode::KeyW => self.joy.r = pressed,
-                        KeyCode::Space => self.joy.start = pressed,
+                        KeyCode::ArrowUp => self.key_joy.up = pressed,
+                        KeyCode::ArrowDown => self.key_joy.down = pressed,
+                        KeyCode::ArrowLeft => self.key_joy.left = pressed,
+                        KeyCode::ArrowRight => self.key_joy.right = pressed,
+                        KeyCode::KeyZ | KeyCode::Enter => self.key_joy.a = pressed,
+                        KeyCode::KeyX | KeyCode::Backspace => self.key_joy.b = pressed,
+                        KeyCode::KeyA => self.key_joy.x = pressed,
+                        KeyCode::KeyS => self.key_joy.y = pressed,
+                        KeyCode::KeyQ => self.key_joy.l = pressed,
+                        KeyCode::KeyW => self.key_joy.r = pressed,
+                        KeyCode::Space => self.key_joy.start = pressed,
+                        KeyCode::ShiftRight => self.key_joy.select = pressed,
                         KeyCode::F1 if pressed => self.overlay.quicksave(&self.engine),
                         KeyCode::F2 if pressed => self.overlay.quickload(&mut self.engine),
                         KeyCode::F5 if pressed => self.overlay.hot_reload_mods(),
@@ -318,16 +569,69 @@ fn run_windowed(engine: Ff6Engine, overlay: DevOverlayState) -> Result<(), Strin
                     }
                 }
                 WindowEvent::RedrawRequested => {
-                    if let Some(g) = &mut self.gilrs {
-                        while let Some(_ev) = g.next_event() {}
+                    self.poll_gamepad();
+                    let now = Instant::now();
+                    let dt = now.saturating_duration_since(self.last_tick);
+                    self.last_tick = now;
+                    self.accum = (self.accum + dt).min(Duration::from_millis(100));
+                    let frame_dur = Duration::from_nanos(1_000_000_000 / 60);
+
+                    let joy = combine_joypads(self.key_joy, self.pad_joy);
+                    if self.overlay.paused {
+                        self.accum = Duration::ZERO;
+                        if self.overlay.step_once {
+                            self.engine.tick(joy);
+                            self.pump_audio_frame();
+                            self.overlay.step_once = false;
+                        }
+                    } else {
+                        while self.accum >= frame_dur {
+                            self.accum -= frame_dur;
+                            self.engine.tick(joy);
+                            self.pump_audio_frame();
+                        }
                     }
-                    if !self.overlay.paused || self.overlay.step_once {
-                        self.engine.tick(self.joy);
-                        self.overlay.step_once = false;
-                    }
-                    let _ = self.egui_ctx.run(egui::RawInput::default(), |ctx| {
+
+                    let (win_w, win_h) = self
+                        .window
+                        .as_ref()
+                        .map(|w| {
+                            let s = w.inner_size();
+                            (s.width.max(1), s.height.max(1))
+                        })
+                        .unwrap_or((SCREEN_WIDTH as u32 * 3, SCREEN_HEIGHT as u32 * 3));
+                    let raw_input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(
+                                win_w as f32 / self.pixels_per_point,
+                                win_h as f32 / self.pixels_per_point,
+                            ),
+                        )),
+                        events: std::mem::take(&mut self.egui_events),
+                        ..Default::default()
+                    };
+                    let full_output = self.egui_ctx.run(raw_input, |ctx| {
                         self.overlay.draw_egui(ctx, &mut self.engine);
                     });
+                    let primitives = self
+                        .egui_ctx
+                        .tessellate(full_output.shapes, self.pixels_per_point);
+
+                    if let Some(r) = &mut self.renderer {
+                        match r.render(
+                            self.engine.framebuffer(),
+                            &primitives,
+                            &full_output.textures_delta,
+                            self.pixels_per_point,
+                        ) {
+                            Ok(()) => {}
+                            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                                r.resize(win_w, win_h);
+                            }
+                            Err(e) => eprintln!("wgpu render error: {e}"),
+                        }
+                    }
                     if let Some(win) = &self.window {
                         win.request_redraw();
                     }
@@ -342,11 +646,20 @@ fn run_windowed(engine: Ff6Engine, overlay: DevOverlayState) -> Result<(), Strin
     let mut app = App {
         engine,
         overlay,
-        joy: Joypad::default(),
+        key_joy: Joypad::default(),
+        pad_joy: Joypad::default(),
         egui_ctx: egui::Context::default(),
+        egui_events: Vec::new(),
+        cursor_pos: egui::Pos2::ZERO,
+        pixels_per_point: 1.0,
         window: None,
-        _instance: wgpu::Instance::default(),
+        renderer: None,
         gilrs,
+        audio_ring,
+        audio_sample_rate,
+        _audio_stream: audio_stream,
+        last_tick: Instant::now(),
+        accum: Duration::ZERO,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }

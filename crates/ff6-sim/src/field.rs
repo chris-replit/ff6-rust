@@ -12,8 +12,8 @@ use ff6_rom::{
         text::{small_font_tile_index, SMALL_FONT_EN_GFX_ADDR},
     },
     field::{
-        decode_map_event_triggers, DecodedMapAssets, MapEventTrigger, MapParallax, MapProp,
-        OpeningMarchAssets, WorldMapRomData,
+        decode_map_event_triggers, read_map_sprite_gfx, DecodedMapAssets, MapEventTrigger,
+        MapParallax, MapProp, OpeningMarchAssets, WorldMapRomData,
     },
     Rom,
 };
@@ -370,6 +370,14 @@ impl FieldState {
             }
             // Upload exact Magitek Armor 4bpp OBJ tiles ($7F/0000 -> VRAM $6400, `LoadOpeningGfx`)
             ppu.upload_vram_bytes(0x6400, &assets.armor_obj_gfx);
+            // Upload exact Mode 1 Narshe sky/mountain/town CHR & tilemaps (`LoadOpeningGfx`, `cutscene_main.asm:1558-1588`)
+            ppu.upload_vram_bytes(0x4000, &assets.sky_chr_4bpp);
+            for (i, &w) in assets.sky_map_bg1.iter().enumerate().take(1024) {
+                ppu.vram[0x7C00 + i] = w;
+            }
+            for (i, &w) in assets.sky_map_bg2.iter().enumerate().take(1024) {
+                ppu.vram[0x7000 + i] = w;
+            }
         }
     }
 
@@ -467,10 +475,20 @@ impl FieldState {
             ppu.upload_vram_bytes(VRAM_BG3_CHR, font_bytes);
         }
 
-        // 7. Upload REAL ROM `vehicle.4bpp` (`$D8/3000`, Magitek Armor!) to VRAM_OBJ_CHR
+        // 7. Upload REAL ROM `vehicle.4bpp` (`$D8/3000`, Magitek Armor!) to VRAM_OBJ_CHR tiles 0..64,
+        //    and REAL ROM `MapSpriteGfx` (`$C0/D0F2` + `$C0/D23C`, character/NPC sprites) to tiles 64..256!
         if let Ok(veh_bytes) = read_vehicle_gfx(rom) {
-            let len = veh_bytes.len().min(0x2000);
+            let len = veh_bytes.len().min(0x0800); // 64 tiles = 0x0800 bytes
             ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh_bytes[..len]);
+        }
+        // Preload real ROM field character sprite sheets (Terra=0, Locke=1, Cyan=2, Shadow=3, Edgar=4, Sabin=5,
+        // Celes=6, Strago=7, Relm=8, Setzer=9, Mog=10, Gau=11, Gogo=12, Umaro=13, Vicks=14, Wedge=15, Guards=16..23)
+        // Each slot gets 8 tiles (256 bytes = 128 VRAM words) starting at VRAM_OBJ_CHR + 0x0400 (tile 64)
+        for char_idx in 0..24u8 {
+            if let Ok(tiles) = read_map_sprite_gfx(rom, char_idx, 8) {
+                let word_addr = VRAM_OBJ_CHR + 0x0400 + (char_idx as u16) * 128;
+                ppu.upload_vram_bytes(word_addr, &tiles);
+            }
         }
     }
 
@@ -682,16 +700,21 @@ impl FieldState {
         ppu.mosaic = MosaicState::from_reg(self.mosaic_reg);
         ppu.color_math = ColorMathState::default();
 
-        // Populate OAM sprites
+        // Populate OAM sprites using real ROM `MapSpriteGfx` tiles (tiles 64..256) or `vehicle.4bpp` (tiles 0..64)
         let mut oam_idx = 0usize;
         for actor in actors.iter().filter(|a| a.visible).take(32) {
             let sx = (actor.x - self.camera_x).round() as i16;
             let sy = (actor.y - self.camera_y).round() as i16;
             if sx > -16 && sx < SCREEN_WIDTH as i16 + 16 && sy > -16 && sy < SCREEN_HEIGHT as i16 + 16 {
+                let tile = if (actor.sprite_id as usize) < 24 {
+                    64 + (actor.sprite_id as u16) * 8
+                } else {
+                    (actor.id as u16) % 16
+                };
                 ppu.oam[oam_idx] = OamEntry {
                     x: sx,
                     y: sy,
-                    tile: (actor.id as u16) % 16,
+                    tile,
                     palette: actor.palette & 7,
                     priority: 2,
                     hflip: actor.facing == 3,
@@ -708,7 +731,7 @@ impl FieldState {
             ppu.oam[0] = OamEntry {
                 x: sx.clamp(0, 240),
                 y: sy.clamp(0, 208),
-                tile: 0,
+                tile: 64, // Terra's real ROM MapSpriteGfx[0]
                 palette: 0,
                 priority: 2,
                 hflip: self.party_facing == 3,
@@ -772,7 +795,19 @@ impl FieldState {
                 vofs,
                 sel: 0,
             };
-            // Exact `InitOpeningHDMA` (`OpeningColorMathHDMATbl` + `OpeningFixedColorHDMATbl` $7E/5C23)
+            // Exact `InitOpeningHDMA` (`OpeningBGModeHDMATbl`: scanlines 0..horizon_y = Mode 1 Narshe sky/mountains,
+            // scanlines horizon_y..224 = Mode 7 snowfield + `OpeningFixedColorHDMATbl` $7E/5C23 fog!)
+            ppu.bg_mode = 1;
+            ppu.bg3_top_priority = true;
+            ppu.tm = LAYER_BG1 | LAYER_BG2 | LAYER_OBJ;
+            ppu.bg[0].map_base = 0x7C00;
+            ppu.bg[0].chr_base = 0x4000;
+            ppu.bg[0].hofs = 0;
+            ppu.bg[0].vofs = 0;
+            ppu.bg[1].map_base = 0x7000;
+            ppu.bg[1].chr_base = 0x4000;
+            ppu.bg[1].hofs = 0;
+            ppu.bg[1].vofs = 0;
             ppu.color_math.add_subscreen = false;
             ppu.color_math.subtract = true;
             ppu.color_math.half = false;
@@ -780,7 +815,8 @@ impl FieldState {
             for y in 0..SCREEN_HEIGHT {
                 if y < horizon_y {
                     ppu.hdma[y] = ScanlineHdma {
-                        brightness: Some(0),
+                        bg_mode: Some(1),
+                        fixed_color: Some((0, 0, 0)),
                         ..Default::default()
                     };
                 } else {
@@ -788,6 +824,7 @@ impl FieldState {
                     let scale = (16384 / dy).clamp(96, 1536) as i16;
                     let fog = self.mode7_march.fixed_color_fog.get(y).copied().unwrap_or(0);
                     ppu.hdma[y] = ScanlineHdma {
+                        bg_mode: Some(7),
                         mode7: Some(Mode7State {
                             a: scale,
                             b: 0,

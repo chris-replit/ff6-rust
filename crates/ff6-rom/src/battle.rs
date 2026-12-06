@@ -796,3 +796,94 @@ pub fn decode_attack_anim_script(rom: &Rom, script_id: usize) -> Result<Vec<Anim
 
     Ok(out)
 }
+
+pub const MONSTER_NAME_ADDR: u32 = 0xCF_C050;
+pub const MONSTER_NAME_LEN: usize = 10;
+pub const MONSTER_GFX_PROP_ADDR: u32 = 0xD2_7000;
+pub const MONSTER_PAL_ADDR: u32 = 0xD2_7820;
+pub const MONSTER_STENCIL_SMALL_ADDR: u32 = 0xD2_A824;
+pub const MONSTER_STENCIL_LARGE_ADDR: u32 = 0xD2_AC24;
+pub const MONSTER_GFX_BASE_ADDR: u32 = 0xE9_7000;
+
+/// Decode a monster's real English name from `MonsterName` (`$CF/C050`, 10 bytes per entry).
+pub fn decode_monster_name(rom: &Rom, monster_id: usize) -> Result<String> {
+    let raw = rom.hirom_slice(
+        MONSTER_NAME_ADDR + (monster_id * MONSTER_NAME_LEN) as u32,
+        MONSTER_NAME_LEN,
+    )?;
+    Ok(crate::codec::text::decode_fixed_text_en(raw))
+}
+
+/// Decoded ROM monster battle graphics (`MonsterGfxProp` + `MonsterGfx` + `MonsterPal` + `MonsterStencil`).
+#[derive(Debug, Clone)]
+pub struct MonsterGfxData {
+    pub is_large: bool,
+    pub is_3bpp: bool,
+    pub grid_dim: usize, // 8 (64x64) or 16 (128x128)
+    pub palette: [u16; 16],
+    /// Stencil-active tiles in `(grid_x, grid_y, snes_4bpp_32_bytes)` order.
+    pub tiles: Vec<(u8, u8, [u8; 32])>,
+}
+
+/// Decode a monster's real ROM battle sprite tiles and 16-color BGR555 palette.
+pub fn decode_monster_gfx(rom: &Rom, monster_id: usize) -> Result<MonsterGfxData> {
+    let p = rom.hirom_slice(MONSTER_GFX_PROP_ADDR + (monster_id * 5) as u32, 5)?;
+    let gfx_word = u16::from_le_bytes([p[0], p[1]]);
+    let pal_word = u16::from_be_bytes([p[2], p[3]]); // `.dbyt` big-endian in ff6disasm
+    let stencil_id = p[4] as usize;
+
+    let is_3bpp = (gfx_word & 0x8000) != 0;
+    let gfx_offset = ((gfx_word & 0x7FFF) as u32) << 3;
+    let is_large = (pal_word & 0x8000) != 0;
+    let pal_offset = ((pal_word & 0x03FF) as u32) << 4;
+
+    let mut palette = [0u16; 16];
+    let pal_bytes = rom.hirom_slice(MONSTER_PAL_ADDR + pal_offset, 32)?;
+    for i in 0..16 {
+        palette[i] = u16::from_le_bytes([pal_bytes[i * 2], pal_bytes[i * 2 + 1]]) & 0x7FFF;
+    }
+    palette[0] = 0; // Color 0 is transparent
+
+    let (grid_dim, stencil_bytes) = if is_large {
+        (16usize, rom.hirom_slice(MONSTER_STENCIL_LARGE_ADDR + (stencil_id * 32) as u32, 32)?)
+    } else {
+        (8usize, rom.hirom_slice(MONSTER_STENCIL_SMALL_ADDR + (stencil_id * 8) as u32, 8)?)
+    };
+
+    let bytes_per_tile = if is_3bpp { 24usize } else { 32usize };
+    let mut cursor = MONSTER_GFX_BASE_ADDR + gfx_offset;
+    let mut tiles = Vec::new();
+
+    for ty in 0..grid_dim {
+        for tx in 0..grid_dim {
+            let bit_index = ty * grid_dim + tx;
+            let byte = stencil_bytes[bit_index / 8];
+            let bit = 7 - (bit_index & 7);
+            if ((byte >> bit) & 1) == 0 {
+                continue;
+            }
+            let raw = rom.hirom_slice(cursor, bytes_per_tile)?;
+            cursor += bytes_per_tile as u32;
+            let mut tile_4bpp = [0u8; 32];
+            if is_3bpp {
+                // Convert SNES 3bpp (16 bytes planes 0/1 + 8 bytes plane 2) to SNES 4bpp (plane 3 = 0)
+                tile_4bpp[0..16].copy_from_slice(&raw[0..16]);
+                for row in 0..8 {
+                    tile_4bpp[16 + row * 2] = raw[16 + row];
+                    tile_4bpp[16 + row * 2 + 1] = 0;
+                }
+            } else {
+                tile_4bpp.copy_from_slice(raw);
+            }
+            tiles.push((tx as u8, ty as u8, tile_4bpp));
+        }
+    }
+
+    Ok(MonsterGfxData {
+        is_large,
+        is_3bpp,
+        grid_dim,
+        palette,
+        tiles,
+    })
+}

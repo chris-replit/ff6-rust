@@ -127,4 +127,5 @@ pub struct ScanlineHdma {
     pub mode7: Option<Mode7State>,
     pub window_clip: Option<(u8, u8)>, // optional (left, right) inclusive clip
     pub cgram_write: Option<(u8, u16)>, // HDMA $2121/$2122 per-scanline CGRAM override (index, bgr555)
+    pub bg_mode: Option<u8>,            // HDMA $2105 BGMODE mid-frame switch (e.g. Mode 1 sky -> Mode 7 snow)
 }

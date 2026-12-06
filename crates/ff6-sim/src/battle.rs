@@ -1,14 +1,17 @@
 //! Bank `$C2` Battle Engine: real ROM `BattleFormation`, `MonsterProp` (`init_status`),
-//! `AttackProp`, `MonsterAiScript`, `BattleEventVm`, ROM `AttackAnimProp` VM, ATB loop,
-//! swappable `CombatRuleset`, and `SPpu` battle rendering.
+//! `MonsterName`, `MonsterGfx`/`MonsterStencil`/`MonsterPal`, `AttackProp`, `MonsterAiScript`,
+//! `BattleEventVm`, ROM `AttackAnimProp` VM, ATB loop, full Command/Magic/Item/Target submenus,
+//! swappable `CombatRuleset`, and `SPpu` BG1+BG2+BG3+OBJ battle rendering.
 
-use ff6_ppu::{OamEntry, SPpu, LAYER_BG1, LAYER_BG3, LAYER_OBJ};
+use ff6_ppu::{OamEntry, SPpu, LAYER_BG1, LAYER_BG2, LAYER_BG3, LAYER_OBJ};
 use ff6_rom::{
     battle::{
-        decode_attack_anim_script, decode_battle_event_script, decode_monster_ai, AnimInstruction,
-        AttackAnimProp, AttackProp, BattleFormation, MonsterAiOp, MonsterProp,
+        decode_attack_anim_script, decode_battle_event_script, decode_monster_ai,
+        decode_monster_gfx, decode_monster_name, read_natural_magic, AnimInstruction,
+        AttackAnimProp, AttackProp, BattleFormation, ItemProp, MonsterAiOp, MonsterProp,
     },
-    field::BattleBgAssets,
+    codec::gfx::read_vehicle_gfx,
+    field::{decode_map_sprite_palettes, read_map_sprite_gfx, BattleBgAssets},
     Rom,
 };
 use serde::{Deserialize, Serialize};
@@ -19,13 +22,46 @@ use crate::{
     rules::{AttackContext, CombatRuleset, CombatantStats, DamageOutcome},
 };
 
+const VRAM_BATTLE_OBJ_CHR: u16 = 0x0000; // Party battle sprites (OBJ, 0x0000..0x1000 = 256 tiles)
+const VRAM_BATTLE_BG1_CHR: u16 = 0x1000; // Exact LoadBattleBG layout: gfx_0=$1000, gfx_1=$1800, gfx_2=$4800
+const VRAM_BATTLE_BG2_CHR: u16 = 0x3400; // Enemy monster 4bpp tiles (0x3400..0x4800 = 320 tiles; preserves VRAM_BG3_CHR 0x3000 & gfx_2 0x4800)
+const VRAM_BATTLE_BG3_CHR: u16 = 0x5800; // 2bpp opaque battle font
+const VRAM_BATTLE_BG2_MAP: u16 = 0x6400; // Enemy monster BG2 tilemap
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BattleAction {
+    Attack(u8),
+    Item(u8),
+    Defend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BattleUiPhase {
+    Command,
+    MagicSelect,
+    ItemSelect,
+    TargetSelect {
+        action: BattleAction,
+        target_party: bool,
+    },
+}
+
+impl Default for BattleUiPhase {
+    fn default() -> Self {
+        Self::Command
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BattleUnit {
     pub slot: usize,
     pub stats: CombatantStats,
     pub atb: u32,
     pub alive: bool,
+    pub defending: bool,
     pub monster_id: Option<u16>,
+    pub exp_reward: u16,
+    pub gil_reward: u16,
     pub ai_script: Vec<MonsterAiOp>,
     pub ai_pc: usize,
     pub x: i16,
@@ -304,7 +340,9 @@ pub struct BattleState {
     pub party: Vec<BattleUnit>,
     pub enemies: Vec<BattleUnit>,
     pub active_actor_slot: Option<usize>,
+    pub ui_phase: BattleUiPhase,
     pub cursor_cmd: usize,
+    pub cursor_sub: usize,
     pub cursor_target: usize,
     pub battle_speed: u8,
     pub rng_state: u32,
@@ -315,6 +353,8 @@ pub struct BattleState {
     pub last_sfx: Option<u8>,
     pub exp_earned: u32,
     pub gil_earned: u32,
+    #[serde(skip)]
+    pub enemy_bg2_tiles: Vec<Vec<(usize, u16)>>,
 }
 
 impl Default for BattleState {
@@ -325,7 +365,9 @@ impl Default for BattleState {
             party: Vec::new(),
             enemies: Vec::new(),
             active_actor_slot: None,
+            ui_phase: BattleUiPhase::Command,
             cursor_cmd: 0,
+            cursor_sub: 0,
             cursor_target: 0,
             battle_speed: 3,
             rng_state: 0xDEAD_BEEF,
@@ -336,13 +378,14 @@ impl Default for BattleState {
             last_sfx: None,
             exp_earned: 0,
             gil_earned: 0,
+            enemy_bg2_tiles: Vec::new(),
         }
     }
 }
 
 impl BattleState {
     /// Start a real ROM battle formation (`formation_id` in `0..576`), decoding real `MonsterProp`
-    /// (including `init_status`!) and `MonsterAiScript` directly from `vanilla/ff3.sfc`.
+    /// (including `init_status`!), `MonsterName`, and `MonsterAiScript` directly from `vanilla/ff3.sfc`.
     pub fn start_formation(
         &mut self,
         rom: &Rom,
@@ -354,7 +397,9 @@ impl BattleState {
         self.formation_id = formation_id;
         self.outcome = BattleOutcome::Ongoing;
         self.active_actor_slot = None;
+        self.ui_phase = BattleUiPhase::Command;
         self.cursor_cmd = 0;
+        self.cursor_sub = 0;
         self.cursor_target = 0;
         self.combat_log.clear();
         self.exp_earned = 0;
@@ -368,9 +413,12 @@ impl BattleState {
             .map(|(i, stats)| BattleUnit {
                 slot: i,
                 alive: stats.hp > 0,
+                defending: false,
                 stats,
                 atb: (i as u32) * 12000 + 20000,
                 monster_id: None,
+                exp_reward: 0,
+                gil_reward: 0,
                 ai_script: Vec::new(),
                 ai_pc: 0,
                 x: 184 + (i as i16) * 8,
@@ -390,14 +438,26 @@ impl BattleState {
                     let ai_ops = decode_monster_ai(rom, mid as usize)
                         .map(|s| s.main)
                         .unwrap_or_default();
-                    self.enemies.push(monster_to_unit(slot, mid, &mprop, ai_ops));
+                    let name = decode_monster_name(rom, mid as usize)
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("Enemy {mid}"));
+                    self.enemies.push(monster_to_unit(
+                        slot,
+                        mid,
+                        name,
+                        &mprop,
+                        ai_ops,
+                        form.positions[slot],
+                    ));
                 }
             }
         }
         if self.enemies.is_empty() {
             if let Ok(mprop) = MonsterProp::decode(rom, 0) {
                 let ai_ops = decode_monster_ai(rom, 0).map(|s| s.main).unwrap_or_default();
-                self.enemies.push(monster_to_unit(0, 0, &mprop, ai_ops));
+                let name = decode_monster_name(rom, 0).unwrap_or_else(|_| "Guard".to_string());
+                self.enemies.push(monster_to_unit(0, 0, name, &mprop, ai_ops, (48, 72)));
             }
         }
 
@@ -415,6 +475,7 @@ impl BattleState {
         rom: &Rom,
         input: &InputState,
         rules: &dyn CombatRuleset,
+        inventory: &mut Vec<(u8, u8)>,
     ) -> Option<u8> {
         self.last_sfx = None;
         if !self.active {
@@ -439,35 +500,251 @@ impl BattleState {
             return None;
         }
 
+        // L + R held together = Attempt Run/Escape
+        if input.held.l && input.held.r {
+            self.outcome = BattleOutcome::Escaped;
+            self.active = false;
+            self.last_sfx = Some(0x21);
+            return self.last_sfx;
+        }
+
         if let Some(slot) = self.active_actor_slot {
-            if input.just_pressed_down() {
-                self.cursor_cmd = (self.cursor_cmd + 1) % 4;
-                self.last_sfx = Some(0x20);
-            } else if input.just_pressed_up() {
-                self.cursor_cmd = (self.cursor_cmd + 3) % 4;
-                self.last_sfx = Some(0x20);
-            } else if input.just_pressed_a() {
-                let target_idx = self.enemies.iter().position(|e| e.alive).unwrap_or(0);
-                let attack_id: u8 = if self.party[slot].is_magitek {
-                    match self.cursor_cmd {
-                        0 => 0x88, // Fire Beam
-                        1 => 0x89, // Ice Beam
-                        2 => 0x8A, // Bolt Beam
-                        _ => 0x8B, // Heal Force
+            self.party[slot].defending = false;
+            match self.ui_phase {
+                BattleUiPhase::Command => {
+                    if input.just_pressed_down() {
+                        self.cursor_cmd = (self.cursor_cmd + 1) % 4;
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_up() {
+                        self.cursor_cmd = (self.cursor_cmd + 3) % 4;
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_a() {
+                        self.last_sfx = Some(0x20);
+                        if self.party[slot].is_magitek {
+                            let (atk_id, heal) = match self.cursor_cmd {
+                                0 => (0x88u8, false), // Fire Beam
+                                1 => (0x89u8, false), // Ice Beam
+                                2 => (0x8Au8, false), // Bolt Beam
+                                _ => (0x8Bu8, true),  // Heal Force (targets party by default!)
+                            };
+                            self.cursor_target = if heal {
+                                slot
+                            } else {
+                                self.enemies.iter().position(|e| e.alive).unwrap_or(0)
+                            };
+                            self.ui_phase = BattleUiPhase::TargetSelect {
+                                action: BattleAction::Attack(atk_id),
+                                target_party: heal,
+                            };
+                        } else {
+                            match self.cursor_cmd {
+                                0 => {
+                                    // Fight -> Target enemy
+                                    self.cursor_target =
+                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                                    self.ui_phase = BattleUiPhase::TargetSelect {
+                                        action: BattleAction::Attack(0xEF),
+                                        target_party: false,
+                                    };
+                                }
+                                1 => {
+                                    // Magic submenu
+                                    self.cursor_sub = 0;
+                                    self.ui_phase = BattleUiPhase::MagicSelect;
+                                }
+                                2 => {
+                                    // Item submenu
+                                    self.cursor_sub = 0;
+                                    self.ui_phase = BattleUiPhase::ItemSelect;
+                                }
+                                _ => {
+                                    // Defend: immediate turn end, halves incoming physical damage
+                                    self.party[slot].defending = true;
+                                    self.party[slot].atb = 0;
+                                    self.active_actor_slot = None;
+                                    self.ui_phase = BattleUiPhase::Command;
+                                    self.event_vm.turn_counter += 1;
+                                    self.combat_log
+                                        .push(format!("{} defends", self.party[slot].stats.name));
+                                }
+                            }
+                        }
                     }
-                } else {
-                    match self.cursor_cmd {
-                        0 => 0xEF, // Fight
-                        1 => 0x00, // Fire
-                        2 => 0x01, // Ice
-                        _ => 0x02, // Bolt
+                }
+                BattleUiPhase::MagicSelect => {
+                    let spells: Vec<(u8, u8)> = read_natural_magic(rom)
+                        .map(|(terra, _)| terra.to_vec())
+                        .unwrap_or_default();
+                    let n = spells.len().max(1);
+                    if input.just_pressed_b() {
+                        self.ui_phase = BattleUiPhase::Command;
+                        self.last_sfx = Some(0x21);
+                    } else if input.just_pressed_down() {
+                        self.cursor_sub = (self.cursor_sub + 1) % n;
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_up() {
+                        self.cursor_sub = (self.cursor_sub + n - 1) % n;
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_a() {
+                        if let Some(&(spell_id, _)) = spells.get(self.cursor_sub) {
+                            let mp_cost = AttackProp::decode(rom, spell_id as usize)
+                                .map(|a| a.mp_cost as i32)
+                                .unwrap_or(0);
+                            if self.party[slot].stats.mp >= mp_cost {
+                                let is_heal = matches!(spell_id, 0x2D | 0x2E | 0x2F | 0x30 | 0x31);
+                                self.cursor_target = if is_heal {
+                                    slot
+                                } else {
+                                    self.enemies.iter().position(|e| e.alive).unwrap_or(0)
+                                };
+                                self.ui_phase = BattleUiPhase::TargetSelect {
+                                    action: BattleAction::Attack(spell_id),
+                                    target_party: is_heal,
+                                };
+                                self.last_sfx = Some(0x20);
+                            } else {
+                                self.last_sfx = Some(0x22); // buzz: insufficient MP
+                            }
+                        }
                     }
-                };
-                self.execute_attack(rom, true, slot, target_idx, attack_id, rules);
-                self.party[slot].atb = 0;
-                self.active_actor_slot = None;
-                self.event_vm.turn_counter += 1;
-                return self.last_sfx;
+                }
+                BattleUiPhase::ItemSelect => {
+                    let n = inventory.len().max(1);
+                    if input.just_pressed_b() {
+                        self.ui_phase = BattleUiPhase::Command;
+                        self.last_sfx = Some(0x21);
+                    } else if input.just_pressed_down() && !inventory.is_empty() {
+                        self.cursor_sub = (self.cursor_sub + 1) % n;
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_up() && !inventory.is_empty() {
+                        self.cursor_sub = (self.cursor_sub + n - 1) % n;
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_a() {
+                        if let Some(&(item_id, qty)) = inventory.get(self.cursor_sub) {
+                            if qty > 0 {
+                                self.cursor_target = slot;
+                                self.ui_phase = BattleUiPhase::TargetSelect {
+                                    action: BattleAction::Item(item_id),
+                                    target_party: true,
+                                };
+                                self.last_sfx = Some(0x20);
+                            }
+                        }
+                    }
+                }
+                BattleUiPhase::TargetSelect {
+                    action,
+                    mut target_party,
+                } => {
+                    if input.just_pressed_b() {
+                        self.ui_phase = BattleUiPhase::Command;
+                        self.last_sfx = Some(0x21);
+                    } else if input.just_pressed_left() || input.just_pressed_right() {
+                        target_party = !target_party;
+                        self.cursor_target = if target_party {
+                            self.party.iter().position(|p| p.alive).unwrap_or(0)
+                        } else {
+                            self.enemies.iter().position(|e| e.alive).unwrap_or(0)
+                        };
+                        self.ui_phase = BattleUiPhase::TargetSelect {
+                            action,
+                            target_party,
+                        };
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_down() || input.just_pressed_up() {
+                        let step: isize = if input.just_pressed_down() { 1 } else { -1 };
+                        let len = if target_party {
+                            self.party.len()
+                        } else {
+                            self.enemies.len()
+                        };
+                        if len > 0 {
+                            for _ in 0..len {
+                                self.cursor_target = ((self.cursor_target as isize + step)
+                                    .rem_euclid(len as isize))
+                                    as usize;
+                                let is_alive = if target_party {
+                                    self.party[self.cursor_target].alive
+                                } else {
+                                    self.enemies[self.cursor_target].alive
+                                };
+                                if is_alive {
+                                    break;
+                                }
+                            }
+                        }
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_a() {
+                        match action {
+                            BattleAction::Attack(atk_id) => {
+                                // Deduct MP for magical spells
+                                if atk_id != 0xEF && !self.party[slot].is_magitek {
+                                    let mp_cost = AttackProp::decode(rom, atk_id as usize)
+                                        .map(|a| a.mp_cost as i32)
+                                        .unwrap_or(0);
+                                    self.party[slot].stats.mp =
+                                        (self.party[slot].stats.mp - mp_cost).max(0);
+                                }
+                                let target_idx = if target_party {
+                                    self.cursor_target.min(self.party.len().saturating_sub(1))
+                                } else {
+                                    if self
+                                        .enemies
+                                        .get(self.cursor_target)
+                                        .map(|e| e.alive)
+                                        .unwrap_or(false)
+                                    {
+                                        self.cursor_target
+                                    } else {
+                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0)
+                                    }
+                                };
+                                self.execute_attack_targeted(
+                                    rom,
+                                    true,
+                                    slot,
+                                    target_party,
+                                    target_idx,
+                                    atk_id,
+                                    rules,
+                                );
+                            }
+                            BattleAction::Item(item_id) => {
+                                if let Some(pos) =
+                                    inventory.iter().position(|&(id, q)| id == item_id && q > 0)
+                                {
+                                    let power = ItemProp::decode(rom, item_id as usize)
+                                        .map(|p| (p.power as i32).max(50))
+                                        .unwrap_or(50);
+                                    let t = self.cursor_target.min(self.party.len().saturating_sub(1));
+                                    if item_id == 0xEB || item_id == 0xEC {
+                                        self.party[t].stats.mp =
+                                            (self.party[t].stats.mp + power).min(self.party[t].stats.max_mp);
+                                    } else {
+                                        self.party[t].stats.hp =
+                                            (self.party[t].stats.hp + power).min(self.party[t].stats.max_hp);
+                                    }
+                                    inventory[pos].1 -= 1;
+                                    if inventory[pos].1 == 0 {
+                                        inventory.remove(pos);
+                                    }
+                                    self.last_sfx = Some(0x20);
+                                    self.combat_log.push(format!(
+                                        "{} used item #{item_id:02X} on {}",
+                                        self.party[slot].stats.name, self.party[t].stats.name
+                                    ));
+                                }
+                            }
+                            BattleAction::Defend => {
+                                self.party[slot].defending = true;
+                            }
+                        }
+                        self.party[slot].atb = 0;
+                        self.active_actor_slot = None;
+                        self.ui_phase = BattleUiPhase::Command;
+                        self.event_vm.turn_counter += 1;
+                    }
+                }
             }
             return self.last_sfx;
         }
@@ -476,11 +753,14 @@ impl BattleState {
             if !self.party[i].alive {
                 continue;
             }
-            let step = rules.atb_step(self.party[i].stats.speed, false, false, false, self.battle_speed);
+            let haste = (self.party[i].stats.status & 0x0800) != 0;
+            let slow = (self.party[i].stats.status & 0x0400) != 0;
+            let step = rules.atb_step(self.party[i].stats.speed, haste, slow, false, self.battle_speed);
             self.party[i].atb = self.party[i].atb.saturating_add(step);
             if self.party[i].atb >= 65536 && self.active_actor_slot.is_none() {
                 self.party[i].atb = 65536;
                 self.active_actor_slot = Some(i);
+                self.ui_phase = BattleUiPhase::Command;
             }
         }
 
@@ -488,7 +768,9 @@ impl BattleState {
             if !self.enemies[i].alive {
                 continue;
             }
-            let step = rules.atb_step(self.enemies[i].stats.speed, false, false, true, self.battle_speed);
+            let haste = (self.enemies[i].stats.status & 0x0800) != 0;
+            let slow = (self.enemies[i].stats.status & 0x0400) != 0;
+            let step = rules.atb_step(self.enemies[i].stats.speed, haste, slow, true, self.battle_speed);
             self.enemies[i].atb = self.enemies[i].atb.saturating_add(step);
             if self.enemies[i].atb >= 65536 {
                 self.enemies[i].atb = 0;
@@ -553,10 +835,33 @@ impl BattleState {
         attack_id: u8,
         rules: &dyn CombatRuleset,
     ) -> DamageOutcome {
+        self.execute_attack_targeted(
+            rom,
+            attacker_is_party,
+            attacker_idx,
+            !attacker_is_party,
+            target_idx,
+            attack_id,
+            rules,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_attack_targeted(
+        &mut self,
+        rom: &Rom,
+        attacker_is_party: bool,
+        attacker_idx: usize,
+        target_is_party: bool,
+        target_idx: usize,
+        attack_id: u8,
+        rules: &dyn CombatRuleset,
+    ) -> DamageOutcome {
         let atk_prop: Option<AttackProp> = AttackProp::decode(rom, attack_id as usize).ok();
         let anim_prop: Option<AttackAnimProp> = AttackAnimProp::decode(rom, attack_id as usize).ok();
 
         let is_magical = attack_id != 0xEF;
+        let is_heal = matches!(attack_id, 0x8B | 0x2D | 0x2E | 0x2F | 0x30 | 0x31);
         let ctx = AttackContext {
             attack_id,
             is_magical,
@@ -564,28 +869,44 @@ impl BattleState {
             hit_rate: atk_prop.as_ref().map(|a| a.hit_rate.max(100)).unwrap_or(100),
             element: atk_prop.as_ref().map(|a| a.element).unwrap_or(0),
             mp_cost: atk_prop.as_ref().map(|a| a.mp_cost).unwrap_or(0),
-            is_heal: attack_id == 0x8B || attack_id == 0x2D,
+            is_heal,
             ignore_defense: atk_prop.as_ref().map(|a| (a.misc_flags & 0x20) != 0).unwrap_or(false),
             is_crit: (self.next_rng_u8() & 31) == 0,
         };
 
         let rng = self.next_rng_u8();
-        let (attacker_stats, defender_stats) = if attacker_is_party {
-            (self.party[attacker_idx].stats.clone(), self.enemies[target_idx].stats.clone())
+        let attacker_stats = if attacker_is_party {
+            self.party[attacker_idx].stats.clone()
         } else {
-            (self.enemies[attacker_idx].stats.clone(), self.party[target_idx].stats.clone())
+            self.enemies[attacker_idx].stats.clone()
+        };
+        let (defender_stats, defender_defending) = if target_is_party {
+            (
+                self.party[target_idx].stats.clone(),
+                self.party[target_idx].defending,
+            )
+        } else {
+            (
+                self.enemies[target_idx].stats.clone(),
+                self.enemies[target_idx].defending,
+            )
         };
 
-        let outcome = rules.resolve_attack(&attacker_stats, &defender_stats, &ctx, rng);
+        let mut outcome = rules.resolve_attack(&attacker_stats, &defender_stats, &ctx, rng);
+        if !outcome.healed && !is_magical && defender_defending {
+            outcome.damage /= 2;
+        }
 
-        if attacker_is_party {
+        if !target_is_party {
             let def = &mut self.enemies[target_idx];
             if outcome.healed {
                 def.stats.hp = (def.stats.hp + outcome.damage).min(def.stats.max_hp);
             } else {
                 def.stats.hp = (def.stats.hp - outcome.damage).max(0);
-                if def.stats.hp == 0 {
+                if def.stats.hp == 0 && def.alive {
                     def.alive = false;
+                    self.exp_earned += def.exp_reward as u32;
+                    self.gil_earned += def.gil_reward as u32;
                 }
             }
         } else {
@@ -605,8 +926,11 @@ impl BattleState {
 
         let note = if outcome.log_note.is_empty() {
             format!(
-                "{} -> {} (atk #{attack_id:02X}): {} dmg",
-                attacker_stats.name, defender_stats.name, outcome.damage
+                "{} -> {} (atk #{attack_id:02X}): {} {}",
+                attacker_stats.name,
+                defender_stats.name,
+                outcome.damage,
+                if outcome.healed { "healed" } else { "dmg" }
             )
         } else {
             format!(
@@ -619,12 +943,18 @@ impl BattleState {
     }
 
     /// Upload real ROM `BattleBGProp` (`$E7/0000`), `BattleBGPal` (`$E7/0150`), `BattleBGGfxPtrs` (`$E7/1650`),
-    /// `BattleBGTilesPtrs` (`$E7/1848`), and `WindowPal` (`$ED/1C00`) into `SPpu` VRAM & CGRAM.
+    /// `BattleBGTilesPtrs` (`$E7/1848`), `WindowPal` (`$ED/1C00`), plus real ROM monster & party battle sprites.
     pub fn upload_battle_bg(&mut self, rom: &Rom, ppu: &mut SPpu, bg_id: u8) {
-        const VRAM_BATTLE_BG1_CHR: u16 = 0x1000;
-        const VRAM_BATTLE_BG3_CHR: u16 = 0x5800;
         if let Ok(bg) = BattleBgAssets::decode(rom, bg_id) {
-            ppu.upload_vram_bytes(VRAM_BATTLE_BG1_CHR, &bg.vram_gfx);
+            // Upload exact LoadBattleBG chunks without overwriting VRAM_BG3_CHR ($3000) or BG2 monster CHR ($3400..$4800):
+            // - gfx_0 + gfx_1: bytes 0x0000..0x3000 -> VRAM $1000..$2800
+            // - gfx_2:         bytes 0x7000..0x9000 -> VRAM $4800..$5800
+            if bg.vram_gfx.len() >= 0x3000 {
+                ppu.upload_vram_bytes(VRAM_BATTLE_BG1_CHR, &bg.vram_gfx[0x0000..0x3000]);
+            }
+            if bg.vram_gfx.len() >= 0x9000 {
+                ppu.upload_vram_bytes(0x4800, &bg.vram_gfx[0x7000..0x9000]);
+            }
             let map_base = crate::field::VRAM_BG1_MAP as usize;
             for (i, &entry) in bg.tilemap.iter().enumerate().take(1024) {
                 ppu.vram[map_base + i] = entry;
@@ -634,10 +964,6 @@ impl BattleState {
                 ppu.cgram[80 + i] = c;
             }
             ppu.cgram[0] = 0x0000;
-            // Clear stale field OAM CHR (`$6800..$7000`) before battle sprites are uploaded
-            for w in 0x6800..0x7000usize {
-                ppu.vram[w] = 0;
-            }
             // Upload small_font.en.2bpp to VRAM $5800 with background pixels mapped to color index 1
             // (the HDMA blue battle window gradient) so glyphs never punch transparent holes in the window.
             if let Ok(font_bytes) = rom.hirom_slice(ff6_rom::codec::text::SMALL_FONT_EN_GFX_ADDR, 0x0800) {
@@ -662,29 +988,118 @@ impl BattleState {
                 ppu.cgram[3] = 0x7FFF;
             }
         }
+        self.upload_battle_sprites(rom, ppu);
     }
 
-    pub fn render(&self, ppu: &mut SPpu, fb: &mut [u8]) {
-        const VRAM_BATTLE_BG1_CHR: u16 = 0x1000;
-        const VRAM_BATTLE_BG3_CHR: u16 = 0x5800;
-        const VRAM_BATTLE_OBJ_CHR: u16 = 0x6800;
+    /// Decode and upload real ROM monster sprites (`MonsterGfx` + `MonsterStencil` + `MonsterPal`) into BG2
+    /// and real ROM party battle sprites (`vehicle.4bpp` / `MapSpriteGfx` + `MapSpritePal`) into OBJ VRAM.
+    pub fn upload_battle_sprites(&mut self, rom: &Rom, ppu: &mut SPpu) {
+        // 1. Clear BG2 monster CHR ($3400..$4800) and BG2 tilemap ($6400..$6800)
+        for w in (VRAM_BATTLE_BG2_CHR as usize)..0x4800usize {
+            ppu.vram[w] = 0;
+        }
+        for w in (VRAM_BATTLE_BG2_MAP as usize)..(VRAM_BATTLE_BG2_MAP as usize + 1024) {
+            ppu.vram[w] = 0;
+        }
+        self.enemy_bg2_tiles.clear();
+
+        // Tile 0 of BG2 CHR is kept all-zero (transparent)
+        let mut next_tile: u16 = 1;
+        let max_tiles: u16 = ((0x4800 - VRAM_BATTLE_BG2_CHR) / 16) as u16; // 320 4bpp tiles
+
+        for (idx, e) in self.enemies.iter().enumerate() {
+            let mut placements = Vec::new();
+            let pal_slot = 1 + (idx % 4); // BG palettes 1..=4 (CGRAM 16..80)
+            if let Some(mid) = e.monster_id {
+                if let Ok(gfx) = decode_monster_gfx(rom, mid as usize) {
+                    let pal_base = pal_slot * 16;
+                    ppu.cgram[pal_base..pal_base + 16].copy_from_slice(&gfx.palette);
+                    let base_tx = (e.x.max(8) as usize) / 8;
+                    let base_ty = (e.y.max(8) as usize) / 8;
+                    for (gx, gy, tile_4bpp) in &gfx.tiles {
+                        if next_tile >= max_tiles {
+                            break;
+                        }
+                        let vram_word = VRAM_BATTLE_BG2_CHR + next_tile * 16;
+                        ppu.upload_vram_bytes(vram_word, tile_4bpp);
+                        let tx = base_tx + (*gx as usize);
+                        let ty = base_ty + (*gy as usize);
+                        if tx < 32 && ty < 19 {
+                            let entry = (next_tile & 0x03FF) | ((pal_slot as u16) << 10) | (1 << 13);
+                            placements.push((ty * 32 + tx, entry));
+                        }
+                        next_tile += 1;
+                    }
+                }
+            }
+            self.enemy_bg2_tiles.push(placements);
+        }
+
+        // 2. Upload real ROM MapSpritePal ($E6/8000) into OBJ CGRAM 128..256
+        if let Ok(spal) = decode_map_sprite_palettes(rom) {
+            ppu.cgram[128..256].copy_from_slice(&spal);
+        }
+
+        // 3. Upload real ROM party sprites into VRAM_BATTLE_OBJ_CHR ($0000..$1000)
+        for w in (VRAM_BATTLE_OBJ_CHR as usize)..(VRAM_BATTLE_BG1_CHR as usize) {
+            ppu.vram[w] = 0;
+        }
+        let any_magitek = self.party.iter().any(|p| p.is_magitek);
+        if any_magitek {
+            if let Ok(veh) = read_vehicle_gfx(rom) {
+                let len = veh.len().min(0x2000);
+                ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR, &veh[..len]);
+            }
+        } else {
+            // Upload each party member's real ROM MapSpriteGfx (16 tiles = 512 bytes per slot)
+            for (slot, _p) in self.party.iter().enumerate().take(4) {
+                if let Ok(tiles) = read_map_sprite_gfx(rom, slot as u8, 16) {
+                    let word_off = VRAM_BATTLE_OBJ_CHR + (slot as u16) * 256;
+                    ppu.upload_vram_bytes(word_off, &tiles);
+                }
+            }
+        }
+    }
+
+    pub fn render(&self, rom: &Rom, ppu: &mut SPpu, fb: &mut [u8], inventory: &[(u8, u8)]) {
         ppu.clear_oam();
         ppu.clear_hdma();
         clear_bg3(ppu);
 
         ppu.bg_mode = 1;
         ppu.bg3_top_priority = true;
-        ppu.tm = LAYER_BG1 | LAYER_BG3 | LAYER_OBJ;
+        ppu.tm = LAYER_BG1 | LAYER_BG2 | LAYER_BG3 | LAYER_OBJ;
         ppu.brightness = 15;
         ppu.bg[0].map_base = crate::field::VRAM_BG1_MAP;
         ppu.bg[0].chr_base = VRAM_BATTLE_BG1_CHR;
         ppu.bg[0].hofs = 0;
         ppu.bg[0].vofs = 0;
+        ppu.bg[1].map_base = VRAM_BATTLE_BG2_MAP;
+        ppu.bg[1].chr_base = VRAM_BATTLE_BG2_CHR;
+        ppu.bg[1].hofs = if self.anim_vm.active { self.anim_vm.offset_x as i32 } else { 0 };
+        ppu.bg[1].vofs = if self.anim_vm.active { self.anim_vm.offset_y as i32 } else { 0 };
         ppu.obj_chr_base = VRAM_BATTLE_OBJ_CHR;
+        ppu.obj_small_size = 8;
+        ppu.obj_large_size = 16;
         ppu.bg[2].map_base = VRAM_BG3_MAP;
         ppu.bg[2].chr_base = VRAM_BATTLE_BG3_CHR;
         ppu.bg[2].hofs = 0;
         ppu.bg[2].vofs = 0;
+
+        // Populate BG2 monster tilemap with ONLY alive enemies (dead enemies vanish immediately)
+        let bg2_base = VRAM_BATTLE_BG2_MAP as usize;
+        for i in 0..1024usize {
+            ppu.vram[bg2_base + i] = 0;
+        }
+        for (idx, e) in self.enemies.iter().enumerate() {
+            if e.alive {
+                if let Some(placements) = self.enemy_bg2_tiles.get(idx) {
+                    for &(map_off, entry) in placements {
+                        ppu.vram[bg2_base + map_off] = entry;
+                    }
+                }
+            }
+        }
 
         // Exact SNES FF6 battle top/bottom letterbox blanking (0..4, 214..224)
         // and Window 1 horizontal overscan mask ($2126 = 0x08, $2127 = 0xF7)
@@ -731,32 +1146,22 @@ impl BattleState {
             }
         }
 
+        // Party battle sprites on OBJ (real ROM vehicle.4bpp or MapSpriteGfx tiles!)
         let mut oam_i = 0usize;
-        for e in &self.enemies {
-            if e.alive && oam_i < 128 {
-                ppu.oam[oam_i] = OamEntry {
-                    x: e.x,
-                    y: e.y,
-                    tile: 4,
-                    palette: 1,
-                    priority: 2,
-                    hflip: false,
-                    vflip: false,
-                    large: true,
-                    visible: true,
-                };
-                oam_i += 1;
-            }
-        }
         for p in &self.party {
             if p.alive && oam_i < 128 {
+                let tile = if p.is_magitek {
+                    0
+                } else {
+                    (p.slot as u16) * 16
+                };
                 ppu.oam[oam_i] = OamEntry {
                     x: p.x,
                     y: p.y,
-                    tile: (p.slot as u16) * 2,
-                    palette: 0,
+                    tile,
+                    palette: (p.slot as u8) & 7,
                     priority: 2,
-                    hflip: true,
+                    hflip: false,
                     vflip: false,
                     large: true,
                     visible: true,
@@ -767,23 +1172,92 @@ impl BattleState {
 
         // Exact SNES FF6 split battle status window (`btlgfx/menu.asm`):
         // left pane lists alive enemy names, right pane lists party names & current HP.
-        if let Some(first_enemy) = self.enemies.iter().find(|e| e.alive) {
-            draw_bg3_text_box(ppu, 2, 20, 10, &first_enemy.stats.name);
+        let target_party_opt = match self.ui_phase {
+            BattleUiPhase::TargetSelect { target_party, .. } => Some(target_party),
+            _ => None,
+        };
+        for (i, e) in self.enemies.iter().enumerate().take(4) {
+            if !e.alive {
+                continue;
+            }
+            let prefix = if target_party_opt == Some(false) && i == self.cursor_target {
+                ">"
+            } else {
+                " "
+            };
+            draw_bg3_text_box(ppu, 1, 20 + i, 11, &format!("{prefix}{}", e.stats.name));
         }
+
         let party_rows = [20usize, 22, 24, 25];
         for (i, p) in self.party.iter().enumerate().take(4) {
-            let line = format!("{:<6} {:>4}", &p.stats.name[..p.stats.name.len().min(6)], p.stats.hp);
-            draw_bg3_text_box(ppu, 14, party_rows[i], 14, &line);
-        }
-        if let Some(slot) = self.active_actor_slot {
-            let cmds = if self.party[slot].is_magitek {
-                ["FireBeam", "IceBeam", "BoltBeam", "HealFrc"]
+            let prefix = if target_party_opt == Some(true) && i == self.cursor_target {
+                ">"
             } else {
-                ["Fight", "Magic", "Item", "Defend"]
+                " "
             };
-            for (i, c) in cmds.iter().enumerate() {
-                let prefix = if i == self.cursor_cmd { ">" } else { " " };
-                draw_bg3_text_box(ppu, 1, 20 + i, 10, &format!("{prefix}{c}"));
+            let line = format!(
+                "{prefix}{:<6} {:>4}",
+                &p.stats.name[..p.stats.name.len().min(6)],
+                p.stats.hp
+            );
+            draw_bg3_text_box(ppu, 14, party_rows[i], 15, &line);
+        }
+
+        if let Some(slot) = self.active_actor_slot {
+            match self.ui_phase {
+                BattleUiPhase::Command => {
+                    let cmds = if self.party[slot].is_magitek {
+                        ["FireBeam", "IceBeam", "BoltBeam", "HealFrc"]
+                    } else {
+                        ["Fight", "Magic", "Item", "Defend"]
+                    };
+                    for (i, c) in cmds.iter().enumerate() {
+                        let prefix = if i == self.cursor_cmd { ">" } else { " " };
+                        draw_bg3_text_box(ppu, 1, 20 + i, 10, &format!("{prefix}{c}"));
+                    }
+                }
+                BattleUiPhase::MagicSelect => {
+                    let spells: Vec<(u8, u8)> = read_natural_magic(rom)
+                        .map(|(terra, _)| terra.to_vec())
+                        .unwrap_or_default();
+                    let start = self.cursor_sub.saturating_sub(3);
+                    for (row, &(spell_id, _)) in spells.iter().skip(start).take(5).enumerate() {
+                        let idx = start + row;
+                        let mp = AttackProp::decode(rom, spell_id as usize)
+                            .map(|a| a.mp_cost)
+                            .unwrap_or(0);
+                        let pfx = if idx == self.cursor_sub { ">" } else { " " };
+                        draw_bg3_text_box(
+                            ppu,
+                            1,
+                            20 + row,
+                            13,
+                            &format!("{pfx}SP#{spell_id:02X} {mp:>2}MP"),
+                        );
+                    }
+                }
+                BattleUiPhase::ItemSelect => {
+                    if inventory.is_empty() {
+                        draw_bg3_text_box(ppu, 1, 20, 12, " No Items");
+                    } else {
+                        let start = self.cursor_sub.saturating_sub(3);
+                        for (row, &(item_id, qty)) in inventory.iter().skip(start).take(5).enumerate() {
+                            let idx = start + row;
+                            let pfx = if idx == self.cursor_sub { ">" } else { " " };
+                            draw_bg3_text_box(
+                                ppu,
+                                1,
+                                20 + row,
+                                13,
+                                &format!("{pfx}IT#{item_id:02X} x{qty:<2}"),
+                            );
+                        }
+                    }
+                }
+                BattleUiPhase::TargetSelect { target_party, .. } => {
+                    let hint = if target_party { "TARGET:ALLY" } else { "TARGET:FOE" };
+                    draw_bg3_text_box(ppu, 1, 25, 12, hint);
+                }
             }
         }
 
@@ -791,12 +1265,19 @@ impl BattleState {
     }
 }
 
-fn monster_to_unit(slot: usize, mid: u16, m: &MonsterProp, ai_script: Vec<MonsterAiOp>) -> BattleUnit {
+fn monster_to_unit(
+    slot: usize,
+    mid: u16,
+    name: String,
+    m: &MonsterProp,
+    ai_script: Vec<MonsterAiOp>,
+    pos: (u8, u8),
+) -> BattleUnit {
     let status = m.init_status as u32;
     BattleUnit {
         slot,
         stats: CombatantStats {
-            name: format!("Monster#{mid}"),
+            name,
             is_monster: true,
             level: m.level,
             hp: m.hp as i32,
@@ -821,11 +1302,14 @@ fn monster_to_unit(slot: usize, mid: u16, m: &MonsterProp, ai_script: Vec<Monste
         },
         atb: (slot as u32) * 8000,
         alive: m.hp > 0,
+        defending: false,
         monster_id: Some(mid),
+        exp_reward: m.exp,
+        gil_reward: m.gil,
         ai_script,
         ai_pc: 0,
-        x: 32 + (slot as i16) * 28,
-        y: 88 + ((slot % 3) as i16) * 24,
+        x: pos.0 as i16,
+        y: pos.1 as i16,
         is_magitek: false,
     }
 }

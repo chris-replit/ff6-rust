@@ -258,6 +258,9 @@ impl Ff6Engine {
         let y = (self.field.party_y / 16.0) as u8;
         let facing = self.field.party_facing;
         self.field.load_map(&self.rom, &mut self.ppu, map_id, x, y, facing);
+        if self.mode == GameMode::Battle {
+            self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
+        }
     }
 
     pub fn tick(&mut self, joypad: Joypad) {
@@ -285,22 +288,34 @@ impl Ff6Engine {
                         );
                     }
                     GameMode::Battle => {
-                        self.battle.render(&mut self.ppu, &mut self.framebuffer);
+                        self.battle.render(&self.rom, &mut self.ppu, &mut self.framebuffer, &self.inventory);
                     }
                     _ => {}
                 }
             }
             GameMode::Battle => {
-                let sfx = self.battle.tick(&self.rom, &self.input, self.ruleset.as_ref());
+                if self.battle.enemy_bg2_tiles.is_empty() && !self.battle.enemies.is_empty() {
+                    self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
+                }
+                let sfx = self.battle.tick(
+                    &self.rom,
+                    &self.input,
+                    self.ruleset.as_ref(),
+                    &mut self.inventory,
+                );
                 if let Some(id) = sfx {
                     self.play_sfx(id);
                 }
-                self.battle.render(&mut self.ppu, &mut self.framebuffer);
+                self.battle.render(&self.rom, &mut self.ppu, &mut self.framebuffer, &self.inventory);
                 if !self.battle.active {
                     let outcome = self.battle.outcome;
                     self.log("battle_end", format!("{outcome:?}"));
                     for (dst, src) in self.party.iter_mut().zip(self.battle.party.iter()) {
                         dst.hp = src.stats.hp.max(1);
+                        dst.mp = src.stats.mp;
+                    }
+                    if outcome == crate::battle::BattleOutcome::Victory {
+                        self.gil = self.gil.saturating_add(self.battle.gil_earned);
                     }
                     self.mode = GameMode::Field;
                     self.event_vm.on_battle_complete();
