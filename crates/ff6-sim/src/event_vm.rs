@@ -56,6 +56,13 @@ pub enum VmEffect {
     RemoveGil(u16),
     RestoreHp,
     RestoreMp,
+    AssignParty {
+        char_id: u8,
+        party_id: u8,
+    },
+    SwitchParty(u8),
+    GiveEsper(u8),
+    NormalizeLevel(u8),
 }
 
 /// Active actor / NPC / camera object controlled by Event VM queues (`$00..$34`).
@@ -562,6 +569,22 @@ impl EventVm {
                     self.wait_frames = 2;
                     break;
                 }
+                // $3F: Assign character to party (`party_bits & 7`: 0=remove, 1..=3=party)
+                0x3F => {
+                    let char_id = self.read_u8(rom, self.pc + 1);
+                    let party_bits = self.read_u8(rom, self.pc + 2);
+                    self.pc += 3;
+                    effects.push(VmEffect::AssignParty {
+                        char_id,
+                        party_id: party_bits & 0x07,
+                    });
+                }
+                // $77: Normalize character level to active party average
+                0x77 => {
+                    let char_id = self.read_u8(rom, self.pc + 1);
+                    self.pc += 2;
+                    effects.push(VmEffect::NormalizeLevel(char_id));
+                }
                 // $80: Give item to inventory
                 0x80 => {
                     let item_id = self.read_u8(rom, self.pc + 1);
@@ -585,6 +608,18 @@ impl EventVm {
                     let amt = self.read_u16(rom, self.pc + 1);
                     self.pc += 3;
                     effects.push(VmEffect::RemoveGil(amt));
+                }
+                // $86: Give Esper to party inventory
+                0x86 => {
+                    let esper_id = self.read_u8(rom, self.pc + 1);
+                    self.pc += 2;
+                    effects.push(VmEffect::GiveEsper(esper_id));
+                }
+                // $99: Switch active party (1..=3)
+                0x99 => {
+                    let party_id = self.read_u8(rom, self.pc + 1);
+                    self.pc += 2;
+                    effects.push(VmEffect::SwitchParty(party_id & 0x07));
                 }
                 // $8B: Restore party HP to max
                 0x8B => {

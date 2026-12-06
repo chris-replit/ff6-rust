@@ -524,3 +524,67 @@ fn phase5_espers_ap_learning_character_commands_steal_runic_and_status_ticks() {
     assert!(engine.party[0].spell_progress[0] > 0, "Ifrit must advance Fire spell learning from ROM BattleMagicPoints");
     assert!(engine.party[0].vigor > vigor_before, "Ifrit level-up bonus must increase Vigor");
 }
+
+#[test]
+fn phase6_world_map_exits_sector_encounters_and_multiparty_event_vm() {
+    let rom = load_vanilla_rom();
+
+    // 1. Real ROM World Map ShortExits (WoB=45, WoR=35) and WorldBattleGroup ($CF/5400)
+    let wob_exits = ff6_rom::field::decode_short_exits(&rom, 0).unwrap();
+    let wor_exits = ff6_rom::field::decode_short_exits(&rom, 1).unwrap();
+    assert_eq!(wob_exits.len(), 45, "WoB must decode 45 real ROM town/dungeon exits");
+    assert_eq!(wor_exits.len(), 35, "WoR must decode 35 real ROM town/dungeon exits");
+    let forms = ff6_rom::battle::decode_world_encounter_formations(&rom, false, 84, 33, 0).unwrap();
+    assert!(forms.iter().any(|&f| f > 0), "WoB sector must decode real ROM formations");
+
+    // 2. Walk on foot on WoB right onto Narshe entrance (84, 33) -> transitions into Map 20!
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    assert!(engine.enter_world_map());
+    engine.field.world_map.in_airship = false;
+    engine.field.world_map.heading_deg = 0.0; // North (-Y)
+    engine.field.world_map.x = 84.0 * 16.0 + 8.0;
+    engine.field.world_map.y = 34.0 * 16.0 + 2.0; // 1 tile south of Narshe (84, 33)
+    let mut up = Joypad::default();
+    up.up = true;
+    for _ in 0..24 {
+        engine.tick(up);
+        if !engine.field.world_map.active {
+            break;
+        }
+    }
+    assert!(!engine.field.world_map.active, "Stepping onto WoB Narshe tile must exit World Map");
+    assert_eq!(engine.field.map_id, 20, "WoB (84,33) must enter Narshe (Map 20)");
+
+    // 3. Walk on foot on WoB in open field -> triggers real ROM 8x8 sector random encounter!
+    assert!(engine.enter_world_map());
+    engine.field.world_map.in_airship = false;
+    engine.field.world_map.x = 10.0 * 16.0;
+    engine.field.world_map.y = 10.0 * 16.0;
+    engine.field.encounter_accum = 3980;
+    for _ in 0..10 {
+        engine.tick(up);
+        if engine.mode == GameMode::Battle {
+            break;
+        }
+    }
+    assert_eq!(engine.mode, GameMode::Battle, "Walking on WoB must trigger a real ROM sector random encounter");
+
+    // 4. Multi-party roster switching & Esper acquisition + SRAM persistence
+    engine.mode = GameMode::Field;
+    engine.battle.active = false;
+    engine.party_assignments[1] = 2; // Locke -> Party 2
+    engine.party_assignments[4] = 2; // Edgar -> Party 2
+    engine.active_party = 2;
+    engine.rebuild_active_party();
+    assert_eq!(engine.party.len(), 2);
+    assert_eq!(engine.party[0].name, "Locke");
+    assert_eq!(engine.party[0].battle_cmds[1], 5); // Steal
+    assert_eq!(engine.party[1].name, "Edgar");
+    assert_eq!(engine.party[1].battle_cmds[1], 9); // Tools
+
+    engine.owned_espers |= 1 << 1; // Ifrit
+    let sram = engine.save_to_sram_slot(2);
+    let mut fresh = Ff6Engine::new_with_apu(load_vanilla_rom(), false);
+    fresh.load_sram_slot(&sram, 2).unwrap();
+    assert_ne!(fresh.owned_espers & (1 << 1), 0, "Owned Esper bitmask must roundtrip through SRAM $1A69..$1A6C");
+}

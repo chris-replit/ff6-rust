@@ -869,6 +869,27 @@ pub fn decode_map_encounter_formations(rom: &Rom, map_id: u16) -> Result<[u16; 4
     ])
 }
 
+/// Decode the 4 random-encounter formation IDs for a World Map tile `(tx, ty)` (`0..256`)
+/// via `WorldBattleGroup` (`$CF/5400`, 8×8 sectors × 4 terrain slots for WoB `0..64` and WoR `64..128`)
+/// and `BattleGroups` (`$CF/4800`).
+pub fn decode_world_encounter_formations(
+    rom: &Rom,
+    world_of_ruin: bool,
+    tx: u8,
+    ty: u8,
+    terrain: u8,
+) -> Result<[u16; 4]> {
+    let sector = ((ty as usize >> 5) * 8 + (tx as usize >> 5)) + if world_of_ruin { 64 } else { 0 };
+    let grp = rom.hirom_u8(WORLD_BATTLE_GROUP_ADDR + (sector * 4 + (terrain as usize & 3)) as u32)? as u32;
+    let b = rom.hirom_slice(BATTLE_GROUPS_ADDR + grp * 8, 8)?;
+    Ok([
+        u16::from_le_bytes([b[0], b[1]]),
+        u16::from_le_bytes([b[2], b[3]]),
+        u16::from_le_bytes([b[4], b[5]]),
+        u16::from_le_bytes([b[6], b[7]]),
+    ])
+}
+
 /// Read the cumulative EXP required to reach `next_level` (`2..=99`) from `LevelUpExp` (`$ED/8220`, u16 * 8).
 pub fn read_level_up_exp(rom: &Rom, current_level: u8) -> Result<u32> {
     let idx = (current_level.clamp(1, 98) - 1) as u32;

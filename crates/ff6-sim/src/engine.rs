@@ -87,6 +87,10 @@ pub struct Ff6Engine {
     pub title_frames: u32,
     pub title_cursor: usize, // 0 = New Game, 1..=3 = Load SRAM Slot 1..3
     pub treasure_bits: Vec<u8>, // 64 bytes = 512 bits ($1E40-$1E7F)
+    pub owned_espers: u32, // 27-bit Esper inventory ($1A69-$1A6C)
+    pub active_party: u8, // 1..=3
+    pub party_assignments: [u8; 16], // 0=reserve, 1..=3=party
+    pub roster: Vec<CombatantStats>,
     pub sram_dirty: bool,
     pub title_assets: Option<TitleScreenAssets>,
 }
@@ -109,6 +113,7 @@ impl Ff6Engine {
         };
         let mut ppu = SPpu::new();
         let party = build_opening_party(&rom);
+        let roster = build_full_roster(&rom);
 
         let mut field = FieldState::default();
         field.load_map(&rom, &mut ppu, 3, 8, 7, 2);
@@ -140,6 +145,10 @@ impl Ff6Engine {
             title_frames: 0,
             title_cursor: 0,
             treasure_bits: vec![0u8; 64],
+            owned_espers: 0,
+            active_party: 1,
+            party_assignments: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1],
+            roster,
             sram_dirty: false,
             title_assets,
         };
@@ -298,13 +307,19 @@ impl Ff6Engine {
             self.inventory = inv;
         }
 
-        // Restore event bits ($1E80..$1F5F, 1792 bits) and treasure bits ($1E40..$1E7F, 512 bits)
+        // Restore event bits ($1E80..$1F5F, 1792 bits), treasure bits ($1E40..$1E7F, 512 bits), and Esper inventory ($1A69..$1A6C)
         for bit in 0..1792usize {
             self.event_vm.set_bit(bit as u16, slot.get_event_bit(bit));
         }
         for bit in 0..512usize {
             self.set_treasure_bit(bit, slot.get_treasure_bit(bit));
         }
+        self.owned_espers = u32::from_le_bytes([
+            slot.raw[0x0469],
+            slot.raw[0x046A],
+            slot.raw[0x046B],
+            slot.raw[0x046C],
+        ]) & 0x07FF_FFFF;
 
         self.mode = GameMode::Field;
         self.event_vm.active = false;
@@ -388,13 +403,15 @@ impl Ff6Engine {
             }
         }
 
-        // Write event bits ($1E80..$1F5F) and treasure bits ($1E40..$1E7F)
+        // Write event bits ($1E80..$1F5F), treasure bits ($1E40..$1E7F), and Esper inventory ($1A69..$1A6C)
         for bit in 0..1792usize {
             slot.set_event_bit(bit, self.event_vm.get_bit(bit as u16));
         }
         for bit in 0..512usize {
             slot.set_treasure_bit(bit, self.get_treasure_bit(bit));
         }
+        let eb = self.owned_espers.to_le_bytes();
+        slot.raw[0x0469..0x046D].copy_from_slice(&eb);
 
         let _ = self.sram.save_slot(slot_1based, &mut slot);
         self.sram_dirty = true;
@@ -751,7 +768,15 @@ impl Ff6Engine {
             }
             // Check real ROM ShortExit ($DF/BB00) and LongExit ($ED/F480) map transitions
             if let Some((dest_map, dest_x, dest_y, dest_facing)) = self.field.check_exit(tx, ty) {
-                self.field.load_map(&self.rom, &mut self.ppu, dest_map, dest_x, dest_y, dest_facing);
+                if dest_map <= 1 {
+                    // Exiting to World of Balance (0) or World of Ruin (1)
+                    self.field.world_map.world_of_ruin = dest_map == 1;
+                    self.field.world_map.x = (dest_x as f32) * 16.0;
+                    self.field.world_map.y = (dest_y as f32) * 16.0;
+                    self.enter_world_map();
+                } else {
+                    self.field.load_map(&self.rom, &mut self.ppu, dest_map, dest_x, dest_y, dest_facing);
+                }
                 self.log(
                     "map_exit",
                     format!("-> map={dest_map} ({dest_x},{dest_y})"),
@@ -873,20 +898,30 @@ impl Ff6Engine {
         }
     }
 
-    /// Enter the World of Balance Mode 7 World Map using real ROM `$EE/D434`/`$EF/114F`/`$D2/EC00`/`$EE/C702`.
+    /// Enter the World of Balance / World of Ruin Mode 7 World Map using real ROM `$EE/D434`/`$EF/114F`/`$D2/EC00`/`$EE/C702`
+    /// and load its real ROM `ShortExitPtrs` town/castle/dungeon entry tiles (`Map 0` = 45 exits, `Map 1` = 35 exits).
     pub fn enter_world_map(&mut self) -> bool {
         self.event_vm.active = false;
         self.mode = GameMode::Field;
         let ok = self.field.world_map.load_from_rom(&self.rom, &mut self.ppu);
         if ok {
+            let wm_map_id = if self.field.world_map.world_of_ruin { 1 } else { 0 };
+            self.field.map_id = wm_map_id;
+            self.field.short_exits =
+                ff6_rom::field::decode_short_exits(&self.rom, wm_map_id).unwrap_or_default();
+            self.field.long_exits.clear();
+            self.field.encounter_accum = 0;
             self.play_song(0x04); // Terra's Theme
-            self.log("world_map", "Entered ROM World of Balance (Mode 7)");
+            self.log("world_map", format!("Entered ROM World Map {wm_map_id} (Mode 7)"));
         }
         ok
     }
 
     fn tick_world_map_input(&mut self) {
         let mut toggled_airship = None;
+        let mut moved_on_foot = false;
+        let mut foot_tile = (0u8, 0u8);
+        let mut wor = false;
         {
             let wm = &mut self.field.world_map;
             if self.input.just_pressed_a() {
@@ -901,6 +936,57 @@ impl Ff6Engine {
                 let rad = wm.heading_deg.to_radians();
                 wm.x = (wm.x + rad.sin() * spd).rem_euclid(4096.0);
                 wm.y = (wm.y - rad.cos() * spd).rem_euclid(4096.0);
+                if !wm.in_airship {
+                    moved_on_foot = true;
+                    foot_tile = ((wm.x / 16.0) as u8, (wm.y / 16.0) as u8);
+                    wor = wm.world_of_ruin;
+                }
+            }
+        }
+        if moved_on_foot {
+            self.steps = self.steps.saturating_add(1);
+            // 1. Check real ROM World Map town/castle/dungeon ShortExit ($DF/BB00)
+            if let Some((dest_map, dest_x, dest_y, dest_facing)) =
+                self.field.check_exit(foot_tile.0, foot_tile.1)
+            {
+                self.field.world_map.active = false;
+                self.field.load_map(&self.rom, &mut self.ppu, dest_map, dest_x, dest_y, dest_facing);
+                self.log(
+                    "world_map_enter",
+                    format!("({},{}) -> map={dest_map} ({dest_x},{dest_y})", foot_tile.0, foot_tile.1),
+                );
+                return;
+            }
+            // 2. Real ROM 8x8 sector World Map random encounters (`WorldBattleGroup`, $CF/5400)
+            self.field.encounter_accum = self.field.encounter_accum.saturating_add(160);
+            if self.field.encounter_accum >= 4096 {
+                self.field.encounter_accum = 0;
+                if let Ok(forms) = ff6_rom::battle::decode_world_encounter_formations(
+                    &self.rom,
+                    wor,
+                    foot_tile.0,
+                    foot_tile.1,
+                    0,
+                ) {
+                    let roll = (self.steps.wrapping_mul(37).wrapping_add(self.frame as u32) & 0x0F) as usize;
+                    let form_id = if roll < 5 {
+                        forms[0]
+                    } else if roll < 10 {
+                        forms[1]
+                    } else if roll < 15 {
+                        forms[2]
+                    } else {
+                        forms[3]
+                    };
+                    self.battle.start_formation(&self.rom, form_id, self.party.clone(), false);
+                    self.battle.upload_battle_bg(&self.rom, &mut self.ppu, 0);
+                    self.mode = GameMode::Battle;
+                    self.log(
+                        "world_encounter",
+                        format!("wm({},{}) form={form_id}", foot_tile.0, foot_tile.1),
+                    );
+                    return;
+                }
             }
         }
         if let Some(in_air) = toggled_airship {
@@ -1018,6 +1104,53 @@ impl Ff6Engine {
                     m.mp = m.max_mp;
                 }
             }
+            VmEffect::AssignParty { char_id, party_id } => {
+                if (char_id as usize) < self.party_assignments.len() {
+                    self.party_assignments[char_id as usize] = party_id;
+                    if party_id == self.active_party {
+                        self.rebuild_active_party();
+                    }
+                }
+            }
+            VmEffect::SwitchParty(party_id) => {
+                if (1..=3).contains(&party_id) {
+                    self.active_party = party_id;
+                    self.rebuild_active_party();
+                    self.log("switch_party", format!("Switched to Party {party_id}"));
+                }
+            }
+            VmEffect::GiveEsper(esper_id) => {
+                if esper_id < 27 {
+                    self.owned_espers |= 1u32 << esper_id;
+                    let name = ff6_rom::battle::decode_esper_name(&self.rom, esper_id as usize)
+                        .unwrap_or_else(|_| format!("Esper#{esper_id}"));
+                    self.log("give_esper", format!("Acquired {name} (#{esper_id})"));
+                }
+            }
+            VmEffect::NormalizeLevel(char_id) => {
+                if !self.party.is_empty() {
+                    let avg = (self.party.iter().map(|m| m.level as u32).sum::<u32>()
+                        / self.party.len() as u32)
+                        .clamp(1, 99) as u8;
+                    if let Some(ch) = self.roster.get_mut(char_id as usize) {
+                        ch.level = ch.level.max(avg);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn rebuild_active_party(&mut self) {
+        let mut next = Vec::new();
+        for (cid, &pid) in self.party_assignments.iter().enumerate() {
+            if pid == self.active_party && next.len() < 4 {
+                if let Some(ch) = self.roster.get(cid) {
+                    next.push(ch.clone());
+                }
+            }
+        }
+        if !next.is_empty() {
+            self.party = next;
         }
     }
 
@@ -1080,6 +1213,62 @@ impl Ff6Engine {
     pub fn framebuffer(&self) -> &[u8] {
         &self.framebuffer
     }
+}
+
+fn build_full_roster(rom: &Rom) -> Vec<CombatantStats> {
+    let chars: &[(usize, &str, [u8; 4])] = &[
+        (0, "Terra", [0, 2, 3, 1]),   // Fight, Magic, Morph, Item
+        (1, "Locke", [0, 5, 2, 1]),   // Fight, Steal, Magic, Item
+        (2, "Cyan", [0, 7, 2, 1]),    // Fight, SwdTech, Magic, Item
+        (3, "Shadow", [0, 8, 2, 1]),  // Fight, Throw, Magic, Item
+        (4, "Edgar", [0, 9, 2, 1]),   // Fight, Tools, Magic, Item
+        (5, "Sabin", [0, 10, 2, 1]),  // Fight, Blitz, Magic, Item
+        (6, "Celes", [0, 11, 2, 1]),  // Fight, Runic, Magic, Item
+        (7, "Strago", [0, 12, 2, 1]), // Fight, Lore, Magic, Item
+        (8, "Relm", [0, 13, 2, 1]),   // Fight, Sketch, Magic, Item
+        (9, "Setzer", [0, 15, 2, 1]), // Fight, Slot, Magic, Item
+        (10, "Mog", [0, 19, 2, 1]),   // Fight, Dance, Magic, Item
+        (11, "Gau", [0, 16, 2, 1]),   // Fight, Rage, Magic, Item
+        (12, "Gogo", [0, 18, 2, 1]),  // Fight, Mimic, Magic, Item
+        (13, "Umaro", [0, 21, 1, 21]),
+        (14, "Vicks", [0, 2, 1, 21]),
+        (15, "Wedge", [0, 2, 1, 21]),
+    ];
+    chars
+        .iter()
+        .map(|&(id, name, cmds)| {
+            let c = CharProp::decode(rom, id).expect("valid ROM CharProp");
+            CombatantStats {
+                name: name.to_string(),
+                is_monster: false,
+                level: 3 + ((c.flags >> 2) & 3),
+                hp: c.hp as i32,
+                max_hp: c.hp as i32,
+                mp: c.mp as i32,
+                max_mp: c.mp as i32,
+                vigor: c.vigor,
+                speed: c.speed,
+                stamina: c.stamina,
+                mag_pwr: c.mag_pwr,
+                bat_pwr: c.bat_pwr,
+                defense: c.defense,
+                mag_def: c.mag_def,
+                evade: c.evade,
+                mblock: c.mblock,
+                elem_absorb: 0,
+                elem_null: 0,
+                elem_weak: 0,
+                status: 0,
+                back_row: false,
+                is_undead: false,
+                exp: 0,
+                battle_cmds: cmds,
+                esper: None,
+                spell_progress: vec![0u8; 54],
+                morph_active: false,
+            }
+        })
+        .collect()
 }
 
 fn build_opening_party(rom: &Rom) -> Vec<CombatantStats> {
