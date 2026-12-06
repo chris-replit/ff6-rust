@@ -948,29 +948,61 @@ impl FieldState {
         ppu.mosaic = MosaicState::from_reg(self.mosaic_reg);
         ppu.color_math = ColorMathState::default();
 
-        // Populate OAM sprites using real ROM `MapSpriteGfx` tiles (tiles 64..256) or `vehicle.4bpp` (tiles 0..64)
+        // Populate OAM sprites using real ROM `MapSpriteGfx` (16x24) or `vehicle.4bpp` (32x32 Magitek Armor)
         let mut oam_idx = 0usize;
+        let veh_gfx = read_vehicle_gfx(rom).ok();
         for actor in actors.iter().filter(|a| a.visible).take(32) {
             let sx = (actor.x - self.camera_x).round() as i16;
             let sy = (actor.y - self.camera_y).round() as i16;
-            if sx > -16 && sx < SCREEN_WIDTH as i16 + 16 && sy > -16 && sy < SCREEN_HEIGHT as i16 + 16 {
-                let tile = if (actor.sprite_id as usize) < 24 {
-                    64 + (actor.sprite_id as u16) * 8
-                } else {
-                    (actor.id as u16) % 16
-                };
-                ppu.oam[oam_idx] = OamEntry {
-                    x: sx,
-                    y: sy,
-                    tile,
-                    palette: actor.palette & 7,
-                    priority: 2,
-                    hflip: actor.facing == 3,
-                    vflip: false,
-                    large: true,
-                    visible: true,
-                };
-                oam_idx += 1;
+            if sx > -24 && sx < SCREEN_WIDTH as i16 + 24 && sy > -24 && sy < SCREEN_HEIGHT as i16 + 24 {
+                if (actor.sprite_id as usize) >= 24 {
+                    // 32x32 (4x4 tile) Magitek Armor from `vehicle.4bpp`
+                    if oam_idx + 16 <= 128 {
+                        if let Some(veh) = veh_gfx {
+                            let base_tile = match actor.facing & 3 {
+                                0 => ff6_rom::codec::gfx::MAGITEK_UP_TILES[0],
+                                2 => ff6_rom::codec::gfx::MAGITEK_DOWN_TILES[0],
+                                _ => ff6_rom::codec::gfx::MAGITEK_LEFT_STAND_TILE,
+                            };
+                            let hflip = (actor.facing & 3) == 1;
+                            let off = base_tile * 32;
+                            if off + 16 * 32 <= veh.len() {
+                                ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh[off..off + 16 * 32]);
+                                for ty in 0..4usize {
+                                    for tx in 0..4usize {
+                                        let src_tx = if hflip { 3 - tx } else { tx };
+                                        ppu.oam[oam_idx] = OamEntry {
+                                            x: sx - 8 + (tx as i16) * 8,
+                                            y: sy - 16 + (ty as i16) * 8,
+                                            tile: (ty * 4 + src_tx) as u16,
+                                            palette: actor.palette & 7,
+                                            priority: 2,
+                                            hflip,
+                                            vflip: false,
+                                            large: false,
+                                            visible: true,
+                                        };
+                                        oam_idx += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if oam_idx < 128 {
+                    let tile = 64 + (actor.sprite_id as u16) * 8;
+                    ppu.oam[oam_idx] = OamEntry {
+                        x: sx,
+                        y: sy,
+                        tile,
+                        palette: actor.palette & 7,
+                        priority: 2,
+                        hflip: actor.facing == 3,
+                        vflip: false,
+                        large: true,
+                        visible: true,
+                    };
+                    oam_idx += 1;
+                }
             }
         }
         if oam_idx == 0 && self.fade_level > 0 {
@@ -1063,8 +1095,29 @@ impl FieldState {
         // Clear and draw BG3 dialog / caption text using real ROM `small_font.en.2bpp`
         clear_bg3(ppu);
         if let Some(dlg) = &self.dialog {
-            let row_start = if dlg.bottom_window { 21 } else { 11 };
+            let row_start: usize = if dlg.bottom_window { 21 } else { 11 };
             let visible: String = dlg.text.chars().take(dlg.revealed_chars).collect();
+            // Ensure crisp white text (color 3) with black outline (color 1) over FF6 royal-blue dialog box (color 2)
+            if self.fade_level > 0 {
+                ppu.cgram[1] = 0x0421;
+                ppu.cgram[2] = 0x4800;
+                ppu.cgram[3] = 0x7FFF;
+                // Upload solid color-2 tile at BG3 tile 0xFD (plane0 = 0x00, plane1 = 0xFF per row)
+                let mut bg_tile = [0u8; 16];
+                for r in 0..8 {
+                    bg_tile[r * 2] = 0x00;
+                    bg_tile[r * 2 + 1] = 0xFF;
+                }
+                ppu.upload_vram_bytes(VRAM_BG3_CHR + 0xFD * 8, &bg_tile);
+                let map_base = VRAM_BG3_MAP as usize;
+                let y_from = row_start.saturating_sub(1);
+                let y_to = (row_start + 5).min(27);
+                for y in y_from..=y_to {
+                    for x in 1..31usize {
+                        ppu.vram[map_base + y * 32 + x] = 0x2000 | 0x00FD;
+                    }
+                }
+            }
             draw_bg3_text_box(ppu, 2, row_start, 28, &visible);
         }
 

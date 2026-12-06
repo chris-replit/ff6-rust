@@ -67,7 +67,7 @@ pub struct DevOverlayState {
 impl DevOverlayState {
     pub fn new(mod_dir: Option<PathBuf>, paused: bool) -> Self {
         Self {
-            visible: true,
+            visible: false,
             paused,
             step_once: false,
             mod_dir,

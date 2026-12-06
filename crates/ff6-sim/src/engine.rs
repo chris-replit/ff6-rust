@@ -640,6 +640,7 @@ impl Ff6Engine {
                         }
                     }
                     self.mode = GameMode::Field;
+                    self.restore_field_ppu();
                     self.event_vm.on_battle_complete();
                 }
             }
@@ -668,8 +669,31 @@ impl Ff6Engine {
                 if !self.menu.active {
                     self.sync_party_equipment();
                     self.mode = GameMode::Field;
+                    self.restore_field_ppu();
                 }
             }
+        }
+    }
+
+    /// Re-upload the current field map's (or World Map's) VRAM tiles, tilemaps, CGRAM palettes,
+    /// and sprite sheets into `self.ppu` after Battle or Menu overwrote PPU memory.
+    fn restore_field_ppu(&mut self) {
+        if self.field.world_map.active {
+            self.field.world_map.load_from_rom(&self.rom, &mut self.ppu);
+        } else {
+            let map_id = self.field.map_id;
+            let px = self.field.party_x;
+            let py = self.field.party_y;
+            let cx = self.field.camera_x;
+            let cy = self.field.camera_y;
+            let facing = self.field.party_facing;
+            let dialog = self.field.dialog.clone();
+            self.field.load_map(&self.rom, &mut self.ppu, map_id, (px / 16.0) as u8, (py / 16.0) as u8, facing);
+            self.field.party_x = px;
+            self.field.party_y = py;
+            self.field.camera_x = cx;
+            self.field.camera_y = cy;
+            self.field.dialog = dialog;
         }
     }
 
@@ -1376,7 +1400,7 @@ impl Ff6Engine {
             }
             VmEffect::SetParty(chars) => {
                 for (slot, &cid) in chars.iter().enumerate() {
-                    if cid < 14 && slot < self.party.len() {
+                    if cid < 16 && (slot == 0 || cid != 0) && slot < self.party.len() {
                         self.party[slot].char_id = cid;
                         if let Ok(cp) = ff6_rom::battle::CharProp::decode(&self.rom, cid as usize) {
                             self.party[slot].max_hp = (cp.hp as i32).max(1);

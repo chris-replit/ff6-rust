@@ -124,20 +124,20 @@ pub fn decode_fixed_text_en(bytes: &[u8]) -> String {
     out.trim_end().to_string()
 }
 
-/// Verified `small_font.en.2bpp` (`$C4/7FC0–$C4/8FBF`) ASCII/Unicode character to ROM tile index map.
+/// Verified `small_font.en.2bpp` (`$C4/87C0–$C4/8FBF`) ASCII/Unicode character to ROM tile index map.
 ///
-/// Exact verified mapping (Section 1.7 of dossier):
-/// - `0..9` = `0x00..=0x09`
-/// - `A..Z` = `0x0A..=0x23`
-/// - `a..z` = `0x24..=0x3D`
+/// Exact verified ROM tile order at `$C4/87C0`:
+/// - `A..Z` = `0x00..=0x19`
+/// - `a..z` = `0x1A..=0x33`
+/// - `0..9` = `0x34..=0x3D`
 /// - Punctuation: `!` (`0x3E`), `?` (`0x3F`), `/` (`0x40`), `:` (`0x41`), `"` (`0x42`), `'` (`0x43`),
 ///   `-` (`0x44`), `.` (`0x45`), `,` (`0x46`), `…` (`0x47`), `;` (`0x48`), `#` (`0x49`), `+` (`0x4A`),
 ///   `(` (`0x4B`), `)` (`0x4C`), `%` (`0x4D`), `~` (`0x4E`).
 pub const fn small_font_tile_index(ch: char) -> Option<u8> {
     match ch {
-        '0'..='9' => Some((ch as u8) - b'0'),
-        'A'..='Z' => Some(0x0A + ((ch as u8) - b'A')),
-        'a'..='z' => Some(0x24 + ((ch as u8) - b'a')),
+        'A'..='Z' => Some((ch as u8) - b'A'),
+        'a'..='z' => Some(0x1A + ((ch as u8) - b'a')),
+        '0'..='9' => Some(0x34 + ((ch as u8) - b'0')),
         '!' => Some(0x3E),
         '?' => Some(0x3F),
         '/' => Some(0x40),
@@ -155,6 +155,7 @@ pub const fn small_font_tile_index(ch: char) -> Option<u8> {
         ')' => Some(0x4C),
         '%' => Some(0x4D),
         '~' => Some(0x4E),
+        '>' => Some(0x4A),
         _ => None,
     }
 }

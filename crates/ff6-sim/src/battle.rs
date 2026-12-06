@@ -2312,8 +2312,11 @@ impl BattleState {
         let any_magitek = self.party.iter().any(|p| p.is_magitek);
         if any_magitek {
             if let Ok(veh) = read_vehicle_gfx(rom) {
-                let len = veh.len().min(0x2000);
-                ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR, &veh[..len]);
+                // Upload 32x32 (16 consecutive 4bpp tiles) Magitek Armor facing-left frame (`MAGITEK_LEFT_STAND_TILE = 168`)
+                let base_off = ff6_rom::codec::gfx::MAGITEK_LEFT_STAND_TILE * 32;
+                if base_off + 16 * 32 <= veh.len() {
+                    ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR, &veh[base_off..base_off + 16 * 32]);
+                }
             }
         } else {
             // Upload each party member's real ROM MapSpriteGfx (16 tiles = 512 bytes per slot)
@@ -2443,19 +2446,26 @@ impl BattleState {
                 dy -= 6 + if (self.battle_frames & 16) != 0 { 1 } else { 0 };
             }
             if p.is_magitek {
-                if oam_i < 128 {
-                    ppu.oam[oam_i] = OamEntry {
-                        x: (p.x + dx).clamp(0, 240),
-                        y: (p.y + dy).clamp(0, 208),
-                        tile: 0,
-                        palette: (p.slot as u8) & 7,
-                        priority: 2,
-                        hflip: false,
-                        vflip: false,
-                        large: true,
-                        visible: true,
-                    };
-                    oam_i += 1;
+                // Draw full 32x32 (4x4 8x8 tile) Magitek Armor facing left toward enemies
+                if oam_i + 16 <= 128 {
+                    let bx = (p.x + dx - 8).clamp(0, 224);
+                    let by = (p.y + dy - 8).clamp(0, 192);
+                    for ty in 0..4usize {
+                        for tx in 0..4usize {
+                            ppu.oam[oam_i] = OamEntry {
+                                x: bx + (tx as i16) * 8,
+                                y: by + (ty as i16) * 8,
+                                tile: (ty * 4 + tx) as u16,
+                                palette: (p.slot as u8) & 7,
+                                priority: 2,
+                                hflip: false,
+                                vflip: false,
+                                large: false,
+                                visible: true,
+                            };
+                            oam_i += 1;
+                        }
+                    }
                 }
             } else if oam_i + 6 <= 128 {
                 // Imp status swaps sprite to real ROM Imp (`CharGfxPtrs[15]`)
