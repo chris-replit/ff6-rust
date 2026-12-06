@@ -416,15 +416,19 @@ impl MenuState {
                         inv_take(inventory, new_id);
                         apply_item_stats(&mut party[self.char_index], &new_prop, 1);
                         *current = Some(new_id);
+                        let item_name = ff6_rom::battle::decode_item_name(rom, new_id as usize)
+                            .unwrap_or_else(|_| format!("Item#{new_id}"));
                         self.status_message =
-                            format!("Equipped Item#{new_id} on {}", party[self.char_index].name);
+                            format!("Equipped {item_name} on {}", party[self.char_index].name);
                         self.last_sfx = Some(0x24);
                     } else if let Some(old_id) = current.take() {
                         if let Ok(old_prop) = ItemProp::decode(rom, old_id as usize) {
                             apply_item_stats(&mut party[self.char_index], &old_prop, -1);
                         }
                         inv_add(inventory, old_id);
-                        self.status_message = format!("Unequipped Item#{old_id}");
+                        let item_name = ff6_rom::battle::decode_item_name(rom, old_id as usize)
+                            .unwrap_or_else(|_| format!("Item#{old_id}"));
+                        self.status_message = format!("Unequipped {item_name}");
                         self.last_sfx = Some(0x24);
                     } else {
                         self.status_message = "No matching gear in bag".to_string();
@@ -468,14 +472,18 @@ impl MenuState {
                         inv_take(inventory, new_id);
                         apply_item_stats(&mut party[self.char_index], &new_prop, 1);
                         *current = Some(new_id);
-                        self.status_message = format!("Equipped Relic#{new_id}");
+                        let item_name = ff6_rom::battle::decode_item_name(rom, new_id as usize)
+                            .unwrap_or_else(|_| format!("Relic#{new_id}"));
+                        self.status_message = format!("Equipped {item_name}");
                         self.last_sfx = Some(0x24);
                     } else if let Some(old_id) = current.take() {
                         if let Ok(old_prop) = ItemProp::decode(rom, old_id as usize) {
                             apply_item_stats(&mut party[self.char_index], &old_prop, -1);
                         }
                         inv_add(inventory, old_id);
-                        self.status_message = format!("Removed Relic#{old_id}");
+                        let item_name = ff6_rom::battle::decode_item_name(rom, old_id as usize)
+                            .unwrap_or_else(|_| format!("Relic#{old_id}"));
+                        self.status_message = format!("Removed {item_name}");
                         self.last_sfx = Some(0x24);
                     } else {
                         self.status_message = "No relics in bag".to_string();

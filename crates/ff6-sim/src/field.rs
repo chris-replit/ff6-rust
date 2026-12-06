@@ -210,6 +210,10 @@ pub struct FieldState {
     pub last_bg2_origin: Option<(usize, usize)>,
     pub frame_counter: u32,
     pub loaded_once: bool,
+    #[serde(default)]
+    pub random_battles: bool,
+    #[serde(default)]
+    pub encounter_accum: u16,
 }
 
 impl Default for FieldState {
@@ -261,6 +265,8 @@ impl Default for FieldState {
             last_bg2_origin: None,
             frame_counter: 0,
             loaded_once: false,
+            random_battles: false,
+            encounter_accum: 0,
         }
     }
 }
@@ -300,6 +306,8 @@ impl FieldState {
             self.parallax_id = prop.parallax_mode;
             self.bg2_enabled = prop.bg2_map != 0;
             self.bg3_foreground = prop.bg3_foreground;
+            self.random_battles = prop.random_battles;
+            self.encounter_accum = 0;
             self.center_camera_on(self.party_x, self.party_y);
             self.upload_map_to_ppu(rom, ppu, &prop);
             // Match hardware spawn Z-layer from the spawn tile's MapTileProp

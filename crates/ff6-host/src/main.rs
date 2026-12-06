@@ -388,12 +388,25 @@ fn combine_joypads(a: Joypad, b: Joypad) -> Joypad {
 }
 
 /// Interactive desktop loop (`winit` + `wgpu` + `cpal` + `gilrs` + `egui`).
-fn run_windowed(engine: Ff6Engine, overlay: DevOverlayState) -> Result<(), String> {
+fn run_windowed(
+    mut engine: Ff6Engine,
+    overlay: DevOverlayState,
+    srm_path: PathBuf,
+) -> Result<(), String> {
     use winit::application::ApplicationHandler;
     use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
     use winit::keyboard::{KeyCode, PhysicalKey};
     use winit::window::{Window, WindowId};
+
+    // Auto-load persisted `<rom_stem>.srm` so saved slots appear on the Title screen
+    if srm_path.exists() {
+        if let Ok(bytes) = std::fs::read(&srm_path) {
+            if let Ok(sram) = ff6_rom::sram::SramFile::from_bytes(&bytes) {
+                engine.sram = sram;
+            }
+        }
+    }
 
     let audio_ring = SpscRingBuffer::new(32768);
     let audio_stream = start_cpal_audio(audio_ring.clone());
@@ -403,6 +416,7 @@ fn run_windowed(engine: Ff6Engine, overlay: DevOverlayState) -> Result<(), Strin
     struct App {
         engine: Ff6Engine,
         overlay: DevOverlayState,
+        srm_path: PathBuf,
         key_joy: Joypad,
         pad_joy: Joypad,
         egui_ctx: egui::Context,
@@ -592,6 +606,14 @@ fn run_windowed(engine: Ff6Engine, overlay: DevOverlayState) -> Result<(), Strin
                         }
                     }
 
+                    // Persist `.srm` to disk automatically whenever an in-game SRAM save occurs
+                    if self.engine.sram_dirty {
+                        self.engine.sram_dirty = false;
+                        if let Err(e) = std::fs::write(&self.srm_path, &self.engine.sram.raw) {
+                            eprintln!("Failed to write SRAM {}: {e}", self.srm_path.display());
+                        }
+                    }
+
                     let (win_w, win_h) = self
                         .window
                         .as_ref()
@@ -646,6 +668,7 @@ fn run_windowed(engine: Ff6Engine, overlay: DevOverlayState) -> Result<(), Strin
     let mut app = App {
         engine,
         overlay,
+        srm_path,
         key_joy: Joypad::default(),
         pad_joy: Joypad::default(),
         egui_ctx: egui::Context::default(),
@@ -675,12 +698,17 @@ fn main() {
         }
     };
 
+    let srm_path = cli
+        .srm
+        .clone()
+        .unwrap_or_else(|| cli.rom.with_extension("srm"));
+
     if let Some(frames) = cli.headless_frames {
         if let Err(e) = run_headless(&cli, &mut engine, frames) {
             eprintln!("Headless error: {e}");
             std::process::exit(1);
         }
-    } else if let Err(e) = run_windowed(engine, overlay) {
+    } else if let Err(e) = run_windowed(engine, overlay, srm_path) {
         eprintln!("Windowed error: {e}");
         std::process::exit(1);
     }

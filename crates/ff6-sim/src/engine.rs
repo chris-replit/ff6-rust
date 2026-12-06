@@ -87,6 +87,7 @@ pub struct Ff6Engine {
     pub title_frames: u32,
     pub title_cursor: usize, // 0 = New Game, 1..=3 = Load SRAM Slot 1..3
     pub treasure_bits: Vec<u8>, // 64 bytes = 512 bits ($1E40-$1E7F)
+    pub sram_dirty: bool,
     pub title_assets: Option<TitleScreenAssets>,
 }
 
@@ -139,6 +140,7 @@ impl Ff6Engine {
             title_frames: 0,
             title_cursor: 0,
             treasure_bits: vec![0u8; 64],
+            sram_dirty: false,
             title_assets,
         };
         engine.log("boot", "Title screen initialized (cold boot)");
@@ -269,6 +271,15 @@ impl Ff6Engine {
                     member.speed = ch.speed;
                     member.stamina = ch.stamina;
                     member.mag_pwr = ch.mag_pwr;
+                    member.exp = ch.exp;
+                    if let Some(lo) = self.menu.loadouts.get_mut(i) {
+                        lo.r_hand = (ch.weapon != 0xFF).then_some(ch.weapon);
+                        lo.l_hand = (ch.shield != 0xFF).then_some(ch.shield);
+                        lo.helmet = (ch.helmet != 0xFF).then_some(ch.helmet);
+                        lo.armor = (ch.armor != 0xFF).then_some(ch.armor);
+                        lo.relic1 = (ch.relic1 != 0xFF).then_some(ch.relic1);
+                        lo.relic2 = (ch.relic2 != 0xFF).then_some(ch.relic2);
+                    }
                 }
             }
         }
@@ -352,6 +363,15 @@ impl Ff6Engine {
             ch.speed = member.speed;
             ch.stamina = member.stamina;
             ch.mag_pwr = member.mag_pwr;
+            ch.exp = member.exp;
+            if let Some(lo) = self.menu.loadouts.get(i) {
+                ch.weapon = lo.r_hand.unwrap_or(0xFF);
+                ch.shield = lo.l_hand.unwrap_or(0xFF);
+                ch.helmet = lo.helmet.unwrap_or(0xFF);
+                ch.armor = lo.armor.unwrap_or(0xFF);
+                ch.relic1 = lo.relic1.unwrap_or(0xFF);
+                ch.relic2 = lo.relic2.unwrap_or(0xFF);
+            }
             slot.set_character(i, &ch);
         }
 
@@ -373,6 +393,7 @@ impl Ff6Engine {
         }
 
         let _ = self.sram.save_slot(slot_1based, &mut slot);
+        self.sram_dirty = true;
         self.log("sram_save", format!("Saved native .srm slot {slot_1based}"));
         self.sram.raw.to_vec()
     }
@@ -495,6 +516,38 @@ impl Ff6Engine {
                     }
                     if outcome == crate::battle::BattleOutcome::Victory {
                         self.gil = self.gil.saturating_add(self.battle.gil_earned);
+                        let alive_count = self.party.iter().filter(|m| m.hp > 0).count().max(1) as u32;
+                        let exp_share = self.battle.exp_earned / alive_count;
+                        if exp_share > 0 {
+                            let mut leveled = Vec::new();
+                            for member in &mut self.party {
+                                if member.hp <= 0 || member.level >= 99 {
+                                    continue;
+                                }
+                                member.exp = member.exp.saturating_add(exp_share);
+                                while member.level < 99 {
+                                    let req = ff6_rom::battle::read_level_up_exp(&self.rom, member.level)
+                                        .unwrap_or(u32::MAX);
+                                    if member.exp >= req && req > 0 {
+                                        member.level += 1;
+                                        let hp_gain = ff6_rom::battle::read_hp_growth(&self.rom, member.level)
+                                            .unwrap_or(10) as i32;
+                                        let mp_gain = ff6_rom::battle::read_mp_growth(&self.rom, member.level)
+                                            .unwrap_or(4) as i32;
+                                        member.max_hp = (member.max_hp + hp_gain).min(9999);
+                                        member.hp = (member.hp + hp_gain).min(member.max_hp);
+                                        member.max_mp = (member.max_mp + mp_gain).min(999);
+                                        member.mp = (member.mp + mp_gain).min(member.max_mp);
+                                        leveled.push(format!("{} Lv{}", member.name, member.level));
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            if !leveled.is_empty() {
+                                self.log("level_up", leveled.join(", "));
+                            }
+                        }
                     }
                     self.mode = GameMode::Field;
                     self.event_vm.on_battle_complete();
@@ -655,6 +708,35 @@ impl Ff6Engine {
                 );
                 return;
             }
+            // Real ROM step-counter random encounters (`MapProp.random_battles` + `$CF/5600` + `$CF/4800`)
+            if self.field.random_battles {
+                self.field.encounter_accum = self.field.encounter_accum.saturating_add(192);
+                if self.field.encounter_accum >= 4096 {
+                    self.field.encounter_accum = 0;
+                    if let Ok(forms) =
+                        ff6_rom::battle::decode_map_encounter_formations(&self.rom, self.field.map_id)
+                    {
+                        let roll = (self.steps.wrapping_mul(37).wrapping_add(self.frame as u32) & 0x0F) as usize;
+                        let form_id = if roll < 5 {
+                            forms[0]
+                        } else if roll < 10 {
+                            forms[1]
+                        } else if roll < 15 {
+                            forms[2]
+                        } else {
+                            forms[3]
+                        };
+                        self.battle.start_formation(&self.rom, form_id, self.party.clone(), false);
+                        self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
+                        self.mode = GameMode::Battle;
+                        self.log(
+                            "random_encounter",
+                            format!("map={} form={form_id}", self.field.map_id),
+                        );
+                        return;
+                    }
+                }
+            }
         }
 
         // Pressing A on field interacts with facing treasure chest (`TreasureProp`) or NPC (`MapNpcPtrs`)
@@ -687,15 +769,17 @@ impl Ff6Engine {
                         }
                         TreasureKind::Item(item_id) => {
                             self.add_inventory_item(item_id, 1);
+                            let item_name = ff6_rom::battle::decode_item_name(&self.rom, item_id as usize)
+                                .unwrap_or_else(|_| format!("item #{item_id:02X}"));
                             self.field.dialog = Some(crate::field::DialogWindow {
                                 dialog_id: 0,
-                                text: format!("Received item #{item_id:02X}!"),
+                                text: format!("Received {item_name}!"),
                                 revealed_chars: 32,
                                 frames_shown: 0,
                                 wait_for_input: true,
                                 bottom_window: true,
                             });
-                            self.log("treasure", format!("item={item_id:#04X} bit={}", chest.bit_id));
+                            self.log("treasure", format!("item={item_id:#04X} ({item_name}) bit={}", chest.bit_id));
                         }
                         TreasureKind::Monster(form_id) => {
                             self.battle.start_formation(
@@ -977,6 +1061,7 @@ fn build_opening_party(rom: &Rom) -> Vec<CombatantStats> {
                 status: 0,
                 back_row: false,
                 is_undead: false,
+                exp: 0,
             }
         })
         .collect()

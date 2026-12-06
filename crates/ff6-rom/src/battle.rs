@@ -799,6 +799,11 @@ pub fn decode_attack_anim_script(rom: &Rom, script_id: usize) -> Result<Vec<Anim
 
 pub const MONSTER_NAME_ADDR: u32 = 0xCF_C050;
 pub const MONSTER_NAME_LEN: usize = 10;
+pub const MAGIC_NAME_ADDR: u32 = 0xE6_F567;
+pub const MAGIC_NAME_LEN: usize = 7;
+pub const ITEM_NAME_ADDR: u32 = 0xD2_B300;
+pub const ITEM_NAME_LEN: usize = 13;
+pub const BATTLE_GROUPS_ADDR: u32 = 0xCF_4800;
 pub const MONSTER_GFX_PROP_ADDR: u32 = 0xD2_7000;
 pub const MONSTER_PAL_ADDR: u32 = 0xD2_7820;
 pub const MONSTER_STENCIL_SMALL_ADDR: u32 = 0xD2_A824;
@@ -812,6 +817,70 @@ pub fn decode_monster_name(rom: &Rom, monster_id: usize) -> Result<String> {
         MONSTER_NAME_LEN,
     )?;
     Ok(crate::codec::text::decode_fixed_text_en(raw))
+}
+
+/// Decode a Magic spell's real English name from `MagicName` (`$E6/F567`, 7 bytes per entry, byte 0 = icon).
+pub fn decode_magic_name(rom: &Rom, spell_id: usize) -> Result<String> {
+    if spell_id >= 54 {
+        return Err(RomError::IndexOutOfRange {
+            table: "MagicName",
+            index: spell_id,
+            count: 54,
+        });
+    }
+    let raw = rom.hirom_slice(
+        MAGIC_NAME_ADDR + (spell_id * MAGIC_NAME_LEN) as u32,
+        MAGIC_NAME_LEN,
+    )?;
+    Ok(crate::codec::text::decode_fixed_text_en(&raw[1..]))
+}
+
+/// Decode an item's real English name from `ItemName` (`$D2/B300`, 13 bytes per entry, byte 0 = icon).
+pub fn decode_item_name(rom: &Rom, item_id: usize) -> Result<String> {
+    if item_id >= ITEM_COUNT {
+        return Err(RomError::IndexOutOfRange {
+            table: "ItemName",
+            index: item_id,
+            count: ITEM_COUNT,
+        });
+    }
+    let raw = rom.hirom_slice(
+        ITEM_NAME_ADDR + (item_id * ITEM_NAME_LEN) as u32,
+        ITEM_NAME_LEN,
+    )?;
+    Ok(crate::codec::text::decode_fixed_text_en(&raw[1..]))
+}
+
+/// Decode the 4 random-encounter formation IDs for a field map via `MapBattleGroup` (`$CF/5600`)
+/// and `BattleGroups` (`$CF/4800`, 4 u16 LE entries with weights 5/16, 5/16, 5/16, 1/16).
+pub fn decode_map_encounter_formations(rom: &Rom, map_id: u16) -> Result<[u16; 4]> {
+    let grp = rom.hirom_u8(MAP_BATTLE_GROUP_ADDR + (map_id as u32))? as u32;
+    let b = rom.hirom_slice(BATTLE_GROUPS_ADDR + grp * 8, 8)?;
+    Ok([
+        u16::from_le_bytes([b[0], b[1]]),
+        u16::from_le_bytes([b[2], b[3]]),
+        u16::from_le_bytes([b[4], b[5]]),
+        u16::from_le_bytes([b[6], b[7]]),
+    ])
+}
+
+/// Read the cumulative EXP required to reach `next_level` (`2..=99`) from `LevelUpExp` (`$ED/8220`, u16 * 8).
+pub fn read_level_up_exp(rom: &Rom, current_level: u8) -> Result<u32> {
+    let idx = (current_level.clamp(1, 98) - 1) as u32;
+    let raw = rom.hirom_u16(LEVEL_UP_EXP_ADDR + idx * 2)? as u32;
+    Ok(raw * 8)
+}
+
+/// Read HP growth delta on leveling up from `HpGrowth` (`$E6/F4A0`).
+pub fn read_hp_growth(rom: &Rom, new_level: u8) -> Result<u8> {
+    let idx = (new_level.clamp(2, 99) - 2) as u32;
+    rom.hirom_u8(HP_GROWTH_ADDR + idx)
+}
+
+/// Read MP growth delta on leveling up from `MpGrowth` (`$E6/F502`).
+pub fn read_mp_growth(rom: &Rom, new_level: u8) -> Result<u8> {
+    let idx = (new_level.clamp(2, 99) - 2) as u32;
+    rom.hirom_u8(MP_GROWTH_ADDR + idx)
 }
 
 /// Decoded ROM monster battle graphics (`MonsterGfxProp` + `MonsterGfx` + `MonsterPal` + `MonsterStencil`).

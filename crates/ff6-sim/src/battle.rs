@@ -6,9 +6,10 @@
 use ff6_ppu::{OamEntry, SPpu, LAYER_BG1, LAYER_BG2, LAYER_BG3, LAYER_OBJ};
 use ff6_rom::{
     battle::{
-        decode_attack_anim_script, decode_battle_event_script, decode_monster_ai,
-        decode_monster_gfx, decode_monster_name, read_natural_magic, AnimInstruction,
-        AttackAnimProp, AttackProp, BattleFormation, ItemProp, MonsterAiOp, MonsterProp,
+        decode_attack_anim_script, decode_battle_event_script, decode_item_name,
+        decode_magic_name, decode_monster_ai, decode_monster_gfx, decode_monster_name,
+        read_natural_magic, AnimInstruction, AttackAnimProp, AttackProp, BattleFormation,
+        ItemProp, MonsterAiOp, MonsterProp,
     },
     codec::gfx::read_vehicle_gfx,
     field::{decode_map_sprite_palettes, read_map_sprite_gfx, BattleBgAssets},
@@ -33,6 +34,14 @@ pub enum BattleAction {
     Attack(u8),
     Item(u8),
     Defend,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FloatingDamage {
+    pub tile_x: usize,
+    pub tile_y: usize,
+    pub text: String,
+    pub frames_left: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +362,8 @@ pub struct BattleState {
     pub last_sfx: Option<u8>,
     pub exp_earned: u32,
     pub gil_earned: u32,
+    #[serde(default)]
+    pub floating_damages: Vec<FloatingDamage>,
     #[serde(skip)]
     pub enemy_bg2_tiles: Vec<Vec<(usize, u16)>>,
 }
@@ -378,6 +389,7 @@ impl Default for BattleState {
             last_sfx: None,
             exp_earned: 0,
             gil_earned: 0,
+            floating_damages: Vec::new(),
             enemy_bg2_tiles: Vec::new(),
         }
     }
@@ -404,6 +416,7 @@ impl BattleState {
         self.combat_log.clear();
         self.exp_earned = 0;
         self.gil_earned = 0;
+        self.floating_damages.clear();
         self.event_vm = BattleEventVm::default();
         self.anim_vm = BattleAnimVm::default();
 
@@ -481,6 +494,12 @@ impl BattleState {
         if !self.active {
             return None;
         }
+
+        // Tick floating damage numbers
+        self.floating_damages.retain_mut(|d| {
+            d.frames_left = d.frames_left.saturating_sub(1);
+            d.frames_left > 0
+        });
 
         if self.anim_vm.active {
             if let Some(sfx) = self.anim_vm.step() {
@@ -971,6 +990,28 @@ impl BattleState {
         self.anim_vm = BattleAnimVm::start_from_rom(rom, attack_id, anim_prop.as_ref());
         self.last_sfx = Some(self.anim_vm.sfx1);
 
+        // Spawn floating damage/heal number over the target on BG3
+        let (tx, ty) = if !target_is_party {
+            let def = &self.enemies[target_idx];
+            (((def.x.max(8) as usize) / 8).min(26), ((def.y.max(8) as usize) / 8).min(17))
+        } else {
+            let def = &self.party[target_idx];
+            (((def.x.max(8) as usize) / 8).min(26), ((def.y.max(8) as usize) / 8).min(17))
+        };
+        let popup_text = if !outcome.hit {
+            "MISS".to_string()
+        } else if outcome.healed {
+            format!("+{}", outcome.damage)
+        } else {
+            format!("{}", outcome.damage)
+        };
+        self.floating_damages.push(FloatingDamage {
+            tile_x: tx,
+            tile_y: ty,
+            text: popup_text,
+            frames_left: 45,
+        });
+
         let note = if outcome.log_note.is_empty() {
             format!(
                 "{} -> {} (atk #{attack_id:02X}): {} {}",
@@ -1273,13 +1314,15 @@ impl BattleState {
                         let mp = AttackProp::decode(rom, spell_id as usize)
                             .map(|a| a.mp_cost)
                             .unwrap_or(0);
+                        let name = decode_magic_name(rom, spell_id as usize)
+                            .unwrap_or_else(|_| format!("SP#{spell_id:02X}"));
                         let pfx = if idx == self.cursor_sub { ">" } else { " " };
                         draw_bg3_text_box(
                             ppu,
                             1,
                             20 + row,
                             13,
-                            &format!("{pfx}SP#{spell_id:02X} {mp:>2}MP"),
+                            &format!("{pfx}{name:<7} {mp:>2}MP"),
                         );
                     }
                 }
@@ -1290,13 +1333,16 @@ impl BattleState {
                         let start = self.cursor_sub.saturating_sub(3);
                         for (row, &(item_id, qty)) in inventory.iter().skip(start).take(5).enumerate() {
                             let idx = start + row;
+                            let name = decode_item_name(rom, item_id as usize)
+                                .unwrap_or_else(|_| format!("IT#{item_id:02X}"));
+                            let short: String = name.chars().take(8).collect();
                             let pfx = if idx == self.cursor_sub { ">" } else { " " };
                             draw_bg3_text_box(
                                 ppu,
                                 1,
                                 20 + row,
                                 13,
-                                &format!("{pfx}IT#{item_id:02X} x{qty:<2}"),
+                                &format!("{pfx}{short:<8}x{qty:<2}"),
                             );
                         }
                     }
@@ -1306,6 +1352,13 @@ impl BattleState {
                     draw_bg3_text_box(ppu, 1, 25, 12, hint);
                 }
             }
+        }
+
+        // Render active floating damage/heal numbers above targets on BG3
+        for dmg in &self.floating_damages {
+            let rise = if dmg.frames_left < 30 { 1 } else { 0 };
+            let ty = dmg.tile_y.saturating_sub(rise).min(18);
+            draw_bg3_text_box(ppu, dmg.tile_x, ty, dmg.text.len().max(4), &dmg.text);
         }
 
         ppu.render_frame(fb);
@@ -1346,6 +1399,7 @@ fn monster_to_unit(
             status,
             back_row: false,
             is_undead: (m.monster_flags & 0x80) != 0,
+            exp: 0,
         },
         atb: (slot as u32) * 8000,
         alive: m.hp > 0,

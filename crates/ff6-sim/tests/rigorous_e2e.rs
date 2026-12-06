@@ -386,3 +386,70 @@ fn phase3_full_sram_title_load_map_exits_chests_and_npcs() {
     assert!(fresh.event_vm.get_bit(0x0123));
     assert!(fresh.get_treasure_bit(chest.bit_id as usize));
 }
+
+#[test]
+fn phase4_rom_names_floating_damage_level_up_and_random_encounters() {
+    let rom = load_vanilla_rom();
+
+    // 1. Real ROM MagicName ($E6/F567) & ItemName ($D2/B300)
+    assert_eq!(ff6_rom::battle::decode_magic_name(&rom, 0).unwrap(), "Fire");
+    assert_eq!(ff6_rom::battle::decode_magic_name(&rom, 1).unwrap(), "Ice");
+    assert_eq!(ff6_rom::battle::decode_magic_name(&rom, 2).unwrap(), "Bolt");
+    assert_eq!(ff6_rom::battle::decode_item_name(&rom, 0xE8).unwrap(), "Tonic");
+    assert_eq!(ff6_rom::battle::decode_item_name(&rom, 0xE9).unwrap(), "Potion");
+
+    // 2. Floating damage popup & post-battle EXP level-up from real ROM growth tables
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    engine.mode = GameMode::Battle;
+    engine.party[0].level = 1;
+    engine.party[0].exp = 0;
+    let max_hp_before = engine.party[0].max_hp;
+    engine.battle.start_formation(&engine.rom, 6, engine.party.clone(), false);
+    // Give enemy huge EXP reward & 1 HP so a single attack wins and triggers real ROM level-up
+    for e in &mut engine.battle.enemies {
+        e.stats.hp = 1;
+        e.exp_reward = 500;
+    }
+    engine.battle.party[0].atb = 65536;
+    engine.battle.active_actor_slot = Some(0);
+    let mut press_a = Joypad::default();
+    press_a.a = true;
+    // Command -> TargetSelect -> Execute Fight
+    engine.tick(Joypad::default());
+    engine.tick(press_a);
+    engine.tick(Joypad::default());
+    engine.tick(press_a);
+    assert!(
+        !engine.battle.floating_damages.is_empty(),
+        "Executing a battle attack must spawn a floating damage popup"
+    );
+    // Finish animation and victory transition
+    for _ in 0..80 {
+        engine.tick(Joypad::default());
+        if engine.mode == GameMode::Field {
+            break;
+        }
+    }
+    assert_eq!(engine.mode, GameMode::Field);
+    assert!(engine.party[0].level > 1, "Post-battle EXP must level up party from real ROM LevelUpExp");
+    assert!(engine.party[0].max_hp > max_hp_before, "Level-up must apply real ROM HpGrowth");
+
+    // 3. Real ROM step-counter random encounters on an encounter-enabled dungeon map (Map 42)
+    engine.field.load_map(&engine.rom, &mut engine.ppu, 42, 10, 10, 2);
+    assert!(engine.field.random_battles, "Map 42 must report random_battles=true from ROM MapProp");
+    engine.field.encounter_accum = 3950;
+    let mut right = Joypad::default();
+    right.right = true;
+    let mut triggered = false;
+    for _ in 0..40 {
+        engine.tick(right);
+        if engine.mode == GameMode::Battle {
+            triggered = true;
+            break;
+        }
+        // Keep moving back and forth if hitting a wall
+        right.right = !right.right;
+        right.left = !right.left;
+    }
+    assert!(triggered, "Walking on an encounter-enabled map must trigger a real ROM random encounter");
+}

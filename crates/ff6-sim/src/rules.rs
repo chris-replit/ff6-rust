@@ -27,6 +27,8 @@ pub struct CombatantStats {
     pub status: u32,
     pub back_row: bool,
     pub is_undead: bool,
+    #[serde(default)]
+    pub exp: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
