@@ -3,6 +3,14 @@
 
 use serde::{Deserialize, Serialize};
 
+fn default_battle_cmds() -> [u8; 4] {
+    [0, 2, 1, 21] // Fight, Magic, Item, Def
+}
+
+fn default_spell_progress() -> Vec<u8> {
+    vec![0u8; 54]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CombatantStats {
     pub name: String,
@@ -29,6 +37,14 @@ pub struct CombatantStats {
     pub is_undead: bool,
     #[serde(default)]
     pub exp: u32,
+    #[serde(default = "default_battle_cmds")]
+    pub battle_cmds: [u8; 4],
+    #[serde(default)]
+    pub esper: Option<u8>,
+    #[serde(default = "default_spell_progress")]
+    pub spell_progress: Vec<u8>,
+    #[serde(default)]
+    pub morph_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

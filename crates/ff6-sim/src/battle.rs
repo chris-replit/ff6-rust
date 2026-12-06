@@ -6,10 +6,11 @@
 use ff6_ppu::{OamEntry, SPpu, LAYER_BG1, LAYER_BG2, LAYER_BG3, LAYER_OBJ};
 use ff6_rom::{
     battle::{
-        decode_attack_anim_script, decode_battle_event_script, decode_item_name,
-        decode_magic_name, decode_monster_ai, decode_monster_gfx, decode_monster_name,
-        read_natural_magic, AnimInstruction, AttackAnimProp, AttackProp, BattleFormation,
-        ItemProp, MonsterAiOp, MonsterProp,
+        decode_attack_anim_script, decode_battle_cmd_name, decode_battle_event_script,
+        decode_item_name, decode_magic_name, decode_monster_ai, decode_monster_gfx,
+        decode_monster_name, read_battle_magic_points, read_natural_magic, AnimInstruction,
+        AttackAnimProp, AttackProp, BattleFormation, ItemProp, MonsterAiOp, MonsterItems,
+        MonsterProp,
     },
     codec::gfx::read_vehicle_gfx,
     field::{decode_map_sprite_palettes, read_map_sprite_gfx, BattleBgAssets},
@@ -34,6 +35,8 @@ pub enum BattleAction {
     Attack(u8),
     Item(u8),
     Defend,
+    Steal,
+    Special(u8), // 7=SwdTech, 8=Throw, 9=Tools, 10=Blitz
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,6 +366,14 @@ pub struct BattleState {
     pub exp_earned: u32,
     pub gil_earned: u32,
     #[serde(default)]
+    pub ap_earned: u8,
+    #[serde(default)]
+    pub drops_earned: Vec<u8>,
+    #[serde(default)]
+    pub runic_slot: Option<usize>,
+    #[serde(default)]
+    pub battle_frames: u32,
+    #[serde(default)]
     pub floating_damages: Vec<FloatingDamage>,
     #[serde(skip)]
     pub enemy_bg2_tiles: Vec<Vec<(usize, u16)>>,
@@ -389,6 +400,10 @@ impl Default for BattleState {
             last_sfx: None,
             exp_earned: 0,
             gil_earned: 0,
+            ap_earned: 0,
+            drops_earned: Vec::new(),
+            runic_slot: None,
+            battle_frames: 0,
             floating_damages: Vec::new(),
             enemy_bg2_tiles: Vec::new(),
         }
@@ -416,6 +431,10 @@ impl BattleState {
         self.combat_log.clear();
         self.exp_earned = 0;
         self.gil_earned = 0;
+        self.ap_earned = 0;
+        self.drops_earned.clear();
+        self.runic_slot = None;
+        self.battle_frames = 0;
         self.floating_damages.clear();
         self.event_vm = BattleEventVm::default();
         self.anim_vm = BattleAnimVm::default();
@@ -496,10 +515,42 @@ impl BattleState {
         }
 
         // Tick floating damage numbers
+        self.battle_frames = self.battle_frames.wrapping_add(1);
         self.floating_damages.retain_mut(|d| {
             d.frames_left = d.frames_left.saturating_sub(1);
             d.frames_left > 0
         });
+
+        // Tick Poison (0x04) & Regen (0x0200) status effects every 60 frames
+        if self.battle_frames % 60 == 0 {
+            for unit in self.party.iter_mut().chain(self.enemies.iter_mut()) {
+                if !unit.alive {
+                    continue;
+                }
+                let tick = (unit.stats.max_hp / 16).max(1);
+                if (unit.stats.status & 0x04) != 0 {
+                    unit.stats.hp = (unit.stats.hp - tick).max(0);
+                    if unit.stats.hp == 0 {
+                        unit.alive = false;
+                    }
+                    self.floating_damages.push(FloatingDamage {
+                        tile_x: ((unit.x.max(8) as usize) / 8).min(26),
+                        tile_y: ((unit.y.max(8) as usize) / 8).min(17),
+                        text: format!("{tick}"),
+                        frames_left: 35,
+                    });
+                }
+                if (unit.stats.status & 0x0200) != 0 && unit.alive {
+                    unit.stats.hp = (unit.stats.hp + tick).min(unit.stats.max_hp);
+                    self.floating_damages.push(FloatingDamage {
+                        tile_x: ((unit.x.max(8) as usize) / 8).min(26),
+                        tile_y: ((unit.y.max(8) as usize) / 8).min(17),
+                        text: format!("+{tick}"),
+                        frames_left: 35,
+                    });
+                }
+            }
+        }
 
         if self.anim_vm.active {
             if let Some(sfx) = self.anim_vm.step() {
@@ -509,6 +560,7 @@ impl BattleState {
         }
 
         if self.enemies.iter().all(|e| !e.alive) {
+            self.ap_earned = read_battle_magic_points(rom, self.formation_id).unwrap_or(1);
             self.outcome = BattleOutcome::Victory;
             self.active = false;
             return None;
@@ -556,7 +608,13 @@ impl BattleState {
                                 target_party: heal,
                             };
                         } else {
-                            match self.cursor_cmd {
+                            let cmd_id = self.party[slot]
+                                .stats
+                                .battle_cmds
+                                .get(self.cursor_cmd)
+                                .copied()
+                                .unwrap_or(0);
+                            match cmd_id {
                                 0 => {
                                     // Fight -> Target enemy
                                     self.cursor_target =
@@ -566,15 +624,61 @@ impl BattleState {
                                         target_party: false,
                                     };
                                 }
-                                1 => {
+                                2 => {
                                     // Magic submenu
                                     self.cursor_sub = 0;
                                     self.ui_phase = BattleUiPhase::MagicSelect;
                                 }
-                                2 => {
+                                1 => {
                                     // Item submenu
                                     self.cursor_sub = 0;
                                     self.ui_phase = BattleUiPhase::ItemSelect;
+                                }
+                                3 | 4 => {
+                                    // Morph / Revert (Terra Trance: toggles 2x damage output)
+                                    self.party[slot].stats.morph_active =
+                                        !self.party[slot].stats.morph_active;
+                                    self.party[slot].atb = 0;
+                                    self.active_actor_slot = None;
+                                    self.ui_phase = BattleUiPhase::Command;
+                                    self.event_vm.turn_counter += 1;
+                                    let state = if self.party[slot].stats.morph_active {
+                                        "morphed!"
+                                    } else {
+                                        "reverted!"
+                                    };
+                                    self.combat_log
+                                        .push(format!("{} {state}", self.party[slot].stats.name));
+                                }
+                                5 | 6 => {
+                                    // Steal / Capture -> Target enemy
+                                    self.cursor_target =
+                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                                    self.ui_phase = BattleUiPhase::TargetSelect {
+                                        action: BattleAction::Steal,
+                                        target_party: false,
+                                    };
+                                }
+                                7 | 8 | 9 | 10 => {
+                                    // SwdTech / Throw / Tools / Blitz -> Target enemy
+                                    self.cursor_target =
+                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                                    self.ui_phase = BattleUiPhase::TargetSelect {
+                                        action: BattleAction::Special(cmd_id),
+                                        target_party: false,
+                                    };
+                                }
+                                11 => {
+                                    // Runic (Celes: absorbs next enemy magical attack as MP)
+                                    self.runic_slot = Some(slot);
+                                    self.party[slot].atb = 0;
+                                    self.active_actor_slot = None;
+                                    self.ui_phase = BattleUiPhase::Command;
+                                    self.event_vm.turn_counter += 1;
+                                    self.combat_log.push(format!(
+                                        "{} activates Runic!",
+                                        self.party[slot].stats.name
+                                    ));
                                 }
                                 _ => {
                                     // Defend: immediate turn end, halves incoming physical damage
@@ -754,6 +858,74 @@ impl BattleState {
                                     ));
                                 }
                             }
+                            BattleAction::Steal => {
+                                let t = if self
+                                    .enemies
+                                    .get(self.cursor_target)
+                                    .map(|e| e.alive)
+                                    .unwrap_or(false)
+                                {
+                                    self.cursor_target
+                                } else {
+                                    self.enemies.iter().position(|e| e.alive).unwrap_or(0)
+                                };
+                                let roll = self.next_rng_u8();
+                                if let Some(mid) = self.enemies.get(t).and_then(|e| e.monster_id) {
+                                    if let Ok(mi) = MonsterItems::decode(rom, mid as usize) {
+                                        let stolen_id = if roll < 32 && mi.steal_rare != 0xFF {
+                                            Some(mi.steal_rare)
+                                        } else if mi.steal_common != 0xFF {
+                                            Some(mi.steal_common)
+                                        } else if mi.steal_rare != 0xFF {
+                                            Some(mi.steal_rare)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(item_id) = stolen_id {
+                                            if let Some(e) = inventory.iter_mut().find(|(id, _)| *id == item_id) {
+                                                e.1 = e.1.saturating_add(1).min(99);
+                                            } else if inventory.len() < 256 {
+                                                inventory.push((item_id, 1));
+                                            }
+                                            let name = decode_item_name(rom, item_id as usize)
+                                                .unwrap_or_else(|_| format!("Item#{item_id:02X}"));
+                                            self.combat_log.push(format!(
+                                                "{} stole {name}!",
+                                                self.party[slot].stats.name
+                                            ));
+                                            self.floating_damages.push(FloatingDamage {
+                                                tile_x: ((self.enemies[t].x.max(8) as usize) / 8).min(24),
+                                                tile_y: ((self.enemies[t].y.max(8) as usize) / 8).min(17),
+                                                text: "STOLE!".to_string(),
+                                                frames_left: 45,
+                                            });
+                                        } else {
+                                            self.combat_log.push("Nothing to steal!".to_string());
+                                        }
+                                    }
+                                }
+                                self.last_sfx = Some(0x20);
+                            }
+                            BattleAction::Special(cmd_id) => {
+                                let t = if self
+                                    .enemies
+                                    .get(self.cursor_target)
+                                    .map(|e| e.alive)
+                                    .unwrap_or(false)
+                                {
+                                    self.cursor_target
+                                } else {
+                                    self.enemies.iter().position(|e| e.alive).unwrap_or(0)
+                                };
+                                // Real ROM attack IDs: SwdTech Dispatch=0x55, Throw=0xEF, Tools AutoCrossbow=0x66, Blitz Pummel=0x5D
+                                let atk_id = match cmd_id {
+                                    7 => 0x55,
+                                    9 => 0x66,
+                                    10 => 0x5D,
+                                    _ => 0xEF,
+                                };
+                                self.execute_attack_targeted(rom, true, slot, false, t, atk_id, rules);
+                            }
                             BattleAction::Defend => {
                                 self.party[slot].defending = true;
                             }
@@ -928,6 +1100,33 @@ impl BattleState {
 
         let is_magical = attack_id != 0xEF;
         let is_heal = matches!(attack_id, 0x8B | 0x2D | 0x2E | 0x2F | 0x30 | 0x31);
+        // Runic (Celes): absorb incoming enemy magical attack as MP!
+        if !attacker_is_party && is_magical {
+            if let Some(rslot) = self.runic_slot.take() {
+                if self.party.get(rslot).map(|u| u.alive).unwrap_or(false) {
+                    let mp_gain = atk_prop.as_ref().map(|a| a.mp_cost as i32).unwrap_or(10).max(8);
+                    let u = &mut self.party[rslot];
+                    u.stats.mp = (u.stats.mp + mp_gain).min(u.stats.max_mp);
+                    let tx = ((u.x.max(8) as usize) / 8).min(25);
+                    let ty = ((u.y.max(8) as usize) / 8).min(17);
+                    self.floating_damages.push(FloatingDamage {
+                        tile_x: tx,
+                        tile_y: ty,
+                        text: format!("+{mp_gain}MP"),
+                        frames_left: 45,
+                    });
+                    self.combat_log
+                        .push(format!("{} absorbed spell (+{mp_gain} MP)!", u.stats.name));
+                    return DamageOutcome {
+                        hit: true,
+                        damage: 0,
+                        healed: true,
+                        critical: false,
+                        log_note: format!("Runic +{mp_gain}MP"),
+                    };
+                }
+            }
+        }
         let ctx = AttackContext {
             attack_id,
             is_magical,
@@ -959,20 +1158,42 @@ impl BattleState {
         };
 
         let mut outcome = rules.resolve_attack(&attacker_stats, &defender_stats, &ctx, rng);
+        if attacker_is_party && attacker_stats.morph_active && !outcome.healed {
+            outcome.damage = outcome.damage.saturating_mul(2).min(9999);
+        }
         if !outcome.healed && !is_magical && defender_defending {
             outcome.damage /= 2;
         }
 
         if !target_is_party {
-            let def = &mut self.enemies[target_idx];
-            if outcome.healed {
-                def.stats.hp = (def.stats.hp + outcome.damage).min(def.stats.max_hp);
-            } else {
-                def.stats.hp = (def.stats.hp - outcome.damage).max(0);
-                if def.stats.hp == 0 && def.alive {
-                    def.alive = false;
-                    self.exp_earned += def.exp_reward as u32;
-                    self.gil_earned += def.gil_reward as u32;
+            let mut died_mid = None;
+            {
+                let def = &mut self.enemies[target_idx];
+                if outcome.healed {
+                    def.stats.hp = (def.stats.hp + outcome.damage).min(def.stats.max_hp);
+                } else {
+                    def.stats.hp = (def.stats.hp - outcome.damage).max(0);
+                    if def.stats.hp == 0 && def.alive {
+                        def.alive = false;
+                        self.exp_earned += def.exp_reward as u32;
+                        self.gil_earned += def.gil_reward as u32;
+                        died_mid = def.monster_id;
+                    }
+                }
+            }
+            if let Some(mid) = died_mid {
+                let drop_roll = self.next_rng_u8();
+                if let Ok(mi) = MonsterItems::decode(rom, mid as usize) {
+                    let drop_id = if drop_roll < 32 && mi.drop_rare != 0xFF {
+                        Some(mi.drop_rare)
+                    } else if mi.drop_common != 0xFF {
+                        Some(mi.drop_common)
+                    } else {
+                        None
+                    };
+                    if let Some(id) = drop_id {
+                        self.drops_earned.push(id);
+                    }
                 }
             }
         } else {
@@ -1294,14 +1515,20 @@ impl BattleState {
         if let Some(slot) = self.active_actor_slot {
             match self.ui_phase {
                 BattleUiPhase::Command => {
-                    let cmds = if self.party[slot].is_magitek {
-                        ["FireBeam", "IceBeam", "BoltBeam", "HealFrc"]
+                    if self.party[slot].is_magitek {
+                        let cmds = ["FireBeam", "IceBeam", "BoltBeam", "HealFrc"];
+                        for (i, c) in cmds.iter().enumerate() {
+                            let prefix = if i == self.cursor_cmd { ">" } else { " " };
+                            draw_bg3_text_box(ppu, 1, 20 + i, 10, &format!("{prefix}{c}"));
+                        }
                     } else {
-                        ["Fight", "Magic", "Item", "Defend"]
-                    };
-                    for (i, c) in cmds.iter().enumerate() {
-                        let prefix = if i == self.cursor_cmd { ">" } else { " " };
-                        draw_bg3_text_box(ppu, 1, 20 + i, 10, &format!("{prefix}{c}"));
+                        for i in 0..4usize {
+                            let cmd_id = self.party[slot].stats.battle_cmds[i];
+                            let name = decode_battle_cmd_name(rom, cmd_id as usize)
+                                .unwrap_or_else(|_| "Fight".to_string());
+                            let prefix = if i == self.cursor_cmd { ">" } else { " " };
+                            draw_bg3_text_box(ppu, 1, 20 + i, 10, &format!("{prefix}{name}"));
+                        }
                     }
                 }
                 BattleUiPhase::MagicSelect => {
@@ -1400,6 +1627,10 @@ fn monster_to_unit(
             back_row: false,
             is_undead: (m.monster_flags & 0x80) != 0,
             exp: 0,
+            battle_cmds: [0, 2, 1, 21],
+            esper: None,
+            spell_progress: Vec::new(),
+            morph_active: false,
         },
         atb: (slot as u32) * 8000,
         alive: m.hp > 0,

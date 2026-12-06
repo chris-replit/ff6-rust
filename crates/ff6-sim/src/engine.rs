@@ -272,6 +272,8 @@ impl Ff6Engine {
                     member.stamina = ch.stamina;
                     member.mag_pwr = ch.mag_pwr;
                     member.exp = ch.exp;
+                    member.battle_cmds = ch.battle_cmds;
+                    member.esper = (ch.esper != 0xFF).then_some(ch.esper);
                     if let Some(lo) = self.menu.loadouts.get_mut(i) {
                         lo.r_hand = (ch.weapon != 0xFF).then_some(ch.weapon);
                         lo.l_hand = (ch.shield != 0xFF).then_some(ch.shield);
@@ -364,6 +366,8 @@ impl Ff6Engine {
             ch.stamina = member.stamina;
             ch.mag_pwr = member.mag_pwr;
             ch.exp = member.exp;
+            ch.battle_cmds = member.battle_cmds;
+            ch.esper = member.esper.unwrap_or(0xFF);
             if let Some(lo) = self.menu.loadouts.get(i) {
                 ch.weapon = lo.r_hand.unwrap_or(0xFF);
                 ch.shield = lo.l_hand.unwrap_or(0xFF);
@@ -516,24 +520,70 @@ impl Ff6Engine {
                     }
                     if outcome == crate::battle::BattleOutcome::Victory {
                         self.gil = self.gil.saturating_add(self.battle.gil_earned);
+                        // Award real ROM monster drops (`MonsterItems`, $CF/3000)
+                        let drops = std::mem::take(&mut self.battle.drops_earned);
+                        for drop_id in drops {
+                            self.add_inventory_item(drop_id, 1);
+                        }
+                        let ap = self.battle.ap_earned;
                         let alive_count = self.party.iter().filter(|m| m.hp > 0).count().max(1) as u32;
                         let exp_share = self.battle.exp_earned / alive_count;
-                        if exp_share > 0 {
-                            let mut leveled = Vec::new();
-                            for member in &mut self.party {
-                                if member.hp <= 0 || member.level >= 99 {
-                                    continue;
+                        let mut leveled = Vec::new();
+                        for member in &mut self.party {
+                            if member.hp <= 0 {
+                                continue;
+                            }
+                            // Apply Magic Points (AP) to equipped Esper (`EsperData`, $D8/6E00)
+                            if ap > 0 {
+                                if let Some(esper_id) = member.esper {
+                                    if let Ok(ep) = ff6_rom::battle::EsperProp::decode(&self.rom, esper_id as usize) {
+                                        if member.spell_progress.len() < 54 {
+                                            member.spell_progress.resize(54, 0);
+                                        }
+                                        for &(rate, spell_id) in &ep.spells {
+                                            if rate > 0 && (spell_id as usize) < 54 {
+                                                let cur = member.spell_progress[spell_id as usize];
+                                                let add = ap.saturating_mul(rate);
+                                                member.spell_progress[spell_id as usize] =
+                                                    cur.saturating_add(add).min(100);
+                                            }
+                                        }
+                                    }
                                 }
+                            }
+                            if exp_share > 0 && member.level < 99 {
                                 member.exp = member.exp.saturating_add(exp_share);
                                 while member.level < 99 {
                                     let req = ff6_rom::battle::read_level_up_exp(&self.rom, member.level)
                                         .unwrap_or(u32::MAX);
                                     if member.exp >= req && req > 0 {
                                         member.level += 1;
-                                        let hp_gain = ff6_rom::battle::read_hp_growth(&self.rom, member.level)
+                                        let mut hp_gain = ff6_rom::battle::read_hp_growth(&self.rom, member.level)
                                             .unwrap_or(10) as i32;
-                                        let mp_gain = ff6_rom::battle::read_mp_growth(&self.rom, member.level)
+                                        let mut mp_gain = ff6_rom::battle::read_mp_growth(&self.rom, member.level)
                                             .unwrap_or(4) as i32;
+                                        // Apply equipped Esper level-up stat bonus (`EsperProp.level_bonus`)
+                                        if let Some(esper_id) = member.esper {
+                                            if let Ok(ep) = ff6_rom::battle::EsperProp::decode(&self.rom, esper_id as usize) {
+                                                match ep.level_bonus {
+                                                    0x00 => hp_gain += (hp_gain / 10).max(1),
+                                                    0x01 => hp_gain += (hp_gain * 3 / 10).max(2),
+                                                    0x02 => hp_gain += (hp_gain / 2).max(3),
+                                                    0x03 => mp_gain += (mp_gain / 10).max(1),
+                                                    0x04 => mp_gain += (mp_gain * 3 / 10).max(2),
+                                                    0x05 => mp_gain += (mp_gain / 2).max(3),
+                                                    0x09 => member.vigor = member.vigor.saturating_add(1),
+                                                    0x0A => member.vigor = member.vigor.saturating_add(2),
+                                                    0x0B => member.speed = member.speed.saturating_add(1),
+                                                    0x0C => member.speed = member.speed.saturating_add(2),
+                                                    0x0D => member.stamina = member.stamina.saturating_add(1),
+                                                    0x0E => member.stamina = member.stamina.saturating_add(2),
+                                                    0x0F => member.mag_pwr = member.mag_pwr.saturating_add(1),
+                                                    0x10 => member.mag_pwr = member.mag_pwr.saturating_add(2),
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
                                         member.max_hp = (member.max_hp + hp_gain).min(9999);
                                         member.hp = (member.hp + hp_gain).min(member.max_hp);
                                         member.max_mp = (member.max_mp + mp_gain).min(999);
@@ -544,9 +594,9 @@ impl Ff6Engine {
                                     }
                                 }
                             }
-                            if !leveled.is_empty() {
-                                self.log("level_up", leveled.join(", "));
-                            }
+                        }
+                        if !leveled.is_empty() {
+                            self.log("level_up", leveled.join(", "));
                         }
                     }
                     self.mode = GameMode::Field;
@@ -1062,6 +1112,10 @@ fn build_opening_party(rom: &Rom) -> Vec<CombatantStats> {
                 back_row: false,
                 is_undead: false,
                 exp: 0,
+                battle_cmds: [0, 2, 1, 21],
+                esper: None,
+                spell_progress: vec![0u8; 54],
+                morph_active: false,
             }
         })
         .collect()

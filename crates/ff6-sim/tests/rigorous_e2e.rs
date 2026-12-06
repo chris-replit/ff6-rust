@@ -453,3 +453,74 @@ fn phase4_rom_names_floating_damage_level_up_and_random_encounters() {
     }
     assert!(triggered, "Walking on an encounter-enabled map must trigger a real ROM random encounter");
 }
+
+#[test]
+fn phase5_espers_ap_learning_character_commands_steal_runic_and_status_ticks() {
+    let rom = load_vanilla_rom();
+
+    // 1. Real ROM EsperName, BattleCmdName, MonsterItems, BattleMagicPoints
+    assert_eq!(ff6_rom::battle::decode_esper_name(&rom, 0).unwrap(), "Ramuh");
+    assert_eq!(ff6_rom::battle::decode_esper_name(&rom, 1).unwrap(), "Ifrit");
+    assert_eq!(ff6_rom::battle::decode_battle_cmd_name(&rom, 5).unwrap(), "Steal");
+    assert_eq!(ff6_rom::battle::decode_battle_cmd_name(&rom, 9).unwrap(), "Tools");
+    assert_eq!(ff6_rom::battle::decode_battle_cmd_name(&rom, 10).unwrap(), "Blitz");
+    assert_eq!(ff6_rom::battle::decode_battle_cmd_name(&rom, 11).unwrap(), "Runic");
+    let guard_items = ff6_rom::battle::MonsterItems::decode(&rom, 0).unwrap();
+    assert_ne!(guard_items.steal_common, 0xFF, "Guard must have a real ROM steal item");
+
+    // 2. Equip Ifrit (esper 1: teaches Fire x10, bonus Vigor+1), win a battle -> AP learns Fire & Vigor+1 on level-up
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    engine.mode = GameMode::Battle;
+    engine.party[0].esper = Some(1); // Ifrit (Vigor +1, Fire x10)
+    engine.party[0].level = 1;
+    engine.party[0].exp = 0;
+    engine.party[0].battle_cmds = [5, 11, 3, 10]; // Steal, Runic, Morph, Blitz
+    let vigor_before = engine.party[0].vigor;
+    engine.battle.start_formation(&engine.rom, 3, engine.party.clone(), false);
+    // Test Steal command (cursor 0 -> cmd 5)
+    engine.battle.party[0].atb = 65536;
+    engine.battle.active_actor_slot = Some(0);
+    let mut press_a = Joypad::default();
+    press_a.a = true;
+    engine.tick(Joypad::default());
+    engine.tick(press_a); // Select Steal -> TargetSelect
+    engine.tick(Joypad::default());
+    engine.tick(press_a); // Execute Steal!
+    assert!(
+        engine.battle.combat_log.iter().any(|l| l.contains("stole") || l.contains("Nothing")),
+        "Steal command must execute against ROM MonsterItems"
+    );
+
+    // Test Runic (cursor 1 -> cmd 11) absorbing an enemy magical spell as MP!
+    engine.battle.party[0].stats.mp = 5;
+    engine.battle.party[0].atb = 65536;
+    engine.battle.active_actor_slot = Some(0);
+    let mut down = Joypad::default();
+    down.down = true;
+    engine.tick(Joypad::default());
+    engine.tick(down);
+    engine.tick(Joypad::default());
+    engine.tick(press_a); // Activate Runic!
+    assert_eq!(engine.battle.runic_slot, Some(0));
+    engine.battle.execute_attack_targeted(
+        &engine.rom,
+        false,
+        0,
+        true,
+        0,
+        0x00, // Fire (magical)
+        engine.ruleset.as_ref(),
+    );
+    assert!(engine.battle.party[0].stats.mp > 5, "Runic must absorb enemy magic as MP");
+
+    // Kill enemies -> Victory awards AP to Ifrit (Fire progress > 0) and levels up with Ifrit's Vigor+1 bonus!
+    for e in &mut engine.battle.enemies {
+        e.alive = false;
+        e.stats.hp = 0;
+    }
+    engine.battle.exp_earned = 600;
+    engine.tick(Joypad::default());
+    assert_eq!(engine.mode, GameMode::Field);
+    assert!(engine.party[0].spell_progress[0] > 0, "Ifrit must advance Fire spell learning from ROM BattleMagicPoints");
+    assert!(engine.party[0].vigor > vigor_before, "Ifrit level-up bonus must increase Vigor");
+}

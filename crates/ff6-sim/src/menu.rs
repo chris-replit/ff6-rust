@@ -344,8 +344,10 @@ impl MenuState {
                                     .saturating_add(caster.mag_pwr as i32 * 2)
                                     .max(40);
                                 caster.hp = (caster.hp + heal).min(caster.max_hp);
+                                let sname = ff6_rom::battle::decode_magic_name(rom, spell_id as usize)
+                                    .unwrap_or_else(|_| format!("Spell#{spell_id}"));
                                 self.status_message =
-                                    format!("Cast Spell#{spell_id} (-{cost}MP +{heal}HP)");
+                                    format!("Cast {sname} (-{cost}MP +{heal}HP)");
                                 self.last_sfx = Some(0x24);
                             } else {
                                 self.status_message = "Not enough MP".to_string();
@@ -366,9 +368,12 @@ impl MenuState {
                         if let Ok(esper) = EsperProp::decode(rom, esper_id as usize) {
                             let slot = self.char_index.min(3);
                             self.loadouts[slot].esper = Some(esper.id);
+                            party[self.char_index].esper = Some(esper.id);
+                            let ename = ff6_rom::battle::decode_esper_name(rom, esper.id as usize)
+                                .unwrap_or_else(|_| format!("Esper#{}", esper.id));
                             self.status_message = format!(
-                                "{} equipped Esper#{} (bonus {})",
-                                party[self.char_index].name, esper.id, esper.level_bonus
+                                "{} equipped {ename} (bonus {})",
+                                party[self.char_index].name, esper.level_bonus
                             );
                             self.last_sfx = Some(0x24);
                         }
@@ -662,15 +667,14 @@ impl MenuState {
                 } else {
                     for (i, &(id, qty)) in inventory.iter().enumerate().take(8) {
                         let p = if i == self.cursor { ">" } else { " " };
-                        let pwr = ItemProp::decode(rom, id as usize)
-                            .map(|it| it.power)
-                            .unwrap_or(0);
+                        let name = ff6_rom::battle::decode_item_name(rom, id as usize)
+                            .unwrap_or_else(|_| format!("Item#{id:03}"));
                         draw_bg3_text_box(
                             ppu,
                             2,
                             5 + i * 2,
                             26,
-                            &format!("{p}Item#{id:03} x{qty:02} Pwr:{pwr}"),
+                            &format!("{p}{name:<13} x{qty:02}"),
                         );
                     }
                 }
@@ -689,12 +693,14 @@ impl MenuState {
                         let mp = AttackProp::decode(rom, spell_id as usize)
                             .map(|a| a.mp_cost)
                             .unwrap_or(0);
+                        let sname = ff6_rom::battle::decode_magic_name(rom, spell_id as usize)
+                            .unwrap_or_else(|_| format!("Spell#{spell_id:02}"));
                         draw_bg3_text_box(
                             ppu,
                             2,
                             5 + i * 2,
                             26,
-                            &format!("{p}Spell#{spell_id:02} MP:{mp:02} Lv:{req_lv}"),
+                            &format!("{p}{sname:<8} MP:{mp:02} Lv:{req_lv}"),
                         );
                     }
                 } else {
@@ -702,6 +708,8 @@ impl MenuState {
                     for (row, eid) in (start..(start + 8).min(ESPER_COUNT)).enumerate() {
                         let p = if eid == self.cursor { ">" } else { " " };
                         let eq = if active_loadout.esper == Some(eid as u8) { "*" } else { " " };
+                        let ename = ff6_rom::battle::decode_esper_name(rom, eid)
+                            .unwrap_or_else(|_| format!("Esper#{eid:02}"));
                         let bonus = EsperProp::decode(rom, eid)
                             .map(|e| e.level_bonus)
                             .unwrap_or(0);
@@ -710,7 +718,7 @@ impl MenuState {
                             2,
                             5 + row * 2,
                             26,
-                            &format!("{p}{eq}Esper#{eid:02} Bonus:{bonus}"),
+                            &format!("{p}{eq}{ename:<9} Bonus:{bonus}"),
                         );
                     }
                 }
@@ -735,7 +743,10 @@ impl MenuState {
                 for (i, (label, item)) in slots.iter().enumerate() {
                     let p = if i == self.cursor { ">" } else { " " };
                     let val = item
-                        .map(|id| format!("Item#{id:03}"))
+                        .map(|id| {
+                            ff6_rom::battle::decode_item_name(rom, id as usize)
+                                .unwrap_or_else(|_| format!("Item#{id:03}"))
+                        })
                         .unwrap_or_else(|| "Empty".to_string());
                     draw_bg3_text_box(ppu, 2, 6 + i * 3, 26, &format!("{p}{label}: {val}"));
                 }
@@ -751,7 +762,10 @@ impl MenuState {
                 for (i, (label, item)) in slots.iter().enumerate() {
                     let p = if i == self.cursor % 2 { ">" } else { " " };
                     let val = item
-                        .map(|id| format!("Relic#{id:03}"))
+                        .map(|id| {
+                            ff6_rom::battle::decode_item_name(rom, id as usize)
+                                .unwrap_or_else(|_| format!("Relic#{id:03}"))
+                        })
                         .unwrap_or_else(|| "Empty".to_string());
                     draw_bg3_text_box(ppu, 2, 7 + i * 4, 26, &format!("{p}{label}: {val}"));
                 }

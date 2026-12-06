@@ -803,6 +803,11 @@ pub const MAGIC_NAME_ADDR: u32 = 0xE6_F567;
 pub const MAGIC_NAME_LEN: usize = 7;
 pub const ITEM_NAME_ADDR: u32 = 0xD2_B300;
 pub const ITEM_NAME_LEN: usize = 13;
+pub const ESPER_NAME_ADDR: u32 = 0xE6_F6E1;
+pub const ESPER_NAME_LEN: usize = 8;
+pub const BATTLE_CMD_NAME_ADDR: u32 = 0xD8_CEA0;
+pub const BATTLE_CMD_NAME_LEN: usize = 7;
+pub const BATTLE_MAGIC_POINTS_ADDR: u32 = 0xDF_B400;
 pub const BATTLE_GROUPS_ADDR: u32 = 0xCF_4800;
 pub const MONSTER_GFX_PROP_ADDR: u32 = 0xD2_7000;
 pub const MONSTER_PAL_ADDR: u32 = 0xD2_7820;
@@ -881,6 +886,43 @@ pub fn read_hp_growth(rom: &Rom, new_level: u8) -> Result<u8> {
 pub fn read_mp_growth(rom: &Rom, new_level: u8) -> Result<u8> {
     let idx = (new_level.clamp(2, 99) - 2) as u32;
     rom.hirom_u8(MP_GROWTH_ADDR + idx)
+}
+
+/// Decode an Esper's real English name from `EsperName` (`$E6/F6E1`, 8 bytes per entry).
+pub fn decode_esper_name(rom: &Rom, esper_id: usize) -> Result<String> {
+    if esper_id >= ESPER_COUNT {
+        return Err(RomError::IndexOutOfRange {
+            table: "EsperName",
+            index: esper_id,
+            count: ESPER_COUNT,
+        });
+    }
+    let raw = rom.hirom_slice(
+        ESPER_NAME_ADDR + (esper_id * ESPER_NAME_LEN) as u32,
+        ESPER_NAME_LEN,
+    )?;
+    Ok(crate::codec::text::decode_fixed_text_en(raw))
+}
+
+/// Decode a battle command's real English name from `BattleCmdName` (`$D8/CEA0`, 7 bytes/entry).
+pub fn decode_battle_cmd_name(rom: &Rom, cmd_id: usize) -> Result<String> {
+    if cmd_id >= 32 {
+        return Err(RomError::IndexOutOfRange {
+            table: "BattleCmdName",
+            index: cmd_id,
+            count: 32,
+        });
+    }
+    let raw = rom.hirom_slice(
+        BATTLE_CMD_NAME_ADDR + (cmd_id * BATTLE_CMD_NAME_LEN) as u32,
+        BATTLE_CMD_NAME_LEN,
+    )?;
+    Ok(crate::codec::text::decode_fixed_text_en(raw))
+}
+
+/// Read the Magic Points (AP) rewarded by winning `formation_id` (`BattleMagicPoints`, `$DF/B400`).
+pub fn read_battle_magic_points(rom: &Rom, formation_id: u16) -> Result<u8> {
+    rom.hirom_u8(BATTLE_MAGIC_POINTS_ADDR + (formation_id as u32))
 }
 
 /// Decoded ROM monster battle graphics (`MonsterGfxProp` + `MonsterGfx` + `MonsterPal` + `MonsterStencil`).
