@@ -951,7 +951,8 @@ impl FieldState {
         // Populate OAM sprites using real ROM `MapSpriteGfx` (16x24) or `vehicle.4bpp` (32x32 Magitek Armor)
         let mut oam_idx = 0usize;
         let veh_gfx = read_vehicle_gfx(rom).ok();
-        for actor in actors.iter().filter(|a| a.visible).take(32) {
+        let mut actor_slot = 0u16;
+        for actor in actors.iter().filter(|a| a.visible).take(16) {
             let sx = (actor.x - self.camera_x).round() as i16;
             let sy = (actor.y - self.camera_y).round() as i16;
             if sx > -24 && sx < SCREEN_WIDTH as i16 + 24 && sy > -24 && sy < SCREEN_HEIGHT as i16 + 24 {
@@ -988,20 +989,35 @@ impl FieldState {
                             }
                         }
                     }
-                } else if oam_idx < 128 {
-                    let tile = 64 + (actor.sprite_id as u16) * 8;
-                    ppu.oam[oam_idx] = OamEntry {
-                        x: sx,
-                        y: sy,
-                        tile,
-                        palette: actor.palette & 7,
-                        priority: 2,
-                        hflip: actor.facing == 3,
-                        vflip: false,
-                        large: true,
-                        visible: true,
-                    };
-                    oam_idx += 1;
+                } else if oam_idx + 6 <= 128 {
+                    let walk_step = ((actor.x.abs() + actor.y.abs()) as u32 / 6) as u8;
+                    let (pose_id, hflip) = field_walk_pose_id(actor.facing & 3, walk_step);
+                    let tile_base = 0x20u16 + actor_slot * 8;
+                    if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, actor.sprite_id, pose_id) {
+                        for (t, bytes) in pose_tiles.iter().enumerate() {
+                            ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
+                        }
+                        let layout = if hflip {
+                            [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8), (7, 0, 16), (6, 8, 16)]
+                        } else {
+                            [(2, 0, 0), (3, 8, 0), (4, 0, 8), (5, 8, 8), (6, 0, 16), (7, 8, 16)]
+                        };
+                        for (t, ox, oy) in layout {
+                            ppu.oam[oam_idx] = OamEntry {
+                                x: sx + ox,
+                                y: (sy - 8) + oy,
+                                tile: tile_base + t,
+                                palette: actor.palette & 7,
+                                priority: 2,
+                                hflip,
+                                vflip: false,
+                                large: false,
+                                visible: true,
+                            };
+                            oam_idx += 1;
+                        }
+                        actor_slot = actor_slot.saturating_add(1);
+                    }
                 }
             }
         }
@@ -1094,14 +1110,16 @@ impl FieldState {
 
         // Clear and draw BG3 dialog / caption text using real ROM `small_font.en.2bpp`
         clear_bg3(ppu);
+        let saved_bg3_pal = [ppu.cgram[1], ppu.cgram[2], ppu.cgram[3]];
         if let Some(dlg) = &self.dialog {
-            let row_start: usize = if dlg.bottom_window { 21 } else { 11 };
-            let visible: String = dlg.text.chars().take(dlg.revealed_chars).collect();
-            // Ensure crisp white text (color 3) with black outline (color 1) over FF6 royal-blue dialog box (color 2)
-            if self.fade_level > 0 {
-                ppu.cgram[1] = 0x0421;
+            let row_start: usize = if dlg.bottom_window { 21 } else { 10 };
+            let formatted = format_dialog_for_display(&dlg.text, 28);
+            let visible: String = formatted.chars().take(dlg.revealed_chars).collect();
+            // Always ensure crisp white text (color 3) with black outline (color 1) for both captions and dialog
+            ppu.cgram[1] = 0x0421;
+            ppu.cgram[3] = 0x7FFF;
+            if dlg.bottom_window && self.fade_level > 0 {
                 ppu.cgram[2] = 0x4800;
-                ppu.cgram[3] = 0x7FFF;
                 // Upload solid color-2 tile at BG3 tile 0xFD (plane0 = 0x00, plane1 = 0xFF per row)
                 let mut bg_tile = [0u8; 16];
                 for r in 0..8 {
@@ -1122,6 +1140,9 @@ impl FieldState {
         }
 
         ppu.render_frame(fb);
+        ppu.cgram[1] = saved_bg3_pal[0];
+        ppu.cgram[2] = saved_bg3_pal[1];
+        ppu.cgram[3] = saved_bg3_pal[2];
     }
 
     fn render_mode7(&self, ppu: &mut SPpu, fb: &mut [u8]) {
@@ -1331,6 +1352,68 @@ pub fn clear_bg3(ppu: &mut SPpu) {
     for i in 0..1024 {
         ppu.vram[base + i] = 0x00FF; // blank tile
     }
+}
+
+/// Strip FF6 dialog control tags (`{n}`, `{tab:N}`, `{wait:N}`, `{page}`, `{pause}`, `{terra}`, etc.)
+/// into clean display lines wrapped on word boundaries at `max_width` columns.
+pub fn format_dialog_for_display(raw: &str, max_width: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '{' {
+            let mut tag = String::new();
+            for tc in chars.by_ref() {
+                if tc == '}' {
+                    break;
+                }
+                tag.push(tc);
+            }
+            match tag.as_str() {
+                "n" => cleaned.push('\n'),
+                "terra" => cleaned.push_str("Terra"),
+                "locke" => cleaned.push_str("Locke"),
+                "cyan" => cleaned.push_str("Cyan"),
+                "shadow" => cleaned.push_str("Shadow"),
+                "edgar" => cleaned.push_str("Edgar"),
+                "sabin" => cleaned.push_str("Sabin"),
+                "celes" => cleaned.push_str("Celes"),
+                "strago" => cleaned.push_str("Strago"),
+                "relm" => cleaned.push_str("Relm"),
+                "setzer" => cleaned.push_str("Setzer"),
+                "mog" => cleaned.push_str("Mog"),
+                "gau" => cleaned.push_str("Gau"),
+                "gogo" => cleaned.push_str("Gogo"),
+                "umaro" => cleaned.push_str("Umaro"),
+                _ => {
+                    // Strip {wait:...}, {tab:...}, {page}, {pause}, {choice}, {ctrl:...}, etc.
+                }
+            }
+        } else {
+            cleaned.push(ch);
+        }
+    }
+
+    // Word-wrap each explicit line cleanly on spaces so words never break mid-word
+    let mut out = String::with_capacity(cleaned.len());
+    for (li, raw_line) in cleaned.split('\n').enumerate() {
+        if li > 0 {
+            out.push('\n');
+        }
+        let mut col = 0usize;
+        for word in raw_line.split_whitespace() {
+            let wlen = word.chars().count();
+            if col > 0 && col + 1 + wlen > max_width {
+                out.push('\n');
+                col = 0;
+            } else if col > 0 {
+                out.push(' ');
+                col += 1;
+            }
+            out.push_str(word);
+            col += wlen;
+        }
+    }
+    out
 }
 
 /// Draw text onto BG3 tilemap using real ROM `small_font.en.2bpp` tiles (`$C4/87C0`).
