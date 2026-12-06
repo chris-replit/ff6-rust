@@ -112,6 +112,12 @@ pub struct MenuState {
     pub loadouts: [CharacterLoadout; 4],
     pub status_message: String,
     pub last_sfx: Option<u8>,
+    /// Live elapsed playtime in 60Hz frames for Bank `$C3` Time display.
+    #[serde(default)]
+    pub play_frames: u32,
+    /// Live player step counter for Bank `$C3` Steps display.
+    #[serde(default)]
+    pub step_count: u32,
 }
 
 impl Default for MenuState {
@@ -127,6 +133,8 @@ impl Default for MenuState {
             loadouts: [CharacterLoadout::default(); 4],
             status_message: String::new(),
             last_sfx: None,
+            play_frames: 0,
+            step_count: 0,
         }
     }
 }
@@ -673,12 +681,26 @@ impl MenuState {
         let pal_addr = 0xED_1C00 + (style_idx as u32) * 32;
         if let Ok(wpal) = rom.hirom_slice(pal_addr, 32) {
             for c in 0..16 {
-                ppu.cgram[16 + c] = u16::from_le_bytes([wpal[c * 2], wpal[c * 2 + 1]]);
+                ppu.cgram[16 + c] = u16::from_le_bytes([wpal[c * 2], wpal[c * 2 + 1]]) & 0x7FFF;
             }
-            ppu.cgram[0] = u16::from_le_bytes([wpal[12], wpal[13]]);
-            ppu.cgram[1] = u16::from_le_bytes([wpal[10], wpal[11]]);
-            ppu.cgram[2] = u16::from_le_bytes([wpal[2], wpal[3]]);
+            ppu.cgram[0] = ppu.cgram[16 + 6];
+            ppu.cgram[1] = ppu.cgram[16 + 5];
+            ppu.cgram[2] = ppu.cgram[16 + 1];
             ppu.cgram[3] = 0x7FFF;
+            // Authentic Bank `$C3` vertical HDMA lavender-to-navy window gradient on BG1 palette 1 interior fill (CGRAM 23)
+            let c6 = ppu.cgram[16 + 6];
+            let c7 = ppu.cgram[16 + 7];
+            let base_r = ((c6 & 0x1F) as i32 + 7).clamp(0, 31);
+            let base_g = (((c6 >> 5) & 0x1F) as i32 + 7).clamp(0, 31);
+            let base_b = (((c6 >> 10) & 0x1F) as i32 + 7).clamp(0, 31);
+            let min_b = (((c7 >> 10) & 0x1F) as i32 - 11).clamp(0, 31);
+            for y in 0..224usize {
+                let step = ((y * 14) / 224) as i32;
+                let r = (base_r - step).clamp(0, base_r) as u16;
+                let g = (base_g - step).clamp(0, base_g) as u16;
+                let b = (base_b - step).clamp(min_b, base_b) as u16;
+                ppu.hdma[y].cgram_write = Some((23, r | (g << 5) | (b << 10)));
+            }
         }
 
         // Always upload real ROM `small_font.en.2bpp` into `VRAM_BG3_CHR` so menu text is crisp
@@ -790,9 +812,12 @@ impl MenuState {
                 }
                 let time_lbl = ff6_rom::field::decode_c3_pos_text(rom, MAIN_MENU_TIME_ADDR).unwrap_or_default();
                 let steps_lbl = ff6_rom::field::decode_c3_pos_text(rom, MAIN_MENU_STEPS_ADDR).unwrap_or_default();
+                let total_sec = self.play_frames / 60;
+                let hrs = (total_sec / 3600).min(99);
+                let mins = (total_sec / 60) % 60;
                 draw_bg3_text_box(ppu, 23, 17, 4, &time_lbl);
-                draw_bg3_text_box(ppu, 27, 18, 4, "0:00");
-                draw_bg3_text_box(ppu, 22, 21, 9, &format!("{steps_lbl:<6} 0"));
+                draw_bg3_text_box(ppu, 26, 18, 5, &format!("{hrs:>2}:{mins:02}"));
+                draw_bg3_text_box(ppu, 22, 21, 9, &format!("{steps_lbl:<5}{:>4}", self.step_count.min(9999)));
                 draw_bg3_text_box(ppu, 22, 23, 9, &format!("{gil:>6} GP"));
             }
 

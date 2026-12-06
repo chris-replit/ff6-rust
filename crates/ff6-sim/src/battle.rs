@@ -2766,7 +2766,7 @@ impl BattleState {
                     }
                 }
             };
-            // Left Command/Enemy window (cols 0..=12, rows 19..=26) + Right Party Status window (cols 13..=31, rows 19..=26)
+            // Left Enemy window (cols 0..=12, rows 19..=26) + Right Party Status window (cols 13..=31, rows 19..=26)
             draw_bg3_frame(ppu, 0, 19, 12, 26);
             draw_bg3_frame(ppu, 13, 19, 31, 26);
             // Authentic SNES FF6 top battle message banner during victory
@@ -2802,6 +2802,45 @@ impl BattleState {
             }
         }
 
+        // When a party member's Command popup is open, overlay the SNES Command window at cols 3..=12
+        // (leaving cols 0..=2 of the enemy window peeking out on the left, matching real SNES FF6).
+        if self.victory_frames == 0
+            && self.active_actor_slot.is_some()
+            && matches!(self.ui_phase, BattleUiPhase::Command)
+        {
+            let map_base = crate::field::VRAM_BG3_MAP as usize;
+            for y in 19..=26usize {
+                for x in 3..=12usize {
+                    let tid: u16 = if y == 19 && x == 3 {
+                        0x00F5
+                    } else if y == 19 && x == 12 {
+                        0x00F7
+                    } else if y == 26 && x == 3 {
+                        0x00FA
+                    } else if y == 26 && x == 12 {
+                        0x00FC
+                    } else if y == 19 {
+                        0x00F6
+                    } else if y == 26 {
+                        0x00FB
+                    } else if x == 3 {
+                        0x00F8
+                    } else if x == 12 {
+                        0x00F9
+                    } else {
+                        0x00F4
+                    };
+                    ppu.vram[map_base + y * 32 + x] = 0x2000 | tid;
+                }
+            }
+        }
+
+        // Configure BG3 palette 1 (CGRAM 4..7) for yellow/gold full-ATB bar flash (matching SNES FF6 ready gauge)
+        let atb_pulse = if (self.battle_frames / 8) & 1 == 0 { 0x03FFu16 } else { 0x035Fu16 };
+        ppu.cgram[5] = wpal0[7];
+        ppu.cgram[6] = 0x0256;
+        ppu.cgram[7] = atb_pulse;
+
         let party_rows = [20usize, 21, 22, 23];
         let map_base = crate::field::VRAM_BG3_MAP as usize;
         for (i, p) in self.party.iter().enumerate().take(4) {
@@ -2813,12 +2852,13 @@ impl BattleState {
             draw_bg3_text_box(ppu, 14, party_rows[i], 10, &line);
             // Authentic ROM 6-tile capsule ATB gauge from `small_font.en.2bpp` (`$C4/87C0` tiles 0x79, 0x70..=0x78, 0x7A)
             let fill_px = ((p.atb as usize * 32) / 65535).min(32);
-            ppu.vram[map_base + party_rows[i] * 32 + 24] = 0x2000 | 0x0079; // left rounded cap
+            let atb_attr: u16 = if p.atb >= 65535 && p.stats.hp > 0 { 0x2400 } else { 0x2000 };
+            ppu.vram[map_base + party_rows[i] * 32 + 24] = atb_attr | 0x0079; // left rounded cap
             for s in 0..4usize {
                 let seg = fill_px.saturating_sub(s * 8).min(8) as u16;
-                ppu.vram[map_base + party_rows[i] * 32 + 25 + s] = 0x2000 | (0x0070 + seg);
+                ppu.vram[map_base + party_rows[i] * 32 + 25 + s] = atb_attr | (0x0070 + seg);
             }
-            ppu.vram[map_base + party_rows[i] * 32 + 29] = 0x2000 | 0x007A; // right rounded cap
+            ppu.vram[map_base + party_rows[i] * 32 + 29] = atb_attr | 0x007A; // right rounded cap
         }
 
         // Upload real ROM pointing-hand cursor (`MenuSpriteGfx` $ED/5AC0 tiles 0,1 / 16,17) to OBJ tiles 0x80..0x91
@@ -2854,9 +2894,9 @@ impl BattleState {
                         let cmd_ids = [0usize, 29, 1]; // ROM BattleCmdName ($D8/CEA0): Fight (0), MagiTek (29), Item (1)
                         for (i, &cid) in cmd_ids.iter().enumerate() {
                             let name = decode_battle_cmd_name(rom, cid).unwrap_or_default();
-                            draw_bg3_text_box(ppu, 3, 20 + i, 8, &name);
+                            draw_bg3_text_box(ppu, 5, 20 + i, 7, &name);
                             if i == self.cursor_cmd {
-                                battle_hand_pos = Some((8, ((20 + i) as i16) * 8 - 4));
+                                battle_hand_pos = Some((24, ((20 + i) as i16) * 8 - 4));
                             }
                         }
                     } else {
@@ -2867,9 +2907,9 @@ impl BattleState {
                             }
                             let name = decode_battle_cmd_name(rom, cmd_id as usize)
                                 .unwrap_or_default();
-                            draw_bg3_text_box(ppu, 3, 20 + i, 8, &name);
+                            draw_bg3_text_box(ppu, 5, 20 + i, 7, &name);
                             if i == self.cursor_cmd {
-                                battle_hand_pos = Some((8, ((20 + i) as i16) * 8 - 4));
+                                battle_hand_pos = Some((24, ((20 + i) as i16) * 8 - 4));
                             }
                         }
                     }

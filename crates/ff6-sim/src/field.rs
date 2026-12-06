@@ -78,6 +78,9 @@ pub struct Mode7MarchState {
     /// Opening staff credits decoded directly from `CutsceneProg` (`$7E/5D47` `CreditsTextTbl`).
     #[serde(skip)]
     pub rom_credits: Vec<String>,
+    /// Opening credits font palette decoded directly from `CutsceneProg` (`$7E/6400` `OpeningFontPal`, 8 BGR555 words).
+    #[serde(skip)]
+    pub font_pal: [u16; 8],
 }
 
 impl Default for Mode7MarchState {
@@ -96,6 +99,7 @@ impl Default for Mode7MarchState {
             target_cgram: Vec::new(),
             fixed_color_fog: Vec::new(),
             rom_credits: Vec::new(),
+            font_pal: [0; 8],
         }
     }
 }
@@ -580,6 +584,7 @@ impl FieldState {
                 target_cgram: assets.cgram.to_vec(),
                 fixed_color_fog: assets.fixed_color_fog.to_vec(),
                 rom_credits: assets.credits,
+                font_pal: assets.font_pal,
             };
             // OpeningState_00 starts from BlackPal and fades in via CreateFadePalTask (`opening.asm:148-235`)
             ppu.cgram.fill(0);
@@ -854,7 +859,7 @@ impl FieldState {
         ppu.clear_hdma();
 
         if self.mode7_march.active || self.world_map.active {
-            self.render_mode7(ppu, fb);
+            self.render_mode7(rom, ppu, fb);
             return;
         }
 
@@ -1330,10 +1335,12 @@ impl FieldState {
                         ppu.vram[map_base + y * 32 + x] = 0x2000 | tid;
                     }
                 }
-                // Draw dialog text using the opaque-blue font bank (+0x80)
-                draw_bg3_text_box_offset(ppu, 2, row_start, 28, &visible, 0x80);
+                // Rasterize proportional 12px VWF dialog text from ROM `LargeFontGfx` ($C4/90C0) + `FontWidthTbl` ($C4/8FC0)
+                // directly into BG3 2bpp tiles 0x00..=0x8B (28x5 tiles = 224x40 px), matching SNES `DrawDlgText`.
+                render_vwf_dialog_to_bg3(rom, ppu, 2, row_start, &visible, 2, 1, 3);
             } else {
-                draw_bg3_text_box(ppu, 1, row_start, 30, &visible);
+                // Prologue/caption overlay without window frame: proportional VWF on transparent background
+                render_vwf_dialog_to_bg3(rom, ppu, 2, row_start, &visible, 0, 1, 3);
             }
         }
 
@@ -1343,7 +1350,7 @@ impl FieldState {
         ppu.cgram[3] = saved_bg3_pal[2];
     }
 
-    fn render_mode7(&self, ppu: &mut SPpu, fb: &mut [u8]) {
+    fn render_mode7(&self, rom: &Rom, ppu: &mut SPpu, fb: &mut [u8]) {
         ppu.bg_mode = 7;
         ppu.tm = LAYER_BG1 | LAYER_OBJ;
         if self.mode7_march.active {
@@ -1519,6 +1526,249 @@ impl FieldState {
         }
 
         ppu.render_frame(fb);
+        // Composite real ROM Mode 7 opening credits (`CutsceneProg` $7E/5D47 + `OpeningFontPal` $7E/6400)
+        // using ROM `LargeFontGfx` with authentic 15-frame fade-in/out (starts at frame 240, preserving frame-205 golden).
+        if self.mode7_march.active {
+            if let Some(credit) = self.mode7_march.opening_credit_line() {
+                let phase = (self.mode7_march.frame - 240) % 90;
+                let alpha = if phase < 15 {
+                    (phase as f32) / 15.0
+                } else if phase >= 75 {
+                    ((90 - phase) as f32) / 15.0
+                } else {
+                    1.0
+                };
+                if alpha > 0.01 {
+                    let bgr_to_rgb = |c: u16| -> (u8, u8, u8) {
+                        let r = (((c & 0x1F) * 255) / 31) as u8;
+                        let g = ((((c >> 5) & 0x1F) * 255) / 31) as u8;
+                        let b = ((((c >> 10) & 0x1F) * 255) / 31) as u8;
+                        (r, g, b)
+                    };
+                    let name_fg = bgr_to_rgb(if self.mode7_march.font_pal[1] != 0 {
+                        self.mode7_march.font_pal[1]
+                    } else {
+                        0x7FFF
+                    });
+                    let name_sh = bgr_to_rgb(self.mode7_march.font_pal[3]);
+                    let role_fg = bgr_to_rgb(if self.mode7_march.font_pal[5] != 0 {
+                        self.mode7_march.font_pal[5]
+                    } else {
+                        0x739C
+                    });
+                    let role_sh = bgr_to_rgb(self.mode7_march.font_pal[7]);
+                    if let Some((role, name)) = credit.split_once(": ") {
+                        composite_vwf_centered(rom, fb, &role.to_ascii_lowercase(), 26, role_fg, role_sh, alpha);
+                        composite_vwf_centered(rom, fb, name, 42, name_fg, name_sh, alpha);
+                    } else {
+                        composite_vwf_centered(rom, fb, credit, 34, name_fg, name_sh, alpha);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Rasterize proportional 12px VWF text from ROM `LargeFontGfx` ($C4/90C0) + `FontWidthTbl` ($C4/8FC0)
+/// into a 28x5 tile (224x40 px) BG3 2bpp canvas at tiles `0x00..=0x8B`.
+fn render_vwf_dialog_to_bg3(
+    rom: &Rom,
+    ppu: &mut SPpu,
+    col_start: usize,
+    row_start: usize,
+    text: &str,
+    bg_idx: u8,
+    shadow_idx: u8,
+    fg_idx: u8,
+) {
+    const COLS: usize = 28;
+    const ROWS: usize = 5;
+    const W: usize = COLS * 8;
+    const H: usize = ROWS * 8;
+    let mut canvas = vec![bg_idx; W * H];
+
+    // Measure & wrap lines by exact ROM pixel width (<= 220px per line, up to 3 lines at 13px pitch)
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in text.split('\n') {
+        let mut cur = String::new();
+        let mut cur_w = 0usize;
+        for word in raw_line.split(' ') {
+            let word_w: usize = word
+                .chars()
+                .map(|ch| {
+                    ff6_rom::codec::text::large_font_code(ch)
+                        .and_then(|c| ff6_rom::codec::text::decode_large_font_glyph(rom, c).ok())
+                        .map(|g| g.width.max(3) as usize)
+                        .unwrap_or(5)
+                })
+                .sum();
+            let space_w = if cur.is_empty() { 0 } else { 4 };
+            if !cur.is_empty() && cur_w + space_w + word_w > W - 4 {
+                lines.push(cur);
+                cur = word.to_string();
+                cur_w = word_w;
+            } else {
+                if !cur.is_empty() {
+                    cur.push(' ');
+                    cur_w += 4;
+                }
+                cur.push_str(word);
+                cur_w += word_w;
+            }
+        }
+        lines.push(cur);
+    }
+
+    for (li, line) in lines.iter().take(3).enumerate() {
+        let mut pen_x = 2usize;
+        let base_y = 2 + li * 12;
+        for ch in line.chars() {
+            if ch == ' ' {
+                pen_x += 4;
+                continue;
+            }
+            let Some(code) = ff6_rom::codec::text::large_font_code(ch) else {
+                pen_x += 4;
+                continue;
+            };
+            let Ok(glyph) = ff6_rom::codec::text::decode_large_font_glyph(rom, code) else {
+                continue;
+            };
+            let adv = glyph.width.max(3) as usize;
+            if pen_x + adv > W {
+                break;
+            }
+            // Drop shadow (+1, +1)
+            for gy in 0..11usize {
+                let row_bits = glyph.rows[gy];
+                let sy = base_y + gy + 1;
+                if sy >= H {
+                    continue;
+                }
+                for gx in 0..16usize {
+                    if (row_bits & (0x8000 >> gx)) != 0 {
+                        let sx = pen_x + gx + 1;
+                        if sx < W {
+                            canvas[sy * W + sx] = shadow_idx;
+                        }
+                    }
+                }
+            }
+            // Foreground
+            for gy in 0..11usize {
+                let row_bits = glyph.rows[gy];
+                let py = base_y + gy;
+                if py >= H {
+                    continue;
+                }
+                for gx in 0..16usize {
+                    if (row_bits & (0x8000 >> gx)) != 0 {
+                        let px = pen_x + gx;
+                        if px < W {
+                            canvas[py * W + px] = fg_idx;
+                        }
+                    }
+                }
+            }
+            pen_x += adv;
+        }
+    }
+
+    // Pack 224x40 canvas into 140 SNES 2bpp tiles and upload to VRAM_BG3_CHR tiles 0x00..=0x8B
+    let map_base = VRAM_BG3_MAP as usize;
+    for tr in 0..ROWS {
+        for tc in 0..COLS {
+            let tid = (tr * COLS + tc) as u16;
+            let mut tile = [0u8; 16];
+            for py in 0..8usize {
+                let mut p0 = 0u8;
+                let mut p1 = 0u8;
+                for px in 0..8usize {
+                    let v = canvas[(tr * 8 + py) * W + (tc * 8 + px)];
+                    let bit = 7 - px;
+                    if (v & 1) != 0 {
+                        p0 |= 1 << bit;
+                    }
+                    if (v & 2) != 0 {
+                        p1 |= 1 << bit;
+                    }
+                }
+                tile[py * 2] = p0;
+                tile[py * 2 + 1] = p1;
+            }
+            ppu.upload_vram_bytes(VRAM_BG3_CHR + tid * 8, &tile);
+            let dst_y = row_start + tr;
+            let dst_x = col_start + tc;
+            if dst_y < 28 && dst_x < 32 {
+                ppu.vram[map_base + dst_y * 32 + dst_x] = 0x2000 | tid;
+            }
+        }
+    }
+}
+
+/// Composite centered ROM `LargeFontGfx` text with alpha fade directly onto RGBA8888 framebuffer.
+fn composite_vwf_centered(
+    rom: &Rom,
+    fb: &mut [u8],
+    text: &str,
+    base_y: usize,
+    fg: (u8, u8, u8),
+    sh: (u8, u8, u8),
+    alpha: f32,
+) {
+    let glyphs: Vec<(Option<ff6_rom::codec::text::LargeFontGlyph>, usize)> = text
+        .chars()
+        .map(|ch| {
+            if ch == ' ' {
+                (None, 5)
+            } else if let Some(code) = ff6_rom::codec::text::large_font_code(ch) {
+                if let Ok(g) = ff6_rom::codec::text::decode_large_font_glyph(rom, code) {
+                    let w = g.width.max(3) as usize;
+                    (Some(g), w)
+                } else {
+                    (None, 4)
+                }
+            } else {
+                (None, 4)
+            }
+        })
+        .collect();
+    let total_w: usize = glyphs.iter().map(|(_, w)| *w).sum();
+    let mut pen_x = SCREEN_WIDTH.saturating_sub(total_w) / 2;
+    let blend = |fb: &mut [u8], x: usize, y: usize, col: (u8, u8, u8)| {
+        if x >= SCREEN_WIDTH || y >= SCREEN_HEIGHT {
+            return;
+        }
+        let idx = (y * SCREEN_WIDTH + x) * 4;
+        if idx + 3 >= fb.len() {
+            return;
+        }
+        let inv = 1.0 - alpha;
+        fb[idx] = (fb[idx] as f32 * inv + col.0 as f32 * alpha) as u8;
+        fb[idx + 1] = (fb[idx + 1] as f32 * inv + col.1 as f32 * alpha) as u8;
+        fb[idx + 2] = (fb[idx + 2] as f32 * inv + col.2 as f32 * alpha) as u8;
+        fb[idx + 3] = 255;
+    };
+    for (glyph_opt, adv) in glyphs {
+        if let Some(g) = glyph_opt {
+            for gy in 0..11usize {
+                let row_bits = g.rows[gy];
+                for gx in 0..16usize {
+                    if (row_bits & (0x8000 >> gx)) != 0 {
+                        blend(fb, pen_x + gx + 1, base_y + gy + 1, sh);
+                    }
+                }
+            }
+            for gy in 0..11usize {
+                let row_bits = g.rows[gy];
+                for gx in 0..16usize {
+                    if (row_bits & (0x8000 >> gx)) != 0 {
+                        blend(fb, pen_x + gx, base_y + gy, fg);
+                    }
+                }
+            }
+        }
+        pen_x += adv;
     }
 }
 

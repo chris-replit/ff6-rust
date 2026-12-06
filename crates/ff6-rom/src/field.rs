@@ -632,6 +632,8 @@ pub struct OpeningMarchAssets {
     pub fixed_color_fog: [u8; 224],
     /// Opening staff credits lines decoded directly from `CutsceneProg` (`$7E/5D47` `CreditsTextTbl`).
     pub credits: Vec<String>,
+    /// Opening credits font palette decoded directly from `CutsceneProg` (`$7E/6400` `OpeningFontPal`, 8 BGR555 words).
+    pub font_pal: [u16; 8],
 }
 
 impl OpeningMarchAssets {
@@ -810,6 +812,9 @@ impl OpeningMarchAssets {
             }
         }
 
+        let mut font_pal = [0u16; 8];
+        read_pal(0x1400, &mut font_pal);
+
         Ok(Self {
             m7_tilemap,
             m7_tiles_8bpp,
@@ -823,6 +828,7 @@ impl OpeningMarchAssets {
             horizon_y,
             fixed_color_fog,
             credits,
+            font_pal,
         })
     }
 }

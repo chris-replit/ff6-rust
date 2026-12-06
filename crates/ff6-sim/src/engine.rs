@@ -676,7 +676,9 @@ impl Ff6Engine {
                 if let Some(slot_1based) = save_slot {
                     self.save_to_sram_slot(slot_1based);
                 }
-                self.menu.render(
+                self.menu.play_frames = self.frame as u32;
+        self.menu.step_count = self.steps;
+        self.menu.render(
                     &mut self.ppu,
                     &mut self.framebuffer,
                     &self.rom,

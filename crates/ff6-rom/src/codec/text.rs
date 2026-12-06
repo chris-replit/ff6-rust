@@ -169,6 +169,39 @@ pub fn decode_small_font_glyph(rom: &Rom, ch: char) -> Result<Option<[u8; 64]>> 
     Ok(Some(decode_tile_2bpp(tile_bytes)))
 }
 
+/// Map a Unicode character to its ROM English large proportional dialog font code (`0x20..=0x7F`).
+pub fn large_font_code(ch: char) -> Option<u8> {
+    match ch {
+        'A'..='Z' => Some(0x20 + (ch as u8 - b'A')),
+        'a'..='z' => Some(0x3A + (ch as u8 - b'a')),
+        '0'..='9' => Some(0x54 + (ch as u8 - b'0')),
+        '!' => Some(0x5E),
+        '?' => Some(0x5F),
+        '/' => Some(0x60),
+        ':' => Some(0x61),
+        '"' | '”' => Some(0x62),
+        '\'' | '’' => Some(0x63),
+        '-' | '—' => Some(0x64),
+        '.' => Some(0x65),
+        ',' => Some(0x66),
+        '…' => Some(0x67),
+        ';' => Some(0x68),
+        '#' => Some(0x69),
+        '+' => Some(0x6A),
+        '(' => Some(0x6B),
+        ')' => Some(0x6C),
+        '%' => Some(0x6D),
+        '~' => Some(0x6E),
+        '*' => Some(0x6F),
+        '@' => Some(0x70),
+        '=' => Some(0x72),
+        '“' => Some(0x73),
+        '×' => Some(0x77),
+        ' ' => Some(0x7F),
+        _ => None,
+    }
+}
+
 /// Large proportional dialog font glyph (1bpp 16x11, 22 bytes/glyph) + proportional width.
 #[derive(Debug, Clone)]
 pub struct LargeFontGlyph {
@@ -185,7 +218,7 @@ pub fn decode_large_font_glyph(rom: &Rom, code: u8) -> Result<LargeFontGlyph> {
         let glyph_idx = (code - 0x20) as u32;
         let bytes = rom.hirom_slice(LARGE_FONT_GFX_ADDR + glyph_idx * 22, 22)?;
         for y in 0..11 {
-            rows[y] = u16::from_be_bytes([bytes[y * 2], bytes[y * 2 + 1]]);
+            rows[y] = u16::from_le_bytes([bytes[y * 2], bytes[y * 2 + 1]]) << 4;
         }
     }
     Ok(LargeFontGlyph { code, width, rows })
