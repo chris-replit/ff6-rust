@@ -94,6 +94,27 @@ impl Default for Mode7MarchState {
     }
 }
 
+impl Mode7MarchState {
+    /// Opening Narshe Snowfield staff credit overlay synced to the Magitek March timeline
+    /// (starts at frame 240, after the SNES9x frame-205 golden keyframe).
+    pub fn opening_credit_line(&self) -> Option<&'static str> {
+        if !self.active || self.frame < 240 {
+            return None;
+        }
+        const CREDITS: &[&str] = &[
+            "PRODUCER: HIRONOBU SAKAGUCHI",
+            "DIRECTOR: YOSHINORI KITASE",
+            "DIRECTOR: HIROYUKI ITOU",
+            "MUSIC: NOBUO UEMATSU",
+            "CHARACTER DESIGN: YOSHITAKA AMANO",
+            "BATTLE DIRECTOR: HIROYUKI ITOU",
+            "FINAL FANTASY VI",
+        ];
+        let idx = ((self.frame - 240) / 90) as usize;
+        CREDITS.get(idx).copied()
+    }
+}
+
 /// Mode 7 World Map + Airship state backed by real ROM World of Balance data
 /// (`$EE/D434` tilemap, `$EF/114F` tiles, `$D2/EC00` palette, `$EE/C702` Airship 4bpp gfx).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,9 +125,13 @@ pub struct WorldMapState {
     pub y: f32,
     pub heading_deg: f32,
     pub altitude: f32,
+    #[serde(default)]
+    pub target_altitude: f32,
     pub in_airship: bool,
     #[serde(default)]
     pub on_chocobo: bool,
+    #[serde(default)]
+    pub show_hud: bool,
     pub rom_tilemap_bytes: usize,
     pub rom_tiles_bytes: usize,
     pub rom_airship_bytes: usize,
@@ -125,8 +150,10 @@ impl Default for WorldMapState {
             y: 128.0,
             heading_deg: 0.0,
             altitude: 0.0,
+            target_altitude: 0.0,
             in_airship: false,
             on_chocobo: false,
+            show_hud: false,
             rom_tilemap_bytes: 0,
             rom_tiles_bytes: 0,
             rom_airship_bytes: 0,
@@ -166,6 +193,23 @@ impl WorldMapState {
             false
         }
     }
+
+    /// Switch seamlessly between World of Balance (`false`) and World of Ruin (`true`), reloading real ROM Mode 7 data.
+    pub fn switch_world(&mut self, rom: &Rom, ppu: &mut SPpu, world_of_ruin: bool) -> bool {
+        self.world_of_ruin = world_of_ruin;
+        self.load_from_rom(rom, ppu)
+    }
+
+    /// Current overworld transport mode (`Falcon` in WoR airship, `Blackjack` in WoB airship, `Chocobo`, or `Foot`).
+    pub fn vehicle_name(&self) -> &'static str {
+        if self.in_airship {
+            if self.world_of_ruin { "Falcon" } else { "Blackjack" }
+        } else if self.on_chocobo {
+            "Chocobo"
+        } else {
+            "Foot"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +231,8 @@ pub struct FieldState {
     pub fade_speed: u8,
     pub mosaic_reg: u8, // $2106
     pub dialog: Option<DialogWindow>,
+    #[serde(default)]
+    pub msg_speed: u8,
     pub mode7_march: Mode7MarchState,
     pub world_map: WorldMapState,
     pub map_palette_id: u8,
@@ -255,6 +301,7 @@ impl Default for FieldState {
             fade_speed: 1,
             mosaic_reg: 0,
             dialog: None,
+            msg_speed: 3,
             mode7_march: Mode7MarchState::default(),
             world_map: WorldMapState::default(),
             map_palette_id: 0,
@@ -1133,27 +1180,44 @@ impl FieldState {
             ppu.obj_chr_base = VRAM_OBJ_CHR;
             let scroll_x = self.world_map.x as i16;
             let scroll_y = self.world_map.y as i16;
-            let horizon_y = 48usize;
+            let alt = self.world_map.altitude.clamp(0.0, 48.0);
+            let horizon_y = (48.0 + alt * 0.5) as usize;
+            let rad = self.world_map.heading_deg.to_radians();
+            let cos_h = rad.cos();
+            let sin_h = rad.sin();
             ppu.mode7 = Mode7State {
-                a: 256,
-                b: 0,
-                c: 0,
-                d: 256,
+                a: (256.0 * cos_h) as i16,
+                b: (256.0 * -sin_h) as i16,
+                c: (256.0 * sin_h) as i16,
+                d: (256.0 * cos_h) as i16,
                 center_x: scroll_x,
                 center_y: scroll_y,
                 hofs: scroll_x,
                 vofs: scroll_y,
                 sel: 0,
             };
+            // WoB crisp blue sky vs WoR apocalyptic crimson-amber sky horizon gradient
+            let alt_scale_num = 4096.0 + alt * 48.0;
             for y in 0..SCREEN_HEIGHT {
-                let depth = (y.saturating_sub(horizon_y) + 16) as i32;
-                let scale = (4096 / depth).clamp(64, 1024) as i16;
+                let sky_col = if y < horizon_y {
+                    let t = (y * 255) / horizon_y.max(1);
+                    if self.world_map.world_of_ruin {
+                        Some(((96 + (t / 2)).min(255) as u8, (32 + (t / 4)).min(255) as u8, (24 + (t / 6)).min(255) as u8))
+                    } else {
+                        Some(((32 + (t / 3)).min(255) as u8, (88 + (t / 2)).min(255) as u8, (184 + (t / 4)).min(255) as u8))
+                    }
+                } else {
+                    None
+                };
+                let depth = (y.saturating_sub(horizon_y) + 16) as f32;
+                let scale = (alt_scale_num / depth).clamp(64.0, 1024.0);
                 ppu.hdma[y] = ScanlineHdma {
+                    fixed_color: sky_col,
                     mode7: Some(Mode7State {
-                        a: scale,
-                        b: 0,
-                        c: 0,
-                        d: scale,
+                        a: (scale * cos_h) as i16,
+                        b: (scale * -sin_h) as i16,
+                        c: (scale * sin_h) as i16,
+                        d: (scale * cos_h) as i16,
                         center_x: scroll_x,
                         center_y: scroll_y,
                         hofs: scroll_x,
@@ -1164,11 +1228,16 @@ impl FieldState {
                 };
             }
             let choco_frame = (((self.world_map.x.abs() + self.world_map.y.abs()) as u32) & 3) as u16;
+            let sprite_y = if self.world_map.in_airship {
+                (112.0 - alt * 0.45) as i16
+            } else {
+                112
+            };
             ppu.oam[0] = OamEntry {
                 x: 120,
-                y: if self.world_map.in_airship { 104 } else { 112 },
+                y: sprite_y,
                 tile: if self.world_map.on_chocobo { 128 + choco_frame * 2 } else { 0 },
-                palette: 0,
+                palette: if self.world_map.world_of_ruin && self.world_map.in_airship { 1 } else { 0 },
                 priority: 3,
                 hflip: false,
                 vflip: false,

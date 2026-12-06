@@ -498,6 +498,12 @@ pub struct BattleState {
     #[serde(default)]
     pub atb_wait_mode: bool,
     #[serde(default)]
+    pub cursor_memory: bool,
+    #[serde(default)]
+    pub saved_cmd_cursor: [usize; 4],
+    #[serde(default)]
+    pub window_color: u8,
+    #[serde(default)]
     pub battle_bg_id: u8,
     /// Strago's learned Blue Magic Lores (`0x8B..=0xA2`), auto-learned when cast by enemies.
     #[serde(default)]
@@ -544,6 +550,9 @@ impl Default for BattleState {
             floating_damages: Vec::new(),
             formation_type: FormationType::Normal,
             atb_wait_mode: false,
+            cursor_memory: false,
+            saved_cmd_cursor: [0; 4],
+            window_color: 0,
             battle_bg_id: 0,
             learned_lores: vec![0x8B, 0x8C, 0x8D], // Aqua Rake, Aero, CleanSweep / starting Lores
             last_party_action: None,
@@ -822,6 +831,7 @@ impl BattleState {
                         self.last_sfx = Some(0x20);
                     } else if input.just_pressed_a() {
                         self.last_sfx = Some(0x20);
+                        self.saved_cmd_cursor[slot.min(3)] = self.cursor_cmd;
                         if self.party[slot].is_magitek {
                             let (atk_id, heal) = match self.cursor_cmd {
                                 0 => (0x88u8, false), // Fire Beam
@@ -1686,6 +1696,11 @@ impl BattleState {
                 } else if self.active_actor_slot.is_none() {
                     self.party[i].atb = 65536;
                     self.active_actor_slot = Some(i);
+                    self.cursor_cmd = if self.cursor_memory {
+                        self.saved_cmd_cursor[i.min(3)]
+                    } else {
+                        0
+                    };
                     self.ui_phase = BattleUiPhase::Command;
                 }
             }
@@ -2735,6 +2750,13 @@ impl BattleState {
             }
         }
 
+        // Apply user's Config Window Color (`WindowPal` $ED/1C00, styles 0..=7) to Battle UI backdrop when customized
+        if self.window_color > 0 {
+            let style = (self.window_color as usize) % 8;
+            if let Ok(wpal) = rom.hirom_slice(0xED_1C00 + (style as u32) * 32, 32) {
+                ppu.cgram[1] = u16::from_le_bytes([wpal[12], wpal[13]]);
+            }
+        }
         // Render active floating damage/heal numbers using real ROM OAM digit sprites (`StatusGfx` $D2/E000)
         // and `DmgNumBounceTbl` ($C2/CF93) bounce physics; fall back to BG3 for non-numeric callouts (e.g. REFLECT).
         if !self.floating_damages.is_empty() {

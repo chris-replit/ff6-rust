@@ -44,4 +44,5 @@ impl InputState {
     pub fn just_pressed_down(&self) -> bool { self.held.down && !self.prev.down }
     pub fn just_pressed_left(&self) -> bool { self.held.left && !self.prev.left }
     pub fn just_pressed_right(&self) -> bool { self.held.right && !self.prev.right }
+    pub fn just_pressed_select(&self) -> bool { self.held.select && !self.prev.select }
 }

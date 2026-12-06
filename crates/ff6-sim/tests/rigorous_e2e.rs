@@ -1376,3 +1376,77 @@ fn phase18_bank_c2_unique_commands_formations_and_atb_wait() {
     assert_eq!(engine.battle.party[0].atb, 0, "Raging unit must auto-execute its turn when ATB fills");
     assert_eq!(engine.battle.party[1].atb, 0, "Dancing unit must auto-execute its turn when ATB fills");
 }
+
+#[test]
+fn phase19_config_live_wiring_title_opening_and_mode7_airship_wor() {
+    let rom = load_vanilla_rom();
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+
+    // 1. TitleOpeningAssets decoded on boot + Title flame animation advances after frame 2
+    assert!(
+        engine.title_opening_assets.is_some(),
+        "TitleOpeningAssets ($D8/F000) must decode on cold boot"
+    );
+    for _ in 0..20 {
+        engine.tick(ff6_sim::input::Joypad::default());
+    }
+    assert!(
+        engine.ppu.bg[1].vofs > 0,
+        "Title BG2 flames must animate smoothly after frame 2"
+    );
+
+    // 2. Narshe Snowfield Mode 7 Opening Credits activate cleanly after frame 240
+    engine.field.mode7_march.active = true;
+    engine.field.mode7_march.frame = 205;
+    assert_eq!(
+        engine.field.mode7_march.opening_credit_line(),
+        None,
+        "No credit overlay at frame 205 (preserves SNES9x golden keyframe)"
+    );
+    engine.field.mode7_march.frame = 260;
+    assert_eq!(
+        engine.field.mode7_march.opening_credit_line(),
+        Some("PRODUCER: HIRONOBU SAKAGUCHI")
+    );
+    engine.field.mode7_march.active = false;
+
+    // 3. Bank $C3 Config live wiring into BattleState (ATB Wait, Battle Speed, Cursor Memory, Window Color)
+    engine.menu.config.battle_wait = true;
+    engine.menu.config.battle_speed = 6;
+    engine.menu.config.cursor_memory = true;
+    engine.menu.config.window_color = 3;
+    engine.menu.config.msg_speed = 5;
+    engine.battle.start_formation(&engine.rom, 0, engine.party.clone(), false);
+    engine.mode = ff6_sim::engine::GameMode::Battle;
+    engine.tick(ff6_sim::input::Joypad::default());
+    assert!(engine.battle.atb_wait_mode, "Config battle_wait must sync to battle.atb_wait_mode");
+    assert_eq!(engine.battle.battle_speed, 6, "Config battle_speed must sync to battle.battle_speed");
+    assert!(engine.battle.cursor_memory, "Config cursor_memory must sync to battle.cursor_memory");
+    assert_eq!(engine.battle.window_color, 3, "Config window_color must sync to battle.window_color");
+
+    // 4. World Map Mode 7 3D heading rotation, smooth Airship altitude climb, and WoB <-> WoR switching
+    engine.mode = ff6_sim::engine::GameMode::Field;
+    assert!(engine.enter_world_map(), "Must enter WoB Mode 7 World Map");
+    assert_eq!(engine.field.world_map.vehicle_name(), "Foot");
+    engine.field.world_map.in_airship = true;
+    engine.field.world_map.target_altitude = 32.0;
+    engine.field.world_map.altitude = 16.0;
+    engine.field.world_map.heading_deg = 45.0;
+    assert_eq!(engine.field.world_map.vehicle_name(), "Blackjack");
+    engine.field.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &[]);
+    assert_ne!(
+        engine.ppu.mode7.b, 0,
+        "Mode 7 affine matrix must rotate cleanly when heading_deg = 45"
+    );
+    let wob_sky = engine.ppu.hdma[0].fixed_color.expect("WoB sky gradient HDMA");
+
+    // Switch seamlessly to World of Ruin -> Falcon airship + crimson-amber WoR sky
+    assert!(
+        engine.field.world_map.switch_world(&engine.rom, &mut engine.ppu, true),
+        "Must switch seamlessly to WoR"
+    );
+    assert_eq!(engine.field.world_map.vehicle_name(), "Falcon");
+    engine.field.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &[]);
+    let wor_sky = engine.ppu.hdma[0].fixed_color.expect("WoR sky gradient HDMA");
+    assert_ne!(wob_sky, wor_sky, "WoB blue sky and WoR crimson-amber sky must differ");
+}

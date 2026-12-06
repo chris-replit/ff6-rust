@@ -93,6 +93,7 @@ pub struct Ff6Engine {
     pub roster: Vec<CombatantStats>,
     pub sram_dirty: bool,
     pub title_assets: Option<TitleScreenAssets>,
+    pub title_opening_assets: Option<ff6_rom::field::TitleOpeningAssets>,
 }
 
 impl Ff6Engine {
@@ -118,6 +119,7 @@ impl Ff6Engine {
         let mut field = FieldState::default();
         field.load_map(&rom, &mut ppu, 3, 8, 7, 2);
         let title_assets = TitleScreenAssets::decode(&rom).ok();
+        let title_opening_assets = ff6_rom::field::TitleOpeningAssets::decode(&rom).ok();
         let initial_song = title_assets.as_ref().map(|t| t.title_song).unwrap_or(0);
 
         let mut engine = Self {
@@ -151,6 +153,7 @@ impl Ff6Engine {
             roster,
             sram_dirty: false,
             title_assets,
+            title_opening_assets,
         };
         engine.log("boot", "Title screen initialized (cold boot)");
         if let Some(song) = engine.title_assets.as_ref().map(|a| a.title_song) {
@@ -530,6 +533,11 @@ impl Ff6Engine {
                 }
             }
             GameMode::Battle => {
+                // Sync live Bank `$C3` Config settings into the active battle every frame
+                self.battle.atb_wait_mode = self.menu.config.battle_wait;
+                self.battle.battle_speed = self.menu.config.battle_speed;
+                self.battle.cursor_memory = self.menu.config.cursor_memory;
+                self.battle.window_color = self.menu.config.window_color;
                 if self.battle.enemy_bg2_tiles.is_empty() && !self.battle.enemies.is_empty() {
                     self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
                 }
@@ -666,6 +674,7 @@ impl Ff6Engine {
     }
 
     fn tick_field(&mut self) {
+        self.field.msg_speed = self.menu.config.msg_speed;
         if self.field.mode7_march.active && self.input.just_pressed_start() {
             self.field.request_skip_mode7_march();
         }
@@ -1004,6 +1013,9 @@ impl Ff6Engine {
         let mut riding_chocobo = false;
         {
             let wm = &mut self.field.world_map;
+            if self.input.just_pressed_select() {
+                wm.show_hud = !wm.show_hud;
+            }
             if wm.on_chocobo && self.input.just_pressed_b() {
                 wm.on_chocobo = false;
             }
@@ -1014,14 +1026,25 @@ impl Ff6Engine {
                     let can_land = wm.rom_data.as_ref().map(|d| d.is_landable(tx, ty)).unwrap_or(true);
                     if can_land {
                         wm.in_airship = false;
+                        wm.target_altitude = 0.0;
                         wm.altitude = 0.0;
                         toggled_airship = Some(false);
                     }
                 } else {
                     wm.in_airship = true;
-                    wm.altitude = 32.0;
+                    wm.target_altitude = 32.0;
                     toggled_airship = Some(true);
                 }
+            }
+            // Smooth airship climb / descent toward target_altitude
+            if wm.in_airship && wm.altitude < wm.target_altitude {
+                wm.altitude = (wm.altitude + 2.0).min(wm.target_altitude);
+            } else if !wm.in_airship && wm.altitude > 0.0 {
+                wm.altitude = (wm.altitude - 2.0).max(0.0);
+            }
+            if wm.in_airship {
+                if self.input.held.l { wm.heading_deg = (wm.heading_deg - 4.0).rem_euclid(360.0); }
+                if self.input.held.r { wm.heading_deg = (wm.heading_deg + 4.0).rem_euclid(360.0); }
             }
             let spd = if wm.in_airship {
                 3.0
@@ -1504,12 +1527,23 @@ impl Ff6Engine {
         self.ppu.bg[0].vofs = 0;
         self.ppu.bg[1].map_base = 0x1000; // Flames BG2 ($1100)
         self.ppu.bg[1].chr_base = 0x2000;
-        self.ppu.bg[1].hofs = 0;
-        self.ppu.bg[1].vofs = 0;
+        // Animate BG2/BG3 flames gently after frame 2 so initial golden keyframe stays pixel-identical
+        let flame_v = if self.title_frames > 2 {
+            ((self.title_frames / 4) & 0xFF) as i32
+        } else {
+            0
+        };
+        let flame_h = if self.title_frames > 2 {
+            (((self.title_frames / 6) & 7) as i32 - 4).abs()
+        } else {
+            0
+        };
+        self.ppu.bg[1].hofs = flame_h;
+        self.ppu.bg[1].vofs = flame_v;
         self.ppu.bg[2].map_base = 0x1800; // Flames BG3 ($1900)
         self.ppu.bg[2].chr_base = 0x2000;
         self.ppu.bg[2].hofs = 0;
-        self.ppu.bg[2].vofs = 0;
+        self.ppu.bg[2].vofs = flame_v >> 1;
         if let Some(assets) = &self.title_assets {
             self.ppu.vram.copy_from_slice(&assets.vram);
             for i in 0..128usize {
