@@ -92,6 +92,16 @@ pub enum VmEffect {
     ResumePrevSong {
         speed: u8,
     },
+    ChangeMapTiles {
+        layer: u8,
+        x: u8,
+        y: u8,
+        width: u8,
+        height: u8,
+        tiles: Vec<u8>,
+        refresh_now: bool,
+    },
+    RefreshMapTiles,
 }
 
 /// Active countdown timer (`EventCmd_a0` / `EventCmd_a1`, 4 hardware timers `$1188..$119F`).
@@ -828,6 +838,36 @@ impl EventVm {
                     let facing = ((map_word >> 12) & 0x03) as u8;
                     self.parent_map = Some((map_word & 0x01FF, x, y, facing));
                     self.pc += 6;
+                }
+                // $73 / $74: Change map data (`EventCmd_73` immediate refresh / `EventCmd_74` deferred)
+                // Format: [op, x, bbyyyyyy, width, height, width*height metatile bytes]
+                0x73 | 0x74 => {
+                    let x = self.read_u8(rom, self.pc + 1);
+                    let b_y = self.read_u8(rom, self.pc + 2);
+                    let layer = b_y >> 6;
+                    let y = b_y & 0x3F;
+                    let width = self.read_u8(rom, self.pc + 3);
+                    let height = self.read_u8(rom, self.pc + 4);
+                    let count = (width as usize) * (height as usize);
+                    let mut tiles = Vec::with_capacity(count);
+                    for i in 0..count {
+                        tiles.push(self.read_u8(rom, self.pc + 5 + i));
+                    }
+                    self.pc += 5 + count;
+                    effects.push(VmEffect::ChangeMapTiles {
+                        layer,
+                        x,
+                        y,
+                        width,
+                        height,
+                        tiles,
+                        refresh_now: op == 0x73,
+                    });
+                }
+                // $75: Refresh map after deferred `$74` tile changes
+                0x75 => {
+                    self.pc += 1;
+                    effects.push(VmEffect::RefreshMapTiles);
                 }
                 // $79: Set party's map (`EventCmd_79`: party, map16)
                 0x79 => {

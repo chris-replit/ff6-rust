@@ -1227,3 +1227,77 @@ fn phase16_event_vm_actor_queues_and_bank_c0_story_opcodes() {
         assert!(engine.event_vm.executed_ops > 0, "Real ROM Figaro trigger script must execute opcodes");
     }
 }
+
+#[test]
+fn phase17_dynamic_map_tiles_rom_menu_windows_and_stair_npc_collision() {
+    let rom = load_vanilla_rom();
+
+    // 1. Real ROM WindowGfx ($ED/0000) & WindowPal ($ED/1C00) for all 8 selectable FF6 styles
+    for style in 0..8usize {
+        let win = ff6_rom::field::MenuWindowAssets::decode(&rom, style)
+            .expect("WindowGfx/WindowPal must decode from vanilla ROM");
+        assert!(
+            win.tiles[16].iter().any(|&px| px != 0),
+            "Style {style} top-left corner border tile must have non-zero pixels"
+        );
+        assert!(
+            win.palette_rgba.iter().skip(1).any(|&c| c[0] > 0 || c[1] > 0 || c[2] > 0),
+            "Style {style} WindowPal must have non-black BGR555 colors"
+        );
+    }
+
+    // 2. Real ROM TitleOpeningGfx ($D8/F000) LZSS decompression
+    let title = ff6_rom::field::TitleOpeningAssets::decode(&rom)
+        .expect("TitleOpeningGfx must LZSS-decompress from vanilla ROM");
+    assert!(title.raw.len() > 0x8BE0, "Decompressed TitleOpeningGfx must cover flames & logo data");
+    assert_eq!(title.flames_gfx_4bpp.len(), 0x0800);
+    assert_eq!(title.flames_tilemap.len(), 256);
+
+    // 3. MenuState renders real ROM BG1 beveled window borders & 4x4 wallpaper behind BG3 text & OBJ portraits
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    engine.menu.open_main();
+    engine.menu.config.window_color = 0;
+    engine.menu.render(
+        &mut engine.ppu,
+        &mut engine.framebuffer,
+        &engine.rom,
+        engine.gil,
+        &engine.party,
+        &engine.inventory,
+    );
+    // Top-left corner of main party window at (0,0) must be tile 16 | palette 1 (0x0410)
+    assert_eq!(engine.ppu.vram[0x5000] & 0x03FF, 16);
+    assert_eq!((engine.ppu.vram[0x5000] >> 10) & 7, 1);
+    assert_ne!(engine.ppu.tm & ff6_ppu::LAYER_BG1, 0, "Menu must enable BG1 for ROM windows");
+
+    // 4. Dynamic map tile replacement ($73 immediate / $74 deferred + $75 refresh)
+    engine.field.load_map(&engine.rom, &mut engine.ppu, 51, 16, 20, 0);
+    let w = engine.field.bg1_width_tiles.max(1);
+    let orig_tile = engine.field.bg1_layout[20 * w + 16];
+    let patched_tile = orig_tile.wrapping_add(1);
+    // Deferred ($74): patches layout without refreshing VRAM origin yet
+    engine.field.patch_map_tiles(&mut engine.ppu, 0, 16, 20, 1, 1, &[patched_tile], false);
+    assert_eq!(engine.field.bg1_layout[20 * w + 16], patched_tile);
+    // Refresh ($75): pushes updated metatiles into PPU BG1 VRAM
+    engine.field.refresh_bg_tilemaps(&mut engine.ppu);
+    assert!(engine.field.last_bg1_origin.is_some());
+
+    // 5. NPC collision blocking & TileProp byte 2 diagonal stair deltas
+    if let Some(npc) = engine.field.npcs.first() {
+        let (nx, ny) = (npc.x as usize, npc.y as usize);
+        assert!(
+            !engine.field.is_tile_passable(nx, ny),
+            "Active NPC at ({nx},{ny}) must block player passability"
+        );
+    }
+    // Synthesize left-going (hi=1) and right-going (hi=2) stair tile props on metatile 0
+    if engine.field.tile_props.len() >= 512 && !engine.field.bg1_layout.is_empty() {
+        let mt0 = engine.field.bg1_layout[0] as usize;
+        engine.field.tile_props[mt0 + 256] = 0x01; // left-up / right-down
+        assert_eq!(engine.field.stair_y_delta(0, 0, -1), -1);
+        assert_eq!(engine.field.stair_y_delta(0, 0, 1), 1);
+        engine.field.tile_props[mt0 + 256] = 0x02; // right-up / left-down
+        assert_eq!(engine.field.stair_y_delta(0, 0, 1), -1);
+        assert_eq!(engine.field.stair_y_delta(0, 0, -1), 1);
+    }
+}

@@ -1092,3 +1092,76 @@ pub fn decode_map_bg_anim_set(rom: &Rom, anim_id: u8) -> Result<MapBgAnimSet> {
 pub fn read_map_anim_tile_frame(rom: &Rom, byte_offset: u16) -> Result<&[u8]> {
     rom.hirom_slice(MAP_ANIM_GFX_ADDR + byte_offset as u32, 0x80)
 }
+
+pub const WINDOW_GFX_ADDR: u32 = 0xED_0000;
+pub const WINDOW_PAL_ADDR: u32 = 0xED_1C00;
+
+/// Real ROM Bank `$C3` menu window border & wallpaper assets (`WindowGfx` `$ED/0000`, `WindowPal` `$ED/1C00`).
+/// Contains 28 8×8 4bpp tiles (0..15 = 4×4 wallpaper, 16..27 = corners & borders) and 16 BGR555 colors.
+#[derive(Debug, Clone)]
+pub struct MenuWindowAssets {
+    pub style_id: usize,
+    pub tiles: [[u8; 64]; 28],
+    pub palette_rgba: [[u8; 4]; 16],
+}
+
+impl MenuWindowAssets {
+    pub fn decode(rom: &Rom, style_id: usize) -> Result<Self> {
+        let idx = style_id.min(7);
+        let raw_gfx = rom.hirom_slice(WINDOW_GFX_ADDR + (idx as u32) * 0x0380, 0x0380)?;
+        let mut tiles = [[0u8; 64]; 28];
+        for t in 0..28 {
+            tiles[t] = crate::codec::gfx::decode_tile_4bpp(&raw_gfx[t * 32..(t + 1) * 32]);
+        }
+        let raw_pal = rom.hirom_slice(WINDOW_PAL_ADDR + (idx as u32) * 32, 32)?;
+        let mut palette_rgba = [[0u8; 4]; 16];
+        for c in 0..16 {
+            let bgr = u16::from_le_bytes([raw_pal[c * 2], raw_pal[c * 2 + 1]]);
+            let r5 = (bgr & 0x1F) as u8;
+            let g5 = ((bgr >> 5) & 0x1F) as u8;
+            let b5 = ((bgr >> 10) & 0x1F) as u8;
+            let r = (r5 << 3) | (r5 >> 2);
+            let g = (g5 << 3) | (g5 >> 2);
+            let b = (b5 << 3) | (b5 >> 2);
+            palette_rgba[c] = [r, g, b, if c == 0 { 0 } else { 255 }];
+        }
+        Ok(Self {
+            style_id: idx,
+            tiles,
+            palette_rgba,
+        })
+    }
+}
+
+/// Real ROM LZSS-decompressed `TitleOpeningGfx` (`$D8/F000`) containing title flames & intro tiles/tilemaps.
+#[derive(Debug, Clone)]
+pub struct TitleOpeningAssets {
+    /// Decompressed `$7F/0000..` buffer (36+ KiB).
+    pub raw: Vec<u8>,
+    /// Flames 4bpp tiles (`$7F/83E0`, `0x0800` bytes = 64 8×8 tiles).
+    pub flames_gfx_4bpp: Vec<u8>,
+    /// Flames BG2 tilemap (`$7F/81E0`, `0x0200` bytes = 256 u16 entries).
+    pub flames_tilemap: Vec<u16>,
+}
+
+impl TitleOpeningAssets {
+    pub fn decode(rom: &Rom) -> Result<Self> {
+        let compressed = rom.hirom_slice(TITLE_OPENING_GFX_ADDR, 0x7000)?;
+        let raw = lzss::decompress(compressed)?;
+        let flames_gfx_4bpp = raw
+            .get(0x83E0..0x8BE0)
+            .map(|s| s.to_vec())
+            .unwrap_or_default();
+        let mut flames_tilemap = Vec::with_capacity(256);
+        if let Some(map_bytes) = raw.get(0x81E0..0x83E0) {
+            for chunk in map_bytes.chunks_exact(2) {
+                flames_tilemap.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+        Ok(Self {
+            raw,
+            flames_gfx_4bpp,
+            flames_tilemap,
+        })
+    }
+}

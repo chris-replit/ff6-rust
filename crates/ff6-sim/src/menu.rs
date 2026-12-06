@@ -617,23 +617,51 @@ impl MenuState {
 
         ppu.bg_mode = 1;
         ppu.bg3_top_priority = true;
-        ppu.tm = LAYER_BG3 | LAYER_OBJ;
+        ppu.tm = ff6_ppu::LAYER_BG1 | LAYER_BG3 | LAYER_OBJ;
         ppu.obj_chr_base = 0x2000;
         ppu.obj_small_size = 8;
         ppu.obj_large_size = 16;
         ppu.brightness = 15;
+        ppu.bg[0].map_base = 0x5000;
+        ppu.bg[0].chr_base = 0x4000;
+        ppu.bg[0].hofs = 0;
+        ppu.bg[0].vofs = 0;
         ppu.bg[2].map_base = VRAM_BG3_MAP;
         ppu.bg[2].chr_base = VRAM_BG3_CHR;
         ppu.bg[2].hofs = 0;
         ppu.bg[2].vofs = 0;
 
-        // Read selected ROM WindowPal[0..7] directly from $ED/1C00
-        let pal_addr = 0xED_1C00 + (self.config.window_color as u32 % 8) * 32;
+        // Clear BG1 window tilemap (`$5000..$5400`)
+        for i in 0..1024usize {
+            ppu.vram[0x5000 + i] = 0;
+        }
+
+        // Upload real ROM `WindowGfx` (`$ED/0000`) & `WindowPal` (`$ED/1C00`) for selected style (`0..7`)
+        let style_idx = (self.config.window_color as usize) % 8;
+        if let Ok(wgfx) = rom.hirom_slice(0xED_0000 + (style_idx as u32) * 0x0380, 0x0380) {
+            ppu.upload_vram_bytes(0x4000, wgfx);
+        }
+        let pal_addr = 0xED_1C00 + (style_idx as u32) * 32;
         if let Ok(wpal) = rom.hirom_slice(pal_addr, 32) {
+            for c in 0..16 {
+                ppu.cgram[16 + c] = u16::from_le_bytes([wpal[c * 2], wpal[c * 2 + 1]]);
+            }
             ppu.cgram[0] = u16::from_le_bytes([wpal[12], wpal[13]]);
             ppu.cgram[1] = u16::from_le_bytes([wpal[10], wpal[11]]);
             ppu.cgram[2] = u16::from_le_bytes([wpal[2], wpal[3]]);
             ppu.cgram[3] = 0x7FFF;
+        }
+
+        // Draw real ROM FF6 beveled window borders & 4×4 wallpaper on BG1
+        match self.screen {
+            MenuScreen::Main => {
+                draw_rom_window(ppu, 0x5000, 0, 0, 21, 26, 1);
+                draw_rom_window(ppu, 0x5000, 21, 0, 11, 20, 1);
+                draw_rom_window(ppu, 0x5000, 21, 20, 11, 6, 1);
+            }
+            _ => {
+                draw_rom_window(ppu, 0x5000, 0, 0, 32, 27, 1);
+            }
         }
 
         let active_member = party.get(self.char_index.min(party.len().saturating_sub(1)));
@@ -933,5 +961,54 @@ impl MenuState {
         }
 
         ppu.render_frame(fb);
+    }
+}
+
+/// Draw a real ROM FF6 beveled menu window (`WindowGfx` 28 tiles: 0..15 = 4×4 wallpaper, 16..27 = borders)
+/// onto a 32×32 SNES BG tilemap at `map_base` using palette `pal` (0..7).
+pub fn draw_rom_window(
+    ppu: &mut SPpu,
+    map_base: u16,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    pal: u16,
+) {
+    if w < 2 || h < 2 {
+        return;
+    }
+    let pal_bits = (pal & 7) << 10;
+    for dy in 0..h {
+        let ty = y + dy;
+        if ty >= 32 {
+            break;
+        }
+        for dx in 0..w {
+            let tx = x + dx;
+            if tx >= 32 {
+                break;
+            }
+            let tile: u16 = if dy == 0 && dx == 0 {
+                16
+            } else if dy == 0 && dx + 1 == w {
+                19
+            } else if dy + 1 == h && dx == 0 {
+                24
+            } else if dy + 1 == h && dx + 1 == w {
+                27
+            } else if dy == 0 {
+                if (dx & 1) == 1 { 17 } else { 18 }
+            } else if dy + 1 == h {
+                if (dx & 1) == 1 { 25 } else { 26 }
+            } else if dx == 0 {
+                if (dy & 1) == 1 { 20 } else { 22 }
+            } else if dx + 1 == w {
+                if (dy & 1) == 1 { 21 } else { 23 }
+            } else {
+                (((dy & 3) * 4) + (dx & 3)) as u16
+            };
+            ppu.vram[(map_base as usize) + ty * 32 + tx] = tile | pal_bits;
+        }
     }
 }

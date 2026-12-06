@@ -403,9 +403,13 @@ impl FieldState {
         (lo, hi)
     }
 
-    /// Real ROM `MapTileProp` passability check for the party's current Z-layer (`party_layer`: 0=lower, 1=upper).
+    /// Real ROM `MapTileProp` passability check for the party's current Z-layer (`party_layer`: 0=lower, 1=upper),
+    /// plus NPC tile-occupancy blocking (`$7E/2000` object map).
     /// Bit 0 = lower Z passable, Bit 1 = upper Z passable, Bit 2 = bridge/layer transition.
     pub fn is_tile_passable(&self, tx: usize, ty: usize) -> bool {
+        if self.npcs.iter().any(|n| n.x as usize == tx && n.y as usize == ty) {
+            return false;
+        }
         let (lo, _hi) = self.tile_prop_at(tx, ty);
         if (lo & 0x04) != 0 {
             return true; // Bridge / Z-layer transition tile
@@ -414,6 +418,95 @@ impl FieldState {
             (lo & 0x01) != 0
         } else {
             (lo & 0x02) != 0
+        }
+    }
+
+    /// Return the vertical tile delta (`-1`, `0`, or `+1`) when stepping horizontally (`dx = -1` or `+1`)
+    /// on a diagonal stair tile (`TileProp` byte 2 bits 0..2: `1` = left-up/right-down, `2` = right-up/left-down).
+    pub fn stair_y_delta(&self, tx: usize, ty: usize, dx: i32) -> i32 {
+        if dx == 0 {
+            return 0;
+        }
+        let (_lo, hi) = self.tile_prop_at(tx, ty);
+        match hi & 0x07 {
+            1 => if dx < 0 { -1 } else { 1 },
+            2 => if dx > 0 { -1 } else { 1 },
+            _ => 0,
+        }
+    }
+
+    /// Patch a rectangular block of metatiles on BG1 (`layer=0`) or BG2 (`layer=1`) for Event VM `$73`/`$74`.
+    pub fn patch_map_tiles(
+        &mut self,
+        ppu: &mut SPpu,
+        layer: u8,
+        x: u8,
+        y: u8,
+        width: u8,
+        height: u8,
+        tiles: &[u8],
+        refresh_now: bool,
+    ) {
+        let (layout, map_w, map_h) = match layer {
+            0 => (&mut self.bg1_layout, self.bg1_width_tiles.max(1), self.bg1_height_tiles.max(1)),
+            1 => (&mut self.bg2_layout, self.bg2_width_tiles.max(1), self.bg2_height_tiles.max(1)),
+            _ => return,
+        };
+        if layout.is_empty() {
+            return;
+        }
+        let w = width as usize;
+        let h = height as usize;
+        for dy in 0..h {
+            for dx in 0..w {
+                let Some(&mt) = tiles.get(dy * w + dx) else {
+                    break;
+                };
+                let tx = ((x as usize) + dx) % map_w;
+                let ty = ((y as usize) + dy) % map_h;
+                if let Some(cell) = layout.get_mut(ty * map_w + tx) {
+                    *cell = mt;
+                }
+            }
+        }
+        if refresh_now {
+            self.refresh_bg_tilemaps(ppu);
+        }
+    }
+
+    /// Force-refresh BG1 and BG2 VRAM tilemaps after `$73` or `$75` map data changes.
+    pub fn refresh_bg_tilemaps(&mut self, ppu: &mut SPpu) {
+        self.last_bg1_origin = None;
+        self.last_bg2_origin = None;
+        if !self.bg1_layout.is_empty() && self.bg1_tileset.len() >= 0x800 {
+            let ox1 = (self.camera_x as i32).div_euclid(16).rem_euclid(self.bg1_width_tiles.max(1) as i32) as usize;
+            let oy1 = (self.camera_y as i32).div_euclid(16).rem_euclid(self.bg1_height_tiles.max(1) as i32) as usize;
+            Self::upload_bg_layer_from_rom(
+                ppu,
+                VRAM_BG1_MAP,
+                &self.bg1_layout,
+                &self.bg1_tileset,
+                self.bg1_width_tiles,
+                self.bg1_height_tiles,
+                ox1,
+                oy1,
+            );
+            self.last_bg1_origin = Some((ox1, oy1));
+        }
+        if self.bg2_enabled && !self.bg2_layout.is_empty() && self.bg2_tileset.len() >= 0x800 {
+            let ox2 = (ppu.bg[1].hofs).div_euclid(16).rem_euclid(self.bg2_width_tiles.max(1) as i32) as usize;
+            let oy2 = (ppu.bg[1].vofs).div_euclid(16).rem_euclid(self.bg2_height_tiles.max(1) as i32) as usize;
+            Self::upload_bg_layer_from_rom(
+                ppu,
+                VRAM_BG2_MAP,
+                &self.bg2_layout,
+                &self.bg2_tileset,
+                self.bg2_width_tiles,
+                self.bg2_height_tiles,
+                ox2,
+                oy2,
+            );
+            self.last_bg2_origin = Some((ox2, oy2));
         }
     }
 

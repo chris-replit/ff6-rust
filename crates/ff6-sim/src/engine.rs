@@ -772,11 +772,18 @@ impl Ff6Engine {
                 .triggers
                 .iter()
                 .any(|t| t.x as usize == tx && t.y as usize == ty);
-            // Enforce real ROM MapTileProp passability when entering a new metatile
+            // Enforce real ROM MapTileProp passability (and NPC occupancy) when entering a new metatile
             let entered_new_tile = tx != cur_tx || ty != cur_ty;
             if !entered_new_tile || is_trigger || self.field.is_tile_passable(tx, ty) {
+                let step_dx = next_x - self.field.party_x;
+                let stair_dy = if step_dx != 0.0 {
+                    let dir_x = if step_dx > 0.0 { 1 } else { -1 };
+                    (self.field.stair_y_delta(cur_tx, cur_ty, dir_x) as f32) * step_dx.abs()
+                } else {
+                    0.0
+                };
                 self.field.party_x = next_x;
-                self.field.party_y = next_y;
+                self.field.party_y = (next_y + stair_dy).max(0.0);
                 if entered_new_tile {
                     let (lo, _hi) = self.field.tile_prop_at(tx, ty);
                     if (lo & 0x04) != 0 {
@@ -1420,6 +1427,34 @@ impl Ff6Engine {
                     let _ = apu.play_song(&self.rom, song, 0xFF);
                 }
                 self.log("resume_song", format!("Resumed song #{song} (speed={speed})"));
+            }
+            VmEffect::ChangeMapTiles {
+                layer,
+                x,
+                y,
+                width,
+                height,
+                tiles,
+                refresh_now,
+            } => {
+                self.field.patch_map_tiles(
+                    &mut self.ppu,
+                    layer,
+                    x,
+                    y,
+                    width,
+                    height,
+                    &tiles,
+                    refresh_now,
+                );
+                self.log(
+                    "change_map_tiles",
+                    format!("Patched BG{} ({width}x{height}) at ({x},{y}) immediate={refresh_now}", layer + 1),
+                );
+            }
+            VmEffect::RefreshMapTiles => {
+                self.field.refresh_bg_tilemaps(&mut self.ppu);
+                self.log("refresh_map_tiles", "Refreshed field BG1/BG2 tilemaps ($75)");
             }
         }
     }
