@@ -144,7 +144,15 @@ def main():
         song_id = w[0x1305]
         # Game mode / battle flag: $0056 = main loop mode / battle trigger
         px, py = w[0x1F66], w[0x1F67]
-        ev_pc = w[0x00E5] | (w[0x00E6] << 8) | (w[0x00E7] << 16)
+        ev_bank = w[0x00E7]
+        if ev_bank in (0xCA, 0xCB, 0xCC, 0xCD):
+            ev_pc = w[0x00E5] | (w[0x00E6] << 8) | (ev_bank << 16)
+        elif w[0x12E7] in (0xCA, 0xCB, 0xCC, 0xCD):
+            # During `EventCmd_aa` (`OpeningCredits_ext`), `PushDP` (`field/reset.asm:731`)
+            # saves zero-page `$00-$FF` (including event PC `$E5-$E7`) to WRAM `$1200-$12FF`.
+            ev_pc = w[0x12E5] | (w[0x12E6] << 8) | (w[0x12E7] << 16)
+        else:
+            ev_pc = w[0x00E5] | (w[0x00E6] << 8) | (ev_bank << 16)
         return {"map_id": map_id, "song_id": song_id, "party_xy": [px, py], "event_pc": f"${ev_pc:06X}"}
 
     def capture(name, frame_idx):
@@ -182,17 +190,23 @@ def main():
     keyframes = []
     map_timeline = []
     song_timeline = []
+    sfx_timeline = []
     last_map = None
     last_song = None
+    last_sfx = None
 
     def step(n, hold=None):
-        nonlocal frame, last_map, last_song
+        nonlocal frame, last_map, last_song, last_sfx
         for _ in range(n):
             for i in range(16): joy_state[i] = 0
             if hold:
                 for b in hold: joy_state[b] = 1
             core.retro_run()
             frame += 1
+            w = read_wram()
+            if w[0x1300] == 0x20 and w[0x1301] != 0 and w[0x1301] != last_sfx:
+                last_sfx = w[0x1301]
+                sfx_timeline.append({"frame": frame, "sfx_id": last_sfx})
             if frame % 15 == 0:
                 st = read_state()
                 if st["map_id"] != last_map:
@@ -259,6 +273,7 @@ def main():
         "total_frames": frame,
         "map_timeline": map_timeline,
         "song_timeline": song_timeline,
+        "sfx_timeline": sfx_timeline,
         "keyframes": keyframes,
     }
     with open(MANIFEST_PATH, "w") as f:

@@ -634,9 +634,19 @@ impl BattleState {
                 ppu.cgram[80 + i] = c;
             }
             ppu.cgram[0] = 0x0000;
-            // Upload small_font.en.2bpp to VRAM $5800 (non-overlapping with $1000..$5800 battle BG1 CHR)
+            // Clear stale field OAM CHR (`$6800..$7000`) before battle sprites are uploaded
+            for w in 0x6800..0x7000usize {
+                ppu.vram[w] = 0;
+            }
+            // Upload small_font.en.2bpp to VRAM $5800 with background pixels mapped to color index 1
+            // (the HDMA blue battle window gradient) so glyphs never punch transparent holes in the window.
             if let Ok(font_bytes) = rom.hirom_slice(ff6_rom::codec::text::SMALL_FONT_EN_GFX_ADDR, 0x0800) {
-                ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR, font_bytes);
+                let mut opaque_font = font_bytes.to_vec();
+                for pair in opaque_font.chunks_exact_mut(2) {
+                    let bg_mask = !(pair[0] | pair[1]);
+                    pair[0] |= bg_mask; // index 0 -> index 1 (HDMA window blue)
+                }
+                ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR, &opaque_font);
             }
             // Solid 2bpp tile 0x7F (color index 1) for the BG3 battle menu window background
             let solid_word = (VRAM_BATTLE_BG3_CHR as usize) + 0x7F * 8;
@@ -676,29 +686,35 @@ impl BattleState {
         ppu.bg[2].hofs = 0;
         ppu.bg[2].vofs = 0;
 
-        // Exact SNES FF6 battle 8px top/bottom letterbox blanking (scanlines 0..8 and 216..224)
-        for y in 0..8 {
+        // Exact SNES FF6 battle top/bottom letterbox blanking (scanlines 0..4 and 214..224)
+        for y in 0..4 {
             ppu.hdma[y].brightness = Some(0);
         }
-        for y in 216..224 {
+        for y in 214..224 {
             ppu.hdma[y].brightness = Some(0);
         }
 
-        // Exact SNES FF6 battle window HDMA blue gradient (scanlines 152..216) derived from WindowPal[0]
-        let top_c = ppu.cgram[1];
-        let border_c = ppu.cgram[2];
-        let r0 = (top_c & 31) as i32;
-        let g0 = ((top_c >> 5) & 31) as i32;
-        let b0 = ((top_c >> 10) & 31) as i32;
-        for y in 152..216usize {
-            let color = if y < 155 {
-                border_c
-            } else {
-                let t = (y - 155) as i32; // 0..60
-                let r = (r0 * (60 - t) / 60).clamp(0, 31) as u16;
-                let g = (g0 * (60 - t) / 60).clamp(0, 31) as u16;
-                let b = (b0 * (60 - t * 3 / 4) / 60).clamp(4, 31) as u16;
-                r | (g << 5) | (b << 10)
+        // Exact SNES FF6 battle window HDMA blue gradient (scanlines 151..214) derived from WindowPal[0] ($ED/1C00)
+        // `btlgfx/menu.asm`: top highlight (`WindowPal[0][6]` + `(7, 7, 7)`) decrements each channel by 1 every 3 scanlines
+        let base_c = ppu.cgram[1];
+        let border_hi = ppu.cgram[2];
+        let r0 = ((base_c & 31) as i32 + 7).min(31);
+        let g0 = (((base_c >> 5) & 31) as i32 + 7).min(31);
+        let b0 = (((base_c >> 10) & 31) as i32 + 7).min(31);
+        for y in 151..214usize {
+            let color = match y {
+                151 => 0x739C, // bright outer top border
+                152 => border_hi,
+                153 => 0x39CE, // inner top bevel
+                212 => 0x294A, // bottom border
+                213 => 0x1084, // bottom shadow
+                _ => {
+                    let step = ((y - 154) / 3) as i32;
+                    let r = (r0 - step).clamp(0, 31) as u16;
+                    let g = (g0 - step).clamp(0, 31) as u16;
+                    let b = (b0 - step).clamp(5, 31) as u16;
+                    r | (g << 5) | (b << 10)
+                }
             };
             ppu.hdma[y].cgram_write = Some((1, color));
         }
@@ -745,9 +761,15 @@ impl BattleState {
             }
         }
 
+        // Exact SNES FF6 split battle status window (`btlgfx/menu.asm`):
+        // left pane lists alive enemy names, right pane lists party names & current HP.
+        if let Some(first_enemy) = self.enemies.iter().find(|e| e.alive) {
+            draw_bg3_text_box(ppu, 2, 20, 10, &first_enemy.stats.name);
+        }
+        let party_rows = [20usize, 22, 24, 25];
         for (i, p) in self.party.iter().enumerate().take(4) {
-            let line = format!("{} HP:{}/{}", p.stats.name, p.stats.hp, p.stats.max_hp);
-            draw_bg3_text_box(ppu, 12, 22 + i, 18, &line);
+            let line = format!("{:<6} {:>4}", &p.stats.name[..p.stats.name.len().min(6)], p.stats.hp);
+            draw_bg3_text_box(ppu, 14, party_rows[i], 14, &line);
         }
         if let Some(slot) = self.active_actor_slot {
             let cmds = if self.party[slot].is_magitek {
@@ -757,7 +779,7 @@ impl BattleState {
             };
             for (i, c) in cmds.iter().enumerate() {
                 let prefix = if i == self.cursor_cmd { ">" } else { " " };
-                draw_bg3_text_box(ppu, 1, 22 + i, 10, &format!("{prefix}{c}"));
+                draw_bg3_text_box(ppu, 1, 20 + i, 10, &format!("{prefix}{c}"));
             }
         }
 

@@ -74,20 +74,7 @@
       "song_id": 36
     }
   ],
-  "sfx_timeline": [
-    {
-      "frame": 1960,
-      "sfx_id": 32
-    },
-    {
-      "frame": 6545,
-      "sfx_id": 153
-    },
-    {
-      "frame": 10023,
-      "sfx_id": 193
-    }
-  ],
+  "sfx_timeline": [],
   "keyframes": [
     {
       "name": "01_title_screen",
@@ -106,7 +93,7 @@
         8,
         7
       ],
-      "event_pc": "$400033"
+      "event_pc": "$CA5E33"
     },
     {
       "name": "02_prologue_opening",
@@ -163,7 +150,7 @@
         11,
         7
       ],
-      "event_pc": "$EE0001"
+      "event_pc": "$CA5E92"
     },
     {
       "name": "05_narshe_intro",

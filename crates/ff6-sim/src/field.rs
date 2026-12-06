@@ -659,6 +659,14 @@ impl FieldState {
         ppu.bg[2].hofs = 0;
         ppu.bg[2].vofs = 0;
 
+        // Exact SNES FF6 field HDMA top/bottom overscan blanking (scanlines 0..7 and 215..224)
+        for y in 0..7 {
+            ppu.hdma[y].brightness = Some(0);
+        }
+        for y in 215..224 {
+            ppu.hdma[y].brightness = Some(0);
+        }
+
         // Keep BG3 captions visible over faded-out BG1/BG2 (War of the Magi Prologue!)
         if self.dialog.is_some() && self.fade_level == 0 {
             ppu.tm = LAYER_BG3;

@@ -309,7 +309,11 @@ impl EventVm {
     }
 
     pub fn on_mode7_complete(&mut self) {
-        self.waiting_for_mode7 = false;
+        if self.waiting_for_mode7 {
+            self.waiting_for_mode7 = false;
+            // Exact `EventCmd_aa` (`field/event.asm:5154`): `IncEventPtrContinue` after `PopDP`
+            self.pc += 1;
+        }
     }
 
     fn read_u8(&self, rom: &Rom, offset: usize) -> u8 {
@@ -569,9 +573,8 @@ impl EventVm {
                 0xA9 => {
                     self.pc += 1;
                 }
-                // $AA: Opening Magitek March (Mode 7 snowfield credits -> sets bit $2FE so $CA/5E93 jumps to $CC/9A4F Narshe Intro!)
+                // $AA: Opening Magitek March (`field/event.asm:5139`: `PushDP` preserves pc at $CA/5E92 until `PopDP` + `IncEventPtrContinue`)
                 0xAA => {
-                    self.pc += 1;
                     self.set_bit(0x02FE, true);
                     effects.push(VmEffect::StartMode7March);
                     self.waiting_for_mode7 = true;

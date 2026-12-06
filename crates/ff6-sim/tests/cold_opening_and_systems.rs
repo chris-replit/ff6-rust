@@ -418,7 +418,7 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
 
     // 5. Golden state comparison (exact map_id, exact party_xy [x, y], exact event_pc) against SNES9x golden manifest
     let golden_kfs = golden["keyframes"].as_array().unwrap();
-    let check_state = |name: &str, state: (u16, [i32; 2], u32), is_mode7_pushdp: bool| {
+    let check_state = |name: &str, state: (u16, [i32; 2], u32)| {
         let kf_json = golden_kfs.iter().find(|k| k["name"] == name).unwrap();
         let g_map = kf_json["map_id"].as_u64().unwrap() as u16;
         let g_xy = [
@@ -433,29 +433,17 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         );
         assert_eq!(state.0, g_map, "Keyframe {name} map_id must match SNES9x golden");
         assert_eq!(state.1, g_xy, "Keyframe {name} party_xy must match SNES9x golden {g_xy:?}, got {:?}", state.1);
-        if is_mode7_pushdp {
-            // In SNES `EventCmd_aa` (`event.asm:5139`), `PushDP` saves `$E5-$E7` ($CA/5E92) and
-            // `OpeningCredits_ext` temporarily reuses zero-page `$E5-$E7` (`$EE0001`).
-            assert_eq!(g_pc, 0xEE_0001);
-            assert_eq!(
-                engine.rom.hirom_u8(state.2 - 1).unwrap(),
-                0xAA,
-                "Mode 7 keyframe event_pc ${:06X} must sit directly after ROM EventCmd_aa ($AA)",
-                state.2
-            );
-        } else {
-            assert_eq!(
-                state.2, g_pc,
-                "Keyframe {name} event_pc ${:06X} must exactly equal SNES9x golden ${g_pc:06X}",
-                state.2
-            );
-        }
+        assert_eq!(
+            state.2, g_pc,
+            "Keyframe {name} event_pc ${:06X} must exactly equal SNES9x golden ${g_pc:06X}",
+            state.2
+        );
     };
-    check_state("02_prologue_opening", kf_map23_state.unwrap(), false);
-    check_state("03_narshe_cliff_map18", kf_map18_state.unwrap(), false);
-    check_state("04_mode7_march", kf_mode7_state.unwrap(), true);
-    check_state("05_narshe_intro", kf_map19_state.unwrap(), false);
-    check_state("06_first_battle", kf_battle_state.unwrap(), false);
+    check_state("02_prologue_opening", kf_map23_state.unwrap());
+    check_state("03_narshe_cliff_map18", kf_map18_state.unwrap());
+    check_state("04_mode7_march", kf_mode7_state.unwrap());
+    check_state("05_narshe_intro", kf_map19_state.unwrap());
+    check_state("06_first_battle", kf_battle_state.unwrap());
 
     // 6. Per-pixel RGB MAE comparison across ALL 6 SNES9x golden PNG keyframes (Title -> First Battle)
     let captured_kfs: [(&str, Option<Vec<u8>>, f64); 6] = [
@@ -463,8 +451,8 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         ("02_prologue_opening", kf_map23_fb, 10.0),
         ("03_narshe_cliff_map18", kf_map18_fb, 10.0),
         ("04_mode7_march", kf_mode7_fb, 10.0),
-        ("05_narshe_intro", kf_map19_lit_fb, 18.0),
-        ("06_first_battle", kf_battle_fb, 28.0),
+        ("05_narshe_intro", kf_map19_lit_fb, 12.0),
+        ("06_first_battle", kf_battle_fb, 20.0),
     ];
     for (name, fb_opt, max_mae) in &captured_kfs {
         let fb = fb_opt.as_ref().unwrap_or_else(|| panic!("must capture keyframe {name}"));
