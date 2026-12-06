@@ -652,127 +652,191 @@ impl MenuState {
             ppu.cgram[3] = 0x7FFF;
         }
 
-        // Draw real ROM FF6 beveled window borders & 4×4 wallpaper on BG1
+        // Upload real ROM `MenuSpriteGfx` (`$ED/5AC0`) to OBJ tile 0..31 for the pointing-hand cursor
+        if let Ok(mspr) = rom.hirom_slice(0xED_5AC0, 0x0400) {
+            ppu.upload_vram_bytes(0x2000, mspr);
+        }
+        // Crisp white/silver/black glove palette on OBJ palette 7 (color 1 = black outline, 2 = shadow, 3 = white)
+        let hand_pal_base = 128 + 7 * 16;
+        ppu.cgram[hand_pal_base] = 0x0000;
+        ppu.cgram[hand_pal_base + 1] = 0x0000;
+        ppu.cgram[hand_pal_base + 2] = 0x4210;
+        ppu.cgram[hand_pal_base + 3] = 0x7FFF;
+        for c in 4..16 {
+            ppu.cgram[hand_pal_base + c] = match c % 4 {
+                1 => 0x0000,
+                2 => 0x4210,
+                3 => 0x7FFF,
+                _ => 0x5AD6,
+            };
+        }
+
+        // Draw exact Bank `$C3` (`reference/ff6disasm/src/menu/*.asm`) multi-window layouts on BG1
         match self.screen {
             MenuScreen::Main => {
-                draw_rom_window(ppu, 0x5000, 0, 0, 21, 26, 1);
-                draw_rom_window(ppu, 0x5000, 21, 0, 11, 20, 1);
-                draw_rom_window(ppu, 0x5000, 21, 20, 11, 6, 1);
+                // MainMenuCharWindow, MainMenuOptionsWindow, MainMenuTimeWindow, MainMenuStepsWindow
+                draw_rom_window(ppu, 0x5000, 0, 0, 22, 27, 1);
+                draw_rom_window(ppu, 0x5000, 22, 0, 10, 16, 1);
+                draw_rom_window(ppu, 0x5000, 22, 16, 10, 4, 1);
+                draw_rom_window(ppu, 0x5000, 21, 20, 11, 7, 1);
             }
-            _ => {
+            MenuScreen::Items => {
+                // ItemTitleWindow, ItemOptionsWindow, ItemDescWindow, ItemListWindow
+                draw_rom_window(ppu, 0x5000, 0, 0, 7, 4, 1);
+                draw_rom_window(ppu, 0x5000, 7, 0, 25, 4, 1);
+                draw_rom_window(ppu, 0x5000, 0, 4, 32, 5, 1);
+                draw_rom_window(ppu, 0x5000, 0, 9, 32, 18, 1);
+            }
+            MenuScreen::Skills => {
+                // SkillsTitleWindow, SkillsTabsWindow, SkillsCharWindow, SkillsListWindow
+                draw_rom_window(ppu, 0x5000, 0, 0, 9, 4, 1);
+                draw_rom_window(ppu, 0x5000, 9, 0, 23, 4, 1);
+                draw_rom_window(ppu, 0x5000, 0, 4, 32, 7, 1);
+                draw_rom_window(ppu, 0x5000, 0, 11, 32, 16, 1);
+            }
+            MenuScreen::Equip | MenuScreen::Relics => {
+                // EquipOptionsWindow, EquipTitleWindow, EquipTopWindow1, EquipBtmWindow1
+                draw_rom_window(ppu, 0x5000, 0, 0, 23, 4, 1);
+                draw_rom_window(ppu, 0x5000, 23, 0, 9, 4, 1);
+                draw_rom_window(ppu, 0x5000, 0, 4, 32, 9, 1);
+                draw_rom_window(ppu, 0x5000, 0, 13, 32, 14, 1);
+            }
+            MenuScreen::Status => {
+                // StatusMainWindow, StatusTitleWindow, StatusCmdWindow
                 draw_rom_window(ppu, 0x5000, 0, 0, 32, 27, 1);
+                draw_rom_window(ppu, 0x5000, 0, 0, 9, 3, 1);
+                draw_rom_window(ppu, 0x5000, 18, 11, 12, 8, 1);
+            }
+            MenuScreen::Config => {
+                // ConfigLabelWindow, ConfigMainWindow
+                draw_rom_window(ppu, 0x5000, 0, 3, 32, 24, 1);
+                draw_rom_window(ppu, 0x5000, 23, 0, 9, 4, 1);
+            }
+            MenuScreen::Save => {
+                // SaveTitleWindow, SaveSlot1..3Window
+                draw_rom_window(ppu, 0x5000, 0, 1, 32, 4, 1);
+                draw_rom_window(ppu, 0x5000, 0, 5, 32, 7, 1);
+                draw_rom_window(ppu, 0x5000, 0, 12, 32, 7, 1);
+                draw_rom_window(ppu, 0x5000, 0, 19, 32, 7, 1);
+            }
+            MenuScreen::Shop { .. } => {
+                draw_rom_window(ppu, 0x5000, 0, 0, 20, 4, 1);
+                draw_rom_window(ppu, 0x5000, 20, 0, 12, 4, 1);
+                draw_rom_window(ppu, 0x5000, 0, 4, 32, 23, 1);
             }
         }
 
         let active_member = party.get(self.char_index.min(party.len().saturating_sub(1)));
         let active_loadout = self.loadouts[self.char_index.min(3)];
+        let mut hand_pos: Option<(i16, i16)> = None;
 
         match self.screen {
             MenuScreen::Main => {
                 for (i, label) in MAIN_MENU_ITEMS.iter().enumerate() {
-                    let p = if i == self.cursor { ">" } else { " " };
-                    draw_bg3_text_box(ppu, 22, 2 + i * 2, 9, &format!("{p}{label}"));
+                    let row = 1 + i * 2;
+                    draw_bg3_text_box(ppu, 24, row, 7, label);
+                    if i == self.cursor {
+                        hand_pos = Some((22 * 8 + 2, (row as i16) * 8 - 4));
+                    }
                 }
                 // Place party text at col 8 (x=64), cleanly to the right of the 40x40 portraits (x=8..48)
                 for (i, m) in party.iter().enumerate().take(4) {
                     let base_row = 1 + i * 6;
-                    draw_bg3_text_box(ppu, 8, base_row, 12, &format!("{:<6} LV{:>2}", m.name, m.level));
+                    draw_bg3_text_box(ppu, 8, base_row, 13, &format!("{:<7} LV{:>2}", m.name, m.level));
                     draw_bg3_text_box(
                         ppu,
                         8,
                         base_row + 2,
-                        12,
+                        13,
                         &format!("HP {:>4}/{:>4}", m.hp, m.max_hp),
                     );
                     draw_bg3_text_box(
                         ppu,
                         8,
                         base_row + 3,
-                        12,
+                        13,
                         &format!("MP {:>4}/{:>4}", m.mp, m.max_mp),
                     );
                 }
+                draw_bg3_text_box(ppu, 23, 17, 8, "Time");
+                draw_bg3_text_box(ppu, 23, 18, 8, " 0:00");
                 draw_bg3_text_box(ppu, 22, 21, 9, "GP");
                 draw_bg3_text_box(ppu, 22, 23, 9, &format!("{gil:>8}"));
             }
 
             MenuScreen::Items => {
+                draw_bg3_text_box(ppu, 2, 1, 4, "Item");
+                draw_bg3_text_box(ppu, 9, 1, 21, "USE   ARRANGE   RARE");
                 let target_hdr = active_member
-                    .map(|m| format!("ITEMS  Target:{} {}/{}", m.name, m.hp, m.max_hp))
-                    .unwrap_or_else(|| "ITEMS".to_string());
-                draw_bg3_text_box(ppu, 2, 2, 28, &target_hdr);
+                    .map(|m| format!("Target: {}  HP {}/{}", m.name, m.hp, m.max_hp))
+                    .unwrap_or_else(|| "Select an item to use".to_string());
+                draw_bg3_text_box(ppu, 2, 6, 28, &target_hdr);
                 if inventory.is_empty() {
-                    draw_bg3_text_box(ppu, 4, 6, 20, "(Bag is empty)");
+                    draw_bg3_text_box(ppu, 4, 11, 20, "(Bag is empty)");
                 } else {
-                    for (i, &(id, qty)) in inventory.iter().enumerate().take(8) {
-                        let p = if i == self.cursor { ">" } else { " " };
+                    for (i, &(id, qty)) in inventory.iter().enumerate().take(7) {
+                        let row = 11 + i * 2;
                         let name = ff6_rom::battle::decode_item_name(rom, id as usize)
                             .unwrap_or_else(|_| format!("Item#{id:03}"));
-                        draw_bg3_text_box(
-                            ppu,
-                            2,
-                            5 + i * 2,
-                            26,
-                            &format!("{p}{name:<13} x{qty:02}"),
-                        );
+                        draw_bg3_text_box(ppu, 4, row, 25, &format!("{name:<14} : {qty:>2}"));
+                        if i == self.cursor {
+                            hand_pos = Some((16, (row as i16) * 8 - 4));
+                        }
                     }
                 }
             }
 
             MenuScreen::Skills => {
                 let name = active_member.map(|m| m.name.as_str()).unwrap_or("Party");
-                let tab = if self.skills_tab == 0 { "MAGIC" } else { "ESPERS" };
-                draw_bg3_text_box(ppu, 2, 2, 28, &format!("SKILLS [{tab}] {name}"));
+                draw_bg3_text_box(ppu, 2, 1, 6, "Skills");
+                let tab_hdr = if self.skills_tab == 0 {
+                    "*Magic   Espers"
+                } else {
+                    " Magic  *Espers"
+                };
+                draw_bg3_text_box(ppu, 11, 1, 19, tab_hdr);
+                if let Some(m) = active_member {
+                    draw_bg3_text_box(ppu, 9, 5, 18, &format!("{name:<8} LV {:>2}", m.level));
+                    draw_bg3_text_box(ppu, 9, 7, 20, &format!("HP {:>4}/{:>4}", m.hp, m.max_hp));
+                    draw_bg3_text_box(ppu, 9, 8, 20, &format!("MP {:>4}/{:>4}", m.mp, m.max_mp));
+                }
                 if self.skills_tab == 0 {
                     let spells = read_natural_magic(rom)
                         .map(|(terra, _)| terra)
                         .unwrap_or_default();
-                    for (i, &(spell_id, req_lv)) in spells.iter().enumerate().take(8) {
-                        let p = if i == self.cursor { ">" } else { " " };
+                    for (i, &(spell_id, req_lv)) in spells.iter().enumerate().take(7) {
+                        let row = 12 + i * 2;
                         let mp = AttackProp::decode(rom, spell_id as usize)
                             .map(|a| a.mp_cost)
                             .unwrap_or(0);
                         let sname = ff6_rom::battle::decode_magic_name(rom, spell_id as usize)
                             .unwrap_or_else(|_| format!("Spell#{spell_id:02}"));
-                        draw_bg3_text_box(
-                            ppu,
-                            2,
-                            5 + i * 2,
-                            26,
-                            &format!("{p}{sname:<8} MP:{mp:02} Lv:{req_lv}"),
-                        );
+                        draw_bg3_text_box(ppu, 4, row, 26, &format!("{sname:<10} MP {:>2}  Lv{:>2}", mp, req_lv));
+                        if i == self.cursor {
+                            hand_pos = Some((16, (row as i16) * 8 - 4));
+                        }
                     }
                 } else {
-                    let start = (self.cursor / 8) * 8;
-                    for (row, eid) in (start..(start + 8).min(ESPER_COUNT)).enumerate() {
-                        let p = if eid == self.cursor { ">" } else { " " };
+                    let start = (self.cursor / 7) * 7;
+                    for (row_i, eid) in (start..(start + 7).min(ESPER_COUNT)).enumerate() {
+                        let row = 12 + row_i * 2;
                         let eq = if active_loadout.esper == Some(eid as u8) { "*" } else { " " };
                         let ename = ff6_rom::battle::decode_esper_name(rom, eid)
                             .unwrap_or_else(|_| format!("Esper#{eid:02}"));
                         let bonus = EsperProp::decode(rom, eid)
                             .map(|e| e.level_bonus)
                             .unwrap_or(0);
-                        draw_bg3_text_box(
-                            ppu,
-                            2,
-                            5 + row * 2,
-                            26,
-                            &format!("{p}{eq}{ename:<9} Bonus:{bonus}"),
-                        );
+                        draw_bg3_text_box(ppu, 4, row, 26, &format!("{eq}{ename:<10} Bonus:{bonus}"));
+                        if eid == self.cursor {
+                            hand_pos = Some((16, (row as i16) * 8 - 4));
+                        }
                     }
                 }
             }
 
             MenuScreen::Equip => {
-                if let Some(m) = active_member {
-                    draw_bg3_text_box(
-                        ppu,
-                        2,
-                        2,
-                        28,
-                        &format!("EQUIP {} ATK:{} DEF:{}", m.name, m.bat_pwr, m.defense),
-                    );
-                }
+                draw_bg3_text_box(ppu, 2, 1, 20, "EQUIP  OPTIMUM  RMV");
+                draw_bg3_text_box(ppu, 25, 1, 6, "Equip");
                 let slots = [
                     ("R-Hand", active_loadout.r_hand),
                     ("L-Hand", active_loadout.l_hand),
@@ -780,116 +844,127 @@ impl MenuState {
                     ("Armor ", active_loadout.armor),
                 ];
                 for (i, (label, item)) in slots.iter().enumerate() {
-                    let p = if i == self.cursor { ">" } else { " " };
+                    let row = 5 + i * 2;
                     let val = item
                         .map(|id| {
                             ff6_rom::battle::decode_item_name(rom, id as usize)
                                 .unwrap_or_else(|_| format!("Item#{id:03}"))
                         })
                         .unwrap_or_else(|| "Empty".to_string());
-                    draw_bg3_text_box(ppu, 2, 6 + i * 3, 26, &format!("{p}{label}: {val}"));
+                    draw_bg3_text_box(ppu, 4, row, 20, &format!("{label} {val}"));
+                    if i == self.cursor {
+                        hand_pos = Some((16, (row as i16) * 8 - 4));
+                    }
+                }
+                if let Some(m) = active_member {
+                    draw_bg3_text_box(ppu, 2, 14, 14, &format!("Vigor   {:>3}", m.vigor));
+                    draw_bg3_text_box(ppu, 2, 16, 14, &format!("Speed   {:>3}", m.speed));
+                    draw_bg3_text_box(ppu, 2, 18, 14, &format!("Stamina {:>3}", m.stamina));
+                    draw_bg3_text_box(ppu, 2, 20, 14, &format!("Mag.Pwr {:>3}", m.mag_pwr));
+                    draw_bg3_text_box(ppu, 17, 14, 13, &format!("Bat.Pwr {:>3}", m.bat_pwr));
+                    draw_bg3_text_box(ppu, 17, 16, 13, &format!("Defense {:>3}", m.defense));
+                    draw_bg3_text_box(ppu, 17, 18, 13, &format!("Evade   {:>3}", m.evade));
+                    draw_bg3_text_box(ppu, 17, 20, 13, &format!("Mag.Def {:>3}", m.mag_def));
                 }
             }
 
             MenuScreen::Relics => {
-                let name = active_member.map(|m| m.name.as_str()).unwrap_or("Party");
-                draw_bg3_text_box(ppu, 2, 2, 28, &format!("RELICS  {name}"));
+                draw_bg3_text_box(ppu, 2, 1, 20, "EQUIP   REMOVE");
+                draw_bg3_text_box(ppu, 25, 1, 6, "Relic");
                 let slots = [
                     ("Relic 1", active_loadout.relic1),
                     ("Relic 2", active_loadout.relic2),
                 ];
                 for (i, (label, item)) in slots.iter().enumerate() {
-                    let p = if i == self.cursor % 2 { ">" } else { " " };
+                    let row = 6 + i * 3;
                     let val = item
                         .map(|id| {
                             ff6_rom::battle::decode_item_name(rom, id as usize)
                                 .unwrap_or_else(|_| format!("Relic#{id:03}"))
                         })
                         .unwrap_or_else(|| "Empty".to_string());
-                    draw_bg3_text_box(ppu, 2, 7 + i * 4, 26, &format!("{p}{label}: {val}"));
+                    draw_bg3_text_box(ppu, 4, row, 20, &format!("{label} {val}"));
+                    if i == self.cursor % 2 {
+                        hand_pos = Some((16, (row as i16) * 8 - 4));
+                    }
+                }
+                if let Some(m) = active_member {
+                    draw_bg3_text_box(ppu, 2, 15, 28, &format!("{}  LV {}  HP {}/{}", m.name, m.level, m.hp, m.max_hp));
+                    draw_bg3_text_box(ppu, 2, 18, 28, &format!("ATK {:>3}  DEF {:>3}  EVD {:>3}", m.bat_pwr, m.defense, m.evade));
                 }
             }
 
             MenuScreen::Status => {
+                draw_bg3_text_box(ppu, 2, 1, 6, "Status");
                 if let Some(m) = active_member {
-                    draw_bg3_text_box(ppu, 2, 2, 28, &format!("STATUS  {} LV{}", m.name, m.level));
-                    draw_bg3_text_box(
-                        ppu,
-                        2,
-                        5,
-                        28,
-                        &format!("HP {}/{}  MP {}/{}", m.hp, m.max_hp, m.mp, m.max_mp),
-                    );
-                    draw_bg3_text_box(
-                        ppu,
-                        2,
-                        8,
-                        28,
-                        &format!("VIG:{} SPD:{} STA:{} MAG:{}", m.vigor, m.speed, m.stamina, m.mag_pwr),
-                    );
-                    draw_bg3_text_box(
-                        ppu,
-                        2,
-                        11,
-                        28,
-                        &format!("ATK:{} DEF:{} MDF:{}", m.bat_pwr, m.defense, m.mag_def),
-                    );
-                    draw_bg3_text_box(
-                        ppu,
-                        2,
-                        14,
-                        28,
-                        &format!("EVD:{} MBL:{} ESPER:{:?}", m.evade, m.mblock, active_loadout.esper),
-                    );
+                    draw_bg3_text_box(ppu, 9, 4, 20, &format!("{:<8} LV {:>2}", m.name, m.level));
+                    draw_bg3_text_box(ppu, 9, 6, 20, &format!("HP {:>4}/{:>4}", m.hp, m.max_hp));
+                    draw_bg3_text_box(ppu, 9, 7, 20, &format!("MP {:>4}/{:>4}", m.mp, m.max_mp));
+                    draw_bg3_text_box(ppu, 2, 11, 15, &format!("Vigor    {:>3}", m.vigor));
+                    draw_bg3_text_box(ppu, 2, 13, 15, &format!("Speed    {:>3}", m.speed));
+                    draw_bg3_text_box(ppu, 2, 15, 15, &format!("Stamina  {:>3}", m.stamina));
+                    draw_bg3_text_box(ppu, 2, 17, 15, &format!("Mag.Pwr  {:>3}", m.mag_pwr));
+                    draw_bg3_text_box(ppu, 2, 19, 15, &format!("Bat.Pwr  {:>3}", m.bat_pwr));
+                    draw_bg3_text_box(ppu, 2, 21, 15, &format!("Defense  {:>3}", m.defense));
+                    draw_bg3_text_box(ppu, 2, 23, 15, &format!("Mag.Def  {:>3}", m.mag_def));
+                    for (ci, &cmd_id) in m.battle_cmds.iter().take(4).enumerate() {
+                        let cname = ff6_rom::battle::decode_battle_cmd_name(rom, cmd_id as usize)
+                            .unwrap_or_else(|_| "Fight".to_string());
+                        draw_bg3_text_box(ppu, 20, 12 + ci + (ci / 2), 9, &cname);
+                    }
+                    draw_bg3_text_box(ppu, 18, 21, 12, &format!("EXP {:>7}", m.exp));
                 }
             }
 
             MenuScreen::Config => {
-                draw_bg3_text_box(ppu, 2, 2, 24, "CONFIG");
+                draw_bg3_text_box(ppu, 25, 1, 6, "Config");
                 let rows = [
-                    format!(
-                        "Battle: {}",
-                        if self.config.battle_wait { "Wait" } else { "Active" }
-                    ),
-                    format!("Bat.Speed: {}", self.config.battle_speed),
-                    format!("Msg.Speed: {}", self.config.msg_speed),
-                    format!(
-                        "Cursor: {}",
-                        if self.config.cursor_memory { "Memory" } else { "Reset" }
-                    ),
-                    format!(
-                        "Sound: {}",
-                        if self.config.stereo { "Stereo" } else { "Mono" }
-                    ),
-                    format!("Window: Theme {}", self.config.window_color),
+                    format!("Bat.Mode   {}", if self.config.battle_wait { "Wait  " } else { "Active" }),
+                    format!("Bat.Speed  {}", self.config.battle_speed),
+                    format!("Msg.Speed  {}", self.config.msg_speed),
+                    format!("Cursor     {}", if self.config.cursor_memory { "Memory" } else { "Reset " }),
+                    format!("Sound      {}", if self.config.stereo { "Stereo" } else { "Mono  " }),
+                    format!("Window     Style {}", self.config.window_color + 1),
                 ];
                 for (i, line) in rows.iter().enumerate() {
-                    let p = if i == self.cursor { ">" } else { " " };
-                    draw_bg3_text_box(ppu, 2, 5 + i * 3, 26, &format!("{p}{line}"));
+                    let row = 5 + i * 3;
+                    draw_bg3_text_box(ppu, 4, row, 26, line);
+                    if i == self.cursor {
+                        hand_pos = Some((16, (row as i16) * 8 - 4));
+                    }
                 }
             }
 
             MenuScreen::Shop { shop_id } => {
-                draw_bg3_text_box(ppu, 2, 2, 24, &format!("SHOP #{shop_id}   {gil} GP"));
+                draw_bg3_text_box(ppu, 2, 1, 16, &format!("Shop #{shop_id}"));
+                draw_bg3_text_box(ppu, 22, 1, 9, &format!("{gil:>6} GP"));
                 for (i, &item_id) in self.shop_items.iter().enumerate() {
                     if item_id == 0xFF {
                         continue;
                     }
+                    let row = 6 + i * 2;
                     let price = ItemProp::decode(rom, item_id as usize)
                         .map(|it| it.price)
                         .unwrap_or(50);
                     let item_name = ff6_rom::battle::decode_item_name(rom, item_id as usize)
                         .unwrap_or_else(|_| format!("Item#{item_id}"));
-                    let p = if i == self.cursor { ">" } else { " " };
-                    draw_bg3_text_box(ppu, 2, 5 + i * 2, 26, &format!("{p}{item_name:<13} {price:>5}GP"));
+                    draw_bg3_text_box(ppu, 4, row, 26, &format!("{item_name:<14} {price:>5} GP"));
+                    if i == self.cursor {
+                        hand_pos = Some((16, (row as i16) * 8 - 4));
+                    }
                 }
             }
 
             MenuScreen::Save => {
-                draw_bg3_text_box(ppu, 2, 2, 20, "SAVE TO SRAM");
+                draw_bg3_text_box(ppu, 2, 2, 26, "Save to which slot?");
                 for i in 0..3 {
-                    let p = if i == self.cursor { ">" } else { " " };
-                    draw_bg3_text_box(ppu, 4, 6 + i * 3, 20, &format!("{p}Slot {}", i + 1));
+                    let row = 7 + i * 7;
+                    let lead = party.first().map(|m| format!("{} LV{}", m.name, m.level)).unwrap_or_default();
+                    draw_bg3_text_box(ppu, 5, row, 24, &format!("Slot {}   {lead}", i + 1));
+                    draw_bg3_text_box(ppu, 5, row + 2, 24, &format!("GP {gil}"));
+                    if i == self.cursor {
+                        hand_pos = Some((20, (row as i16) * 8 - 4));
+                    }
                 }
             }
         }
@@ -898,20 +973,36 @@ impl MenuState {
             draw_bg3_text_box(ppu, 2, 24, 28, &self.status_message);
         }
 
-        // Real ROM 40x40 (5x5 tile) character portraits (`PortraitGfx` $ED/1D00 + `PortraitPal` $ED/5860) on OBJ
+        // OAM 0: Real ROM FF6 pointing gloved hand cursor (`MenuSpriteGfx` $ED/5AC0 tile 0, 16x16)
         let mut oam_i = 0usize;
+        if let Some((hx, hy)) = hand_pos {
+            ppu.oam[oam_i] = OamEntry {
+                x: hx,
+                y: hy,
+                tile: 0,
+                palette: 7,
+                priority: 3,
+                hflip: false,
+                vflip: false,
+                large: true,
+                visible: true,
+            };
+            oam_i += 1;
+        }
+
+        // Real ROM 40x40 (5x5 tile) character portraits (`PortraitGfx` $ED/1D00 + `PortraitPal` $ED/5860) on OBJ tiles >= 64
         match self.screen {
             MenuScreen::Main => {
                 for (slot, member) in party.iter().enumerate().take(4) {
                     if let Ok(port) = decode_character_portrait(rom, member.char_id) {
                         let pal_base = 128 + slot * 16;
                         ppu.cgram[pal_base..pal_base + 16].copy_from_slice(&port.palette);
-                        let tile_base = (slot as u16) * 25;
+                        let tile_base = 64 + (slot as u16) * 25;
                         for (t, bytes) in port.tiles_4bpp.iter().enumerate() {
                             ppu.upload_vram_bytes(0x2000 + (tile_base + t as u16) * 16, bytes);
                         }
-                        let px = 8i16;
-                        let py = 12 + (slot as i16) * 48;
+                        let px = 10i16;
+                        let py = 10 + (slot as i16) * 48;
                         for ty in 0..5 {
                             for tx in 0..5 {
                                 if oam_i < 128 {
@@ -937,16 +1028,22 @@ impl MenuState {
                 if let Some(member) = party.get(self.char_index).or_else(|| party.first()) {
                     if let Ok(port) = decode_character_portrait(rom, member.char_id) {
                         ppu.cgram[128..144].copy_from_slice(&port.palette);
+                        let tile_base = 64u16;
                         for (t, bytes) in port.tiles_4bpp.iter().enumerate() {
-                            ppu.upload_vram_bytes(0x2000 + (t as u16) * 16, bytes);
+                            ppu.upload_vram_bytes(0x2000 + (tile_base + t as u16) * 16, bytes);
                         }
+                        let (px, py) = match self.screen {
+                            MenuScreen::Skills => (14i16, 40i16),
+                            MenuScreen::Status => (14i16, 32i16),
+                            _ => (200i16, 42i16),
+                        };
                         for ty in 0..5 {
                             for tx in 0..5 {
                                 if oam_i < 128 {
                                     ppu.oam[oam_i] = OamEntry {
-                                        x: 204 + (tx as i16) * 8,
-                                        y: 12 + (ty as i16) * 8,
-                                        tile: (ty * 5 + tx) as u16,
+                                        x: px + (tx as i16) * 8,
+                                        y: py + (ty as i16) * 8,
+                                        tile: tile_base + (ty * 5 + tx) as u16,
                                         palette: 0,
                                         priority: 3,
                                         hflip: false,

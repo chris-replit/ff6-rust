@@ -203,6 +203,18 @@ fn setup_engine(cli: &Cli, overlay: &mut DevOverlayState) -> Result<Ff6Engine, S
                 engine.battle.start_formation(&engine.rom, 0, engine.party.clone(), true);
                 engine.mode = GameMode::Battle;
             }
+            "menu-main" | "menu-items" | "menu-skills" | "menu-equip" | "menu-status" => {
+                engine.event_vm.active = false;
+                engine.mode = GameMode::Menu;
+                engine.menu.active = true;
+                engine.menu.screen = match scenario.as_str() {
+                    "menu-items" => ff6_sim::menu::MenuScreen::Items,
+                    "menu-skills" => ff6_sim::menu::MenuScreen::Skills,
+                    "menu-equip" => ff6_sim::menu::MenuScreen::Equip,
+                    "menu-status" => ff6_sim::menu::MenuScreen::Status,
+                    _ => ff6_sim::menu::MenuScreen::Main,
+                };
+            }
             "world-map" => {
                 engine.event_vm.active = false;
                 engine.mode = GameMode::Field;

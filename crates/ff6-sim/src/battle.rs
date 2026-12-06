@@ -2705,6 +2705,18 @@ impl BattleState {
             draw_bg3_text_box(ppu, 12, ty, 1, ":");
         }
 
+        // Upload real ROM pointing-hand cursor (`MenuSpriteGfx` $ED/5AC0 tiles 0,1 / 16,17) to OBJ tiles 0x80..0x91
+        if let Ok(mspr) = rom.hirom_slice(0xED_5AC0, 0x0400) {
+            ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR + 0x80 * 16, &mspr[0..64]);
+            ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR + 0x90 * 16, &mspr[16 * 32..18 * 32]);
+        }
+        let hand_pal = 128 + 5 * 16;
+        ppu.cgram[hand_pal] = 0x0000;
+        ppu.cgram[hand_pal + 1] = 0x0000;
+        ppu.cgram[hand_pal + 2] = 0x4210;
+        ppu.cgram[hand_pal + 3] = 0x7FFF;
+        let mut battle_hand_pos: Option<(i16, i16)> = None;
+
         if self.victory_frames > 0 {
             draw_bg3_text_box(ppu, 2, 20, 10, "VICTORY!");
             draw_bg3_text_box(ppu, 2, 22, 10, &format!("EXP {:>5}", self.exp_earned));
@@ -2716,16 +2728,20 @@ impl BattleState {
                     if self.party[slot].is_magitek {
                         let cmds = ["FireBeam", "IceBeam", "BoltBeam", "HealFrc"];
                         for (i, c) in cmds.iter().enumerate() {
-                            let prefix = if i == self.cursor_cmd { ">" } else { " " };
-                            draw_bg3_text_box(ppu, 1, 20 + i, 10, &format!("{prefix}{c}"));
+                            draw_bg3_text_box(ppu, 2, 20 + i, 10, c);
+                            if i == self.cursor_cmd {
+                                battle_hand_pos = Some((2, ((20 + i) as i16) * 8 - 4));
+                            }
                         }
                     } else {
                         for i in 0..4usize {
                             let cmd_id = self.party[slot].stats.battle_cmds[i];
                             let name = decode_battle_cmd_name(rom, cmd_id as usize)
                                 .unwrap_or_else(|_| "Fight".to_string());
-                            let prefix = if i == self.cursor_cmd { ">" } else { " " };
-                            draw_bg3_text_box(ppu, 1, 20 + i, 10, &format!("{prefix}{name}"));
+                            draw_bg3_text_box(ppu, 2, 20 + i, 10, &name);
+                            if i == self.cursor_cmd {
+                                battle_hand_pos = Some((2, ((20 + i) as i16) * 8 - 4));
+                            }
                         }
                     }
                 }
@@ -2799,9 +2815,30 @@ impl BattleState {
                     }
                 }
                 BattleUiPhase::TargetSelect { target_party, .. } => {
-                    let hint = if target_party { "TARGET:ALLY" } else { "TARGET:FOE" };
-                    draw_bg3_text_box(ppu, 1, 25, 12, hint);
+                    if target_party {
+                        if let Some(p) = self.party.get(self.cursor_target) {
+                            battle_hand_pos = Some(((p.x - 18).clamp(0, 239), p.y.clamp(8, 184)));
+                        }
+                    } else if let Some(e) = self.enemies.get(self.cursor_target) {
+                        battle_hand_pos = Some(((e.x - 18).clamp(0, 239), (e.y + 8).clamp(8, 184)));
+                    }
                 }
+            }
+        }
+        if let Some((hx, hy)) = battle_hand_pos {
+            if oam_i < 128 {
+                ppu.oam[oam_i] = OamEntry {
+                    x: hx,
+                    y: hy,
+                    tile: 0x80,
+                    palette: 5,
+                    priority: 3,
+                    hflip: false,
+                    vflip: false,
+                    large: true,
+                    visible: true,
+                };
+                oam_i += 1;
             }
         }
 

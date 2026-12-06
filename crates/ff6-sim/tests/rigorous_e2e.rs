@@ -931,8 +931,8 @@ fn phase13_rom_menu_portraits_and_battle_weapon_swings() {
     let visible_oam = engine.ppu.oam.iter().filter(|o| o.visible).count();
     assert_eq!(
         visible_oam,
-        engine.party.len().min(4) * 25,
-        "Main menu must render 25 OAM tiles (40x40) per party member"
+        engine.party.len().min(4) * 25 + 1,
+        "Main menu must render 25 OAM tiles (40x40) per party member + 1 pointing-hand cursor"
     );
     assert_eq!(
         &engine.ppu.cgram[128..144],

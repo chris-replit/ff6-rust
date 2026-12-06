@@ -1445,12 +1445,21 @@ pub fn format_dialog_for_display(raw: &str, max_width: usize) -> String {
             }
             continue;
         }
-        let is_speaker = trimmed.ends_with(':') && trimmed.len() <= 14;
-        if is_speaker {
+        let is_speaker_header = trimmed.ends_with(':') && trimmed.len() <= 14;
+        let starts_with_speaker = trimmed
+            .find(':')
+            .map(|idx| idx >= 2 && idx <= 12 && trimmed[..idx].chars().all(|c| c.is_ascii_uppercase() || c == ' '))
+            .unwrap_or(false);
+        if is_speaker_header {
             if !current.is_empty() {
                 paragraphs.push(std::mem::take(&mut current));
             }
             paragraphs.push(trimmed.to_string());
+        } else if starts_with_speaker {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+            current.push_str(trimmed);
         } else {
             if !current.is_empty() {
                 current.push(' ');
