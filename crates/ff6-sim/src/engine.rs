@@ -646,6 +646,12 @@ impl Ff6Engine {
                     }
                     self.mode = GameMode::Field;
                     self.restore_field_ppu();
+                    // Restore the field map's BGM (`MapProp.song`) so Victory Fanfare stops when returning to the field
+                    if let Ok(mp) = ff6_rom::field::MapProp::decode(&self.rom, self.field.map_id as usize) {
+                        if mp.song != 0 {
+                            self.play_song(mp.song);
+                        }
+                    }
                     self.event_vm.on_battle_complete();
                 }
             }
