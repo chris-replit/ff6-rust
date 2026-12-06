@@ -127,9 +127,9 @@ impl Default for WorldMapState {
 }
 
 impl WorldMapState {
-    /// Decode World of Balance Mode 7 map, tiles, palette, and Airship gfx directly from `vanilla/ff3.sfc`.
+    /// Decode World of Balance or World of Ruin Mode 7 map, tiles, palette, and Airship gfx directly from `vanilla/ff3.sfc`.
     pub fn load_from_rom(&mut self, rom: &Rom, ppu: &mut SPpu) -> bool {
-        if let Ok(wob) = WorldMapRomData::decode_wob(rom) {
+        if let Ok(wob) = WorldMapRomData::decode(rom, self.world_of_ruin) {
             self.rom_tilemap_bytes = wob.tilemap.len();
             self.rom_tiles_bytes = wob.tiles_gfx.len();
             self.rom_airship_bytes = wob.airship_gfx.len();

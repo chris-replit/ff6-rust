@@ -312,25 +312,62 @@ pub struct WorldMapRomData {
     pub tiles_gfx: Vec<u8>,
     pub palette_bgr555: Vec<u16>,
     pub airship_gfx: Vec<u8>,
+    pub tile_props: Vec<u16>, // 256 u16 entries (`$EE/9B14` WoB or `$EE/9D14` WoR)
 }
 
 impl WorldMapRomData {
-    /// Decode World of Balance Mode 7 tilemap, tile graphics, BGR555 palette, and Airship 4bpp graphics directly from ROM.
-    pub fn decode_wob(rom: &Rom) -> Result<Self> {
-        let tilemap = crate::codec::lzss::decompress(rom.hirom_tail(WORLD1_TILEMAP_LZ_ADDR)?)?;
-        let tiles_gfx = crate::codec::lzss::decompress(rom.hirom_tail(WORLD1_GFX_LZ_ADDR)?)?;
+    /// Decode World of Balance (`world_of_ruin = false`) or World of Ruin (`world_of_ruin = true`)
+    /// Mode 7 tilemap, tile graphics, BGR555 palette, Airship 4bpp graphics, and `WorldTileProp` directly from ROM.
+    pub fn decode(rom: &Rom, world_of_ruin: bool) -> Result<Self> {
+        let (tm_addr, gfx_addr, pal_addr, prop_addr) = if world_of_ruin {
+            let tm_ptr = rom.hirom_u24(WORLD_WOR_TILEMAP_PTR)?;
+            let gfx_ptr = rom.hirom_u24(WORLD_WOR_GFX_PTR)?;
+            (tm_ptr, gfx_ptr, WORLD1_BG_PAL_ADDR + 0x0100, WORLD_WOR_TILE_PROP_ADDR)
+        } else {
+            (WORLD1_TILEMAP_LZ_ADDR, WORLD1_GFX_LZ_ADDR, WORLD1_BG_PAL_ADDR, WORLD_WOB_TILE_PROP_ADDR)
+        };
+        let tilemap = crate::codec::lzss::decompress(rom.hirom_tail(tm_addr)?)?;
+        let tiles_gfx = crate::codec::lzss::decompress(rom.hirom_tail(gfx_addr)?)?;
         let airship_gfx = crate::codec::lzss::decompress(rom.hirom_tail(AIRSHIP_GFX1_LZ_ADDR)?)?;
-        let pal_raw = rom.hirom_slice(WORLD1_BG_PAL_ADDR, 256)?;
+        let pal_raw = rom.hirom_slice(pal_addr, 256)?;
         let mut palette_bgr555 = Vec::with_capacity(128);
         for chunk in pal_raw.chunks_exact(2) {
             palette_bgr555.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        let prop_raw = rom.hirom_slice(prop_addr, 512)?;
+        let mut tile_props = Vec::with_capacity(256);
+        for chunk in prop_raw.chunks_exact(2) {
+            tile_props.push(u16::from_le_bytes([chunk[0], chunk[1]]));
         }
         Ok(Self {
             tilemap,
             tiles_gfx,
             palette_bgr555,
             airship_gfx,
+            tile_props,
         })
+    }
+
+    /// Decode World of Balance Mode 7 tilemap, tile graphics, BGR555 palette, and Airship 4bpp graphics directly from ROM.
+    pub fn decode_wob(rom: &Rom) -> Result<Self> {
+        Self::decode(rom, false)
+    }
+
+    /// Look up the 16-bit `WorldTileProp` for world tile `(tx, ty)` (`0..256`).
+    pub fn tile_prop_at(&self, tx: u8, ty: u8) -> u16 {
+        let idx = ((ty as usize) << 8) | (tx as usize);
+        let tile_id = self.tilemap.get(idx).copied().unwrap_or(0) as usize;
+        self.tile_props.get(tile_id).copied().unwrap_or(0)
+    }
+
+    /// True when the player can walk on foot onto `(tx, ty)` (`WorldTileProp` bit 0 == 0).
+    pub fn is_walkable(&self, tx: u8, ty: u8) -> bool {
+        (self.tile_prop_at(tx, ty) & 0x0001) == 0
+    }
+
+    /// True when the Airship can land on `(tx, ty)` (`WorldTileProp` bit 2 == 0).
+    pub fn is_landable(&self, tx: u8, ty: u8) -> bool {
+        (self.tile_prop_at(tx, ty) & 0x0004) == 0
     }
 }
 

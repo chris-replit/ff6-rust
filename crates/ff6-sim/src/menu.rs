@@ -280,21 +280,23 @@ impl MenuState {
                             let mut used = false;
                             // FF6 ROM ItemProp: power * 2 / 50 for HP/MP tonics & ethers, or clear status
                             let restore = (prop.power as i32).max(25);
+                            let item_name = ff6_rom::battle::decode_item_name(rom, item_id as usize)
+                                .unwrap_or_else(|_| format!("Item#{item_id}"));
                             if (prop.item_flags & 0x10) != 0 && target.mp < target.max_mp {
                                 target.mp = (target.mp + restore).min(target.max_mp);
                                 self.status_message =
-                                    format!("{} +{} MP (Item#{item_id})", target.name, restore);
+                                    format!("{} +{} MP ({item_name})", target.name, restore);
                                 used = true;
                             } else if target.hp < target.max_hp {
                                 let hp_gain = (restore * 2).max(50);
                                 target.hp = (target.hp + hp_gain).min(target.max_hp);
                                 self.status_message =
-                                    format!("{} +{} HP (Item#{item_id})", target.name, hp_gain);
+                                    format!("{} +{} HP ({item_name})", target.name, hp_gain);
                                 used = true;
                             } else if target.status != 0 {
                                 target.status = 0;
                                 self.status_message =
-                                    format!("{} cured (Item#{item_id})", target.name);
+                                    format!("{} cured ({item_name})", target.name);
                                 used = true;
                             }
                             if used {
@@ -839,8 +841,10 @@ impl MenuState {
                     let price = ItemProp::decode(rom, item_id as usize)
                         .map(|it| it.price)
                         .unwrap_or(50);
+                    let item_name = ff6_rom::battle::decode_item_name(rom, item_id as usize)
+                        .unwrap_or_else(|_| format!("Item#{item_id}"));
                     let p = if i == self.cursor { ">" } else { " " };
-                    draw_bg3_text_box(ppu, 2, 5 + i * 2, 26, &format!("{p}Item#{item_id} {price}GP"));
+                    draw_bg3_text_box(ppu, 2, 5 + i * 2, 26, &format!("{p}{item_name:<13} {price:>5}GP"));
                 }
             }
 

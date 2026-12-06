@@ -555,11 +555,12 @@ fn phase6_world_map_exits_sector_encounters_and_multiparty_event_vm() {
     assert!(!engine.field.world_map.active, "Stepping onto WoB Narshe tile must exit World Map");
     assert_eq!(engine.field.map_id, 20, "WoB (84,33) must enter Narshe (Map 20)");
 
-    // 3. Walk on foot on WoB in open field -> triggers real ROM 8x8 sector random encounter!
+    // 3. Walk on foot on WoB on walkable land (snowfield south of Narshe) -> triggers real ROM 8x8 sector random encounter!
     assert!(engine.enter_world_map());
     engine.field.world_map.in_airship = false;
-    engine.field.world_map.x = 10.0 * 16.0;
-    engine.field.world_map.y = 10.0 * 16.0;
+    engine.field.world_map.heading_deg = 180.0; // South (+Y) into snowfield
+    engine.field.world_map.x = 84.0 * 16.0;
+    engine.field.world_map.y = 35.0 * 16.0;
     engine.field.encounter_accum = 3980;
     for _ in 0..10 {
         engine.tick(up);
@@ -587,4 +588,44 @@ fn phase6_world_map_exits_sector_encounters_and_multiparty_event_vm() {
     let mut fresh = Ff6Engine::new_with_apu(load_vanilla_rom(), false);
     fresh.load_sram_slot(&sram, 2).unwrap();
     assert_ne!(fresh.owned_espers & (1 << 1), 0, "Owned Esper bitmask must roundtrip through SRAM $1A69..$1A6C");
+}
+
+#[test]
+fn phase7_learned_spells_esper_summon_special_submenus_status_and_wor_terrain() {
+    let rom = load_vanilla_rom();
+
+    // 1. World of Ruin Mode 7 graphics + real ROM WorldTileProp passability
+    let wor = ff6_rom::field::WorldMapRomData::decode(&rom, true).unwrap();
+    let wob = ff6_rom::field::WorldMapRomData::decode(&rom, false).unwrap();
+    assert_eq!(wor.tile_props.len(), 256);
+    assert_ne!(wor.tilemap, wob.tilemap, "WoR tilemap must differ from WoB tilemap");
+
+    // 2. Per-character Esper-learned spells + Tools/Blitz/SwdTech submenus
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    engine.party[0].esper = Some(1); // Ifrit
+    engine.party[0].spell_progress[0x09] = 100; // Learned Fire 2 (0x09)
+    engine.battle.start_formation(&engine.rom, 0x0024, engine.party.clone(), false);
+    let known = engine.battle.known_spells_for(&engine.rom, 0);
+    assert!(known.contains(&0x09), "Esper-learned spell 0x09 must appear in MagicSelect");
+    let tools = ff6_sim::battle::BattleState::special_submenu_entries(&engine.rom, 9, &[(0xA7, 1)]);
+    assert!(!tools.is_empty() && tools[0].1 == 0x6A, "Drill item 0xA7 must map to Drill attack 0x6A");
+    let blitz = ff6_sim::battle::BattleState::special_submenu_entries(&engine.rom, 10, &[]);
+    assert_eq!(blitz.len(), 8, "Blitz submenu must expose all 8 techniques");
+
+    // 3. Battle Statuses: Stop pauses ATB, Reflect bounces magic, Reraise revives on KO
+    engine.battle.party[0].atb = 0;
+    engine.battle.party[0].stats.status = 0x0010; // Stop
+    engine.battle.tick(&engine.rom, &ff6_sim::InputState::default(), &ff6_sim::rules::VanillaRuleset, &mut engine.inventory);
+    assert_eq!(engine.battle.party[0].atb, 0, "Stop status must pause ATB");
+
+    engine.battle.party[0].stats.status = 0x0400_0000; // Reraise
+    engine.battle.party[0].stats.hp = 1;
+    engine.battle.execute_attack_targeted(&engine.rom, false, 0, true, 0, 0xEF, &ff6_sim::rules::VanillaRuleset);
+    assert!(engine.battle.party[0].alive && engine.battle.party[0].stats.hp > 0, "Reraise must revive KO'd party member");
+
+    engine.battle.enemies[0].stats.status = 0x0080_0000; // Reflect
+    let enemy_hp = engine.battle.enemies[0].stats.hp;
+    engine.battle.execute_attack_targeted(&engine.rom, true, 0, false, 0, 0x00, &ff6_sim::rules::VanillaRuleset);
+    assert_eq!(engine.battle.enemies[0].stats.hp, enemy_hp, "Reflect must bounce Fire away from reflected enemy");
+    assert!(engine.battle.combat_log.iter().any(|l| l.contains("reflected")));
 }

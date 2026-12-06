@@ -7,10 +7,10 @@ use ff6_ppu::{OamEntry, SPpu, LAYER_BG1, LAYER_BG2, LAYER_BG3, LAYER_OBJ};
 use ff6_rom::{
     battle::{
         decode_attack_anim_script, decode_battle_cmd_name, decode_battle_event_script,
-        decode_item_name, decode_magic_name, decode_monster_ai, decode_monster_gfx,
-        decode_monster_name, read_battle_magic_points, read_natural_magic, AnimInstruction,
-        AttackAnimProp, AttackProp, BattleFormation, ItemProp, MonsterAiOp, MonsterItems,
-        MonsterProp,
+        decode_esper_name, decode_item_name, decode_magic_name, decode_monster_ai,
+        decode_monster_gfx, decode_monster_name, read_battle_magic_points, read_natural_magic,
+        AnimInstruction, AttackAnimProp, AttackProp, BattleFormation, ItemProp, MonsterAiOp,
+        MonsterItems, MonsterProp,
     },
     codec::gfx::read_vehicle_gfx,
     field::{decode_map_sprite_palettes, read_map_sprite_gfx, BattleBgAssets},
@@ -52,6 +52,9 @@ pub enum BattleUiPhase {
     Command,
     MagicSelect,
     ItemSelect,
+    SpecialSelect {
+        cmd_id: u8,
+    },
     TargetSelect {
         action: BattleAction,
         target_party: bool,
@@ -372,6 +375,10 @@ pub struct BattleState {
     #[serde(default)]
     pub runic_slot: Option<usize>,
     #[serde(default)]
+    pub esper_summoned: bool,
+    #[serde(default)]
+    pub last_action_atk: u8,
+    #[serde(default)]
     pub battle_frames: u32,
     #[serde(default)]
     pub floating_damages: Vec<FloatingDamage>,
@@ -403,6 +410,8 @@ impl Default for BattleState {
             ap_earned: 0,
             drops_earned: Vec::new(),
             runic_slot: None,
+            esper_summoned: false,
+            last_action_atk: 0xEF,
             battle_frames: 0,
             floating_damages: Vec::new(),
             enemy_bg2_tiles: Vec::new(),
@@ -434,6 +443,8 @@ impl BattleState {
         self.ap_earned = 0;
         self.drops_earned.clear();
         self.runic_slot = None;
+        self.esper_summoned = false;
+        self.last_action_atk = 0xEF;
         self.battle_frames = 0;
         self.floating_damages.clear();
         self.event_vm = BattleEventVm::default();
@@ -660,11 +671,25 @@ impl BattleState {
                                     };
                                 }
                                 7 | 8 | 9 | 10 => {
-                                    // SwdTech / Throw / Tools / Blitz -> Target enemy
+                                    // SwdTech / Throw / Tools / Blitz -> interactive submenu
+                                    self.cursor_sub = 0;
+                                    self.ui_phase = BattleUiPhase::SpecialSelect { cmd_id };
+                                }
+                                12 | 13 | 15 | 16 | 18 | 19 | 22 => {
+                                    // Lore(12), Sketch(13), Slot(15), Rage(16), Mimic(18), Dance(19), Jump(22)
+                                    let atk_id = match cmd_id {
+                                        12 => 0x8B, // Lore (Aqua Rake / Blue Magic)
+                                        13 => 0xEF, // Sketch (enemy attack mimic)
+                                        15 => 0x7A, // Slot (Lagomorph / Joker Doom)
+                                        16 => 0xEF, // Rage
+                                        18 => self.last_action_atk, // Mimic
+                                        19 => 0x71, // Dance (Wind Song)
+                                        _ => 0xEF,  // Jump
+                                    };
                                     self.cursor_target =
                                         self.enemies.iter().position(|e| e.alive).unwrap_or(0);
                                     self.ui_phase = BattleUiPhase::TargetSelect {
-                                        action: BattleAction::Special(cmd_id),
+                                        action: BattleAction::Attack(atk_id),
                                         target_party: false,
                                     };
                                 }
@@ -695,13 +720,31 @@ impl BattleState {
                     }
                 }
                 BattleUiPhase::MagicSelect => {
-                    let spells: Vec<(u8, u8)> = read_natural_magic(rom)
-                        .map(|(terra, _)| terra.to_vec())
-                        .unwrap_or_default();
+                    let spells = self.known_spells_for(rom, slot);
                     let n = spells.len().max(1);
                     if input.just_pressed_b() {
                         self.ui_phase = BattleUiPhase::Command;
                         self.last_sfx = Some(0x21);
+                    } else if (input.held.l && !input.prev.l) || (input.held.r && !input.prev.r) {
+                        if !self.esper_summoned {
+                            if let Some(eid) = self.party[slot].stats.esper {
+                                self.esper_summoned = true;
+                                let ename = decode_esper_name(rom, eid as usize)
+                                    .unwrap_or_else(|_| format!("Esper#{eid}"));
+                                self.combat_log.push(format!(
+                                    "{} summoned {ename}!",
+                                    self.party[slot].stats.name
+                                ));
+                                let atk_id = 0x36u8.saturating_add(eid);
+                                self.cursor_target =
+                                    self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                                self.ui_phase = BattleUiPhase::TargetSelect {
+                                    action: BattleAction::Attack(atk_id),
+                                    target_party: false,
+                                };
+                                self.last_sfx = Some(0x20);
+                            }
+                        }
                     } else if input.just_pressed_down() {
                         self.cursor_sub = (self.cursor_sub + 1) % n;
                         self.last_sfx = Some(0x20);
@@ -709,7 +752,7 @@ impl BattleState {
                         self.cursor_sub = (self.cursor_sub + n - 1) % n;
                         self.last_sfx = Some(0x20);
                     } else if input.just_pressed_a() {
-                        if let Some(&(spell_id, _)) = spells.get(self.cursor_sub) {
+                        if let Some(&spell_id) = spells.get(self.cursor_sub) {
                             let mp_cost = AttackProp::decode(rom, spell_id as usize)
                                 .map(|a| a.mp_cost as i32)
                                 .unwrap_or(0);
@@ -728,6 +771,38 @@ impl BattleState {
                             } else {
                                 self.last_sfx = Some(0x22); // buzz: insufficient MP
                             }
+                        }
+                    }
+                }
+                BattleUiPhase::SpecialSelect { cmd_id } => {
+                    let entries = Self::special_submenu_entries(rom, cmd_id, inventory);
+                    let n = entries.len().max(1);
+                    if input.just_pressed_b() {
+                        self.ui_phase = BattleUiPhase::Command;
+                        self.last_sfx = Some(0x21);
+                    } else if input.just_pressed_down() {
+                        self.cursor_sub = (self.cursor_sub + 1) % n;
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_up() {
+                        self.cursor_sub = (self.cursor_sub + n - 1) % n;
+                        self.last_sfx = Some(0x20);
+                    } else if input.just_pressed_a() {
+                        if let Some(&(_, atk_id, consume_item)) = entries.get(self.cursor_sub) {
+                            if let Some(iid) = consume_item {
+                                if let Some(pos) = inventory.iter().position(|(id, q)| *id == iid && *q > 0) {
+                                    inventory[pos].1 -= 1;
+                                    if inventory[pos].1 == 0 {
+                                        inventory.remove(pos);
+                                    }
+                                }
+                            }
+                            self.cursor_target =
+                                self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                            self.ui_phase = BattleUiPhase::TargetSelect {
+                                action: BattleAction::Attack(atk_id),
+                                target_party: false,
+                            };
+                            self.last_sfx = Some(0x20);
                         }
                     }
                 }
@@ -851,9 +926,11 @@ impl BattleState {
                                     if inventory[pos].1 == 0 {
                                         inventory.remove(pos);
                                     }
+                                    let item_name = decode_item_name(rom, item_id as usize)
+                                        .unwrap_or_else(|_| format!("Item#{item_id:02X}"));
                                     self.last_sfx = Some(0x20);
                                     self.combat_log.push(format!(
-                                        "{} used item #{item_id:02X} on {}",
+                                        "{} used {item_name} on {}",
                                         self.party[slot].stats.name, self.party[t].stats.name
                                     ));
                                 }
@@ -940,23 +1017,34 @@ impl BattleState {
             return self.last_sfx;
         }
 
+        // Pause ATB while Stopped (0x0010), Petrified (0x0040), or Asleep (0x0200_0000)
+        const ATB_PAUSE_MASK: u32 = 0x0200_0050;
         for i in 0..self.party.len() {
-            if !self.party[i].alive {
+            if !self.party[i].alive || (self.party[i].stats.status & ATB_PAUSE_MASK) != 0 {
                 continue;
             }
             let haste = (self.party[i].stats.status & 0x0800) != 0;
             let slow = (self.party[i].stats.status & 0x0400) != 0;
             let step = rules.atb_step(self.party[i].stats.speed, haste, slow, false, self.battle_speed);
             self.party[i].atb = self.party[i].atb.saturating_add(step);
-            if self.party[i].atb >= 65536 && self.active_actor_slot.is_none() {
-                self.party[i].atb = 65536;
-                self.active_actor_slot = Some(i);
-                self.ui_phase = BattleUiPhase::Command;
+            if self.party[i].atb >= 65536 {
+                // Confuse (0x0020_0000): automatically attack a random living target
+                if (self.party[i].stats.status & 0x0020_0000) != 0 {
+                    self.party[i].atb = 0;
+                    if let Some(t) = self.party.iter().position(|p| p.alive) {
+                        self.execute_attack_targeted(rom, true, i, true, t, 0xEF, rules);
+                        self.event_vm.turn_counter += 1;
+                    }
+                } else if self.active_actor_slot.is_none() {
+                    self.party[i].atb = 65536;
+                    self.active_actor_slot = Some(i);
+                    self.ui_phase = BattleUiPhase::Command;
+                }
             }
         }
 
         for i in 0..self.enemies.len() {
-            if !self.enemies[i].alive {
+            if !self.enemies[i].alive || (self.enemies[i].stats.status & ATB_PAUSE_MASK) != 0 {
                 continue;
             }
             let haste = (self.enemies[i].stats.status & 0x0800) != 0;
@@ -1064,6 +1152,106 @@ impl BattleState {
         chosen
     }
 
+    /// Return the sorted, deduplicated spell list for party member `slot`:
+    /// Esper-learned spells (`spell_progress[id] >= 100`) merged with Terra/Celes natural magic.
+    pub fn known_spells_for(&self, rom: &Rom, slot: usize) -> Vec<u8> {
+        let mut spells: Vec<u8> = Vec::new();
+        if let Some(unit) = self.party.get(slot) {
+            for (id, &pct) in unit.stats.spell_progress.iter().enumerate() {
+                if pct >= 100 && id < 54 {
+                    spells.push(id as u8);
+                }
+            }
+            if let Ok((terra, celes)) = read_natural_magic(rom) {
+                let nat = if unit.stats.name == "Celes" { celes } else { terra };
+                for &(spell_id, _) in &nat {
+                    if !spells.contains(&spell_id) {
+                        spells.push(spell_id);
+                    }
+                }
+            }
+        }
+        spells.sort_unstable();
+        spells.dedup();
+        spells
+    }
+
+    /// Build submenu entries `(label, rom_attack_id, optional_consumed_item_id)` for
+    /// SwdTech (`7`), Throw (`8`), Tools (`9`), and Blitz (`10`).
+    pub fn special_submenu_entries(
+        rom: &Rom,
+        cmd_id: u8,
+        inventory: &[(u8, u8)],
+    ) -> Vec<(String, u8, Option<u8>)> {
+        match cmd_id {
+            7 => [
+                ("Dispatch", 0x55),
+                ("Retort", 0x56),
+                ("Slash", 0x57),
+                ("QuadraSlam", 0x58),
+                ("Empowerer", 0x59),
+                ("Stunner", 0x5A),
+                ("QuadraSlic", 0x5B),
+                ("Cleave", 0x5C),
+            ]
+            .into_iter()
+            .map(|(n, id)| (n.to_string(), id, None))
+            .collect(),
+            9 => {
+                // Real ROM Tools items ($A3..=$AA -> attack IDs $66..=$6D)
+                let owned: Vec<_> = inventory
+                    .iter()
+                    .filter(|(iid, q)| *q > 0 && (0xA3..=0xAA).contains(iid))
+                    .map(|&(iid, _)| {
+                        let name = decode_item_name(rom, iid as usize)
+                            .unwrap_or_else(|_| "Tool".to_string());
+                        (name, 0x66 + (iid - 0xA3), None)
+                    })
+                    .collect();
+                if owned.is_empty() {
+                    vec![
+                        (decode_item_name(rom, 0xA4).unwrap_or_else(|_| "AutoCrossb".into()), 0x67, None),
+                        (decode_item_name(rom, 0xA7).unwrap_or_else(|_| "Drill".into()), 0x6A, None),
+                        (decode_item_name(rom, 0xA8).unwrap_or_else(|_| "Chainsaw".into()), 0x6B, None),
+                    ]
+                } else {
+                    owned
+                }
+            }
+            10 => [
+                ("Pummel", 0x5D),
+                ("AuraBolt", 0x5E),
+                ("Suplex", 0x5F),
+                ("Fire Dance", 0x60),
+                ("Mantra", 0x61),
+                ("Air Blade", 0x62),
+                ("Spiraler", 0x63),
+                ("Bum Rush", 0x64),
+            ]
+            .into_iter()
+            .map(|(n, id)| (n.to_string(), id, None))
+            .collect(),
+            8 => {
+                let throwable: Vec<_> = inventory
+                    .iter()
+                    .filter(|(_, q)| *q > 0)
+                    .take(8)
+                    .map(|&(iid, _)| {
+                        let name = decode_item_name(rom, iid as usize)
+                            .unwrap_or_else(|_| "Shuriken".to_string());
+                        (name, 0xEF, Some(iid))
+                    })
+                    .collect();
+                if throwable.is_empty() {
+                    vec![("Shuriken".to_string(), 0xEF, None)]
+                } else {
+                    throwable
+                }
+            }
+            _ => vec![("Attack".to_string(), 0xEF, None)],
+        }
+    }
+
     pub fn execute_attack(
         &mut self,
         rom: &Rom,
@@ -1100,6 +1288,33 @@ impl BattleState {
 
         let is_magical = attack_id != 0xEF;
         let is_heal = matches!(attack_id, 0x8B | 0x2D | 0x2E | 0x2F | 0x30 | 0x31);
+        self.last_action_atk = attack_id;
+        // Reflect (0x0080_0000): bounce single-target reflectable magic back to attacker's side
+        let reflectable = is_magical && atk_prop.as_ref().map(|a| (a.misc_flags & 0x04) == 0).unwrap_or(true);
+        let mut target_is_party = target_is_party;
+        let mut target_idx = target_idx;
+        if reflectable {
+            let target_has_reflect = if target_is_party {
+                self.party.get(target_idx).map(|u| (u.stats.status & 0x0080_0000) != 0).unwrap_or(false)
+            } else {
+                self.enemies.get(target_idx).map(|u| (u.stats.status & 0x0080_0000) != 0).unwrap_or(false)
+            };
+            if target_has_reflect {
+                target_is_party = attacker_is_party;
+                target_idx = if target_is_party {
+                    self.party.iter().position(|u| u.alive).unwrap_or(0)
+                } else {
+                    self.enemies.iter().position(|u| u.alive).unwrap_or(0)
+                };
+                self.floating_damages.push(FloatingDamage {
+                    tile_x: 12,
+                    tile_y: 8,
+                    text: "REFLECT".to_string(),
+                    frames_left: 40,
+                });
+                self.combat_log.push("Spell reflected!".to_string());
+            }
+        }
         // Runic (Celes): absorb incoming enemy magical attack as MP!
         if !attacker_is_party && is_magical {
             if let Some(rslot) = self.runic_slot.take() {
@@ -1202,8 +1417,26 @@ impl BattleState {
                 def.stats.hp = (def.stats.hp + outcome.damage).min(def.stats.max_hp);
             } else {
                 def.stats.hp = (def.stats.hp - outcome.damage).max(0);
+                // Physical damage wakes Sleep (0x0200_0000) and clears Confuse (0x0020_0000)
+                if !is_magical && outcome.damage > 0 {
+                    def.stats.status &= !(0x0220_0000);
+                }
                 if def.stats.hp == 0 {
-                    def.alive = false;
+                    if (def.stats.status & 0x0400_0000) != 0 {
+                        // Reraise (Life 3): revive immediately with 1/8 max HP and clear Reraise
+                        def.stats.status &= !0x0400_0000;
+                        def.stats.hp = (def.stats.max_hp / 8).max(1);
+                        def.alive = true;
+                        self.floating_damages.push(FloatingDamage {
+                            tile_x: ((def.x.max(8) as usize) / 8).min(24),
+                            tile_y: ((def.y.max(8) as usize) / 8).min(16),
+                            text: "RERAISE".to_string(),
+                            frames_left: 45,
+                        });
+                        self.combat_log.push(format!("{} revived by Reraise!", def.stats.name));
+                    } else {
+                        def.alive = false;
+                    }
                 }
             }
         }
@@ -1532,11 +1765,9 @@ impl BattleState {
                     }
                 }
                 BattleUiPhase::MagicSelect => {
-                    let spells: Vec<(u8, u8)> = read_natural_magic(rom)
-                        .map(|(terra, _)| terra.to_vec())
-                        .unwrap_or_default();
+                    let spells = self.known_spells_for(rom, slot);
                     let start = self.cursor_sub.saturating_sub(3);
-                    for (row, &(spell_id, _)) in spells.iter().skip(start).take(5).enumerate() {
+                    for (row, &spell_id) in spells.iter().skip(start).take(5).enumerate() {
                         let idx = start + row;
                         let mp = AttackProp::decode(rom, spell_id as usize)
                             .map(|a| a.mp_cost)
@@ -1551,6 +1782,16 @@ impl BattleState {
                             13,
                             &format!("{pfx}{name:<7} {mp:>2}MP"),
                         );
+                    }
+                }
+                BattleUiPhase::SpecialSelect { cmd_id } => {
+                    let entries = Self::special_submenu_entries(rom, cmd_id, inventory);
+                    let start = self.cursor_sub.saturating_sub(3);
+                    for (row, (name, _, _)) in entries.iter().skip(start).take(5).enumerate() {
+                        let idx = start + row;
+                        let short: String = name.chars().take(10).collect();
+                        let pfx = if idx == self.cursor_sub { ">" } else { " " };
+                        draw_bg3_text_box(ppu, 1, 20 + row, 13, &format!("{pfx}{short:<10}"));
                     }
                 }
                 BattleUiPhase::ItemSelect => {

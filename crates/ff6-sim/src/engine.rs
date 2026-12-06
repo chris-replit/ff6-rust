@@ -925,21 +925,41 @@ impl Ff6Engine {
         {
             let wm = &mut self.field.world_map;
             if self.input.just_pressed_a() {
-                wm.in_airship = !wm.in_airship;
-                wm.altitude = if wm.in_airship { 32.0 } else { 0.0 };
-                toggled_airship = Some(wm.in_airship);
+                if wm.in_airship {
+                    let tx = (wm.x / 16.0) as u8;
+                    let ty = (wm.y / 16.0) as u8;
+                    let can_land = wm.rom_data.as_ref().map(|d| d.is_landable(tx, ty)).unwrap_or(true);
+                    if can_land {
+                        wm.in_airship = false;
+                        wm.altitude = 0.0;
+                        toggled_airship = Some(false);
+                    }
+                } else {
+                    wm.in_airship = true;
+                    wm.altitude = 32.0;
+                    toggled_airship = Some(true);
+                }
             }
             let spd = if wm.in_airship { 3.0 } else { 1.0 };
             if self.input.held.left { wm.heading_deg = (wm.heading_deg - 3.0).rem_euclid(360.0); }
             if self.input.held.right { wm.heading_deg = (wm.heading_deg + 3.0).rem_euclid(360.0); }
             if self.input.held.up {
                 let rad = wm.heading_deg.to_radians();
-                wm.x = (wm.x + rad.sin() * spd).rem_euclid(4096.0);
-                wm.y = (wm.y - rad.cos() * spd).rem_euclid(4096.0);
-                if !wm.in_airship {
-                    moved_on_foot = true;
-                    foot_tile = ((wm.x / 16.0) as u8, (wm.y / 16.0) as u8);
-                    wor = wm.world_of_ruin;
+                let nx = (wm.x + rad.sin() * spd).rem_euclid(4096.0);
+                let ny = (wm.y - rad.cos() * spd).rem_euclid(4096.0);
+                let ntx = (nx / 16.0) as u8;
+                let nty = (ny / 16.0) as u8;
+                let can_step = wm.in_airship
+                    || self.field.short_exits.iter().any(|e| e.x == ntx && e.y == nty)
+                    || wm.rom_data.as_ref().map(|d| d.is_walkable(ntx, nty)).unwrap_or(true);
+                if can_step {
+                    wm.x = nx;
+                    wm.y = ny;
+                    if !wm.in_airship {
+                        moved_on_foot = true;
+                        foot_tile = (ntx, nty);
+                        wor = wm.world_of_ruin;
+                    }
                 }
             }
         }
