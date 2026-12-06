@@ -113,11 +113,27 @@ impl CombatRuleset for Dnd5eRuleset {
         let mut target_ac = 10 + (defender.defense as i32 / 12);
         let mut slot_note = String::new();
 
+        fn sheet_key(c: &CombatantStats) -> &str {
+            match c.char_id {
+                0 => "Terra",
+                14 => "Wedge",
+                15 => "Vicks",
+                _ => c.name.as_str(),
+            }
+        }
         if let Ok(mut sheets) = self.sheets.lock() {
-            if let Some(def_sheet) = sheets.get(&defender.name) {
+            if let Some(def_sheet) = sheets
+                .get(&defender.name)
+                .or_else(|| sheets.get(sheet_key(defender)))
+            {
                 target_ac = def_sheet.ac as i32;
             }
-            if let Some(atk_sheet) = sheets.get_mut(&attacker.name) {
+            let atk_key = if sheets.contains_key(&attacker.name) {
+                attacker.name.as_str()
+            } else {
+                sheet_key(attacker)
+            };
+            if let Some(atk_sheet) = sheets.get_mut(atk_key) {
                 let stat_score = if ctx.is_magical {
                     atk_sheet.stats.int_score
                 } else {

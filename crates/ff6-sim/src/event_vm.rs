@@ -74,6 +74,10 @@ pub enum VmEffect {
         char_id: u8,
         prop_id: u8,
     },
+    SetCharName {
+        char_id: u8,
+        name_id: u8,
+    },
     MoveParty {
         x: u8,
         y: u8,
@@ -889,6 +893,13 @@ impl EventVm {
                     let y = self.read_u8(rom, self.pc + 2);
                     self.pc += 3;
                     effects.push(VmEffect::MoveParty { x, y });
+                }
+                // $7F: Set character name from ROM `CharName` (`$C4/78C0`)
+                0x7F => {
+                    let char_id = self.read_u8(rom, self.pc + 1);
+                    let name_id = self.read_u8(rom, self.pc + 2);
+                    self.pc += 3;
+                    effects.push(VmEffect::SetCharName { char_id, name_id });
                 }
                 // $87: Take Esper from party inventory
                 0x87 => {

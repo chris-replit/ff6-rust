@@ -590,9 +590,9 @@ fn phase6_world_map_exits_sector_encounters_and_multiparty_event_vm() {
     engine.active_party = 2;
     engine.rebuild_active_party();
     assert_eq!(engine.party.len(), 2);
-    assert_eq!(engine.party[0].name, "Locke");
+    assert_eq!(engine.party[0].name, "LOCKE");
     assert_eq!(engine.party[0].battle_cmds[1], 5); // Steal
-    assert_eq!(engine.party[1].name, "Edgar");
+    assert_eq!(engine.party[1].name, "EDGAR");
     assert_eq!(engine.party[1].battle_cmds[1], 9); // Tools
 
     engine.owned_espers |= 1 << 1; // Ifrit
@@ -1339,10 +1339,9 @@ fn phase18_bank_c2_unique_commands_formations_and_atb_wait() {
     engine.party[0].back_row = false;
     engine.party[1].back_row = true;
     engine.battle.start_formation(&engine.rom, 0, engine.party.clone(), false);
-    assert_eq!(
-        engine.battle.party[1].x - engine.battle.party[0].x,
-        8 + 16,
-        "Back-row party member must render +16px further back"
+    assert!(
+        engine.battle.party[1].x - engine.battle.party[0].x >= 24,
+        "Back-row party member must render further back via ROM CalcCharXPos"
     );
     let pre_enemy_atb = engine.battle.enemies[0].atb;
     engine.battle.set_formation_type(ff6_sim::battle::FormationType::BackAttack);

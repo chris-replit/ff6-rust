@@ -1209,6 +1209,48 @@ pub fn read_battle_magic_points(rom: &Rom, formation_id: u16) -> Result<u8> {
     rom.hirom_u8(BATTLE_MAGIC_POINTS_ADDR + (formation_id as u32))
 }
 
+/// Read a 6-byte character name from ROM `CharName` (`$C4/78C0`).
+pub fn read_char_name(rom: &Rom, name_id: usize) -> Result<String> {
+    let raw = rom.hirom_slice(0xC4_78C0 + (name_id * 6) as u32, 6)?;
+    Ok(crate::codec::text::decode_fixed_text_en(raw))
+}
+
+/// Compute exact SNES `EventCmd_40` (`InitMaxHP` / `InitMaxMP`) starting `(level, max_hp, max_mp)`
+/// from ROM `CharProp`, `CharLevelModTbl` (`[0, +2, +5, -3]`), `LevelUpHP` (`$E6/F4A0`), and `LevelUpMP` (`$E6/F502`).
+pub fn compute_init_hp_mp(rom: &Rom, prop: &CharProp, avg_level: u8) -> (u8, i32, i32) {
+    const LEVEL_MODS: [i16; 4] = [0, 2, 5, -3];
+    let mod_idx = ((prop.flags >> 2) & 3) as usize;
+    let level = ((avg_level as i16) + LEVEL_MODS[mod_idx]).clamp(1, 99) as u8;
+    let mut max_hp = prop.hp as i32;
+    let mut max_mp = prop.mp as i32;
+    for lvl in 2..=level {
+        if let Ok(dhp) = read_hp_growth(rom, lvl) {
+            max_hp += dhp as i32;
+        }
+        if let Ok(dmp) = read_mp_growth(rom, lvl) {
+            max_mp += dmp as i32;
+        }
+    }
+    (level, max_hp.max(1), max_mp.max(0))
+}
+
+/// Read exact SNES battle party slot `(x, y)` from ROM `CharYOffsetTbl` (`$C2/CF03`) and
+/// `CharXAngleTbl` (`$C2/CF17`) using the exact `CalcCharXPos` perspective-triangle formula (`btlgfx/sprite.asm:2822`).
+pub fn read_char_battle_pos(rom: &Rom, battle_type: usize, slot: usize, back_row: bool) -> (i16, i16) {
+    let bt = battle_type.min(3);
+    let s = slot.min(3);
+    let y = rom.hirom_u8(0xC2_CF03 + (bt * 4 + s) as u32).unwrap_or(68 + (s as u8) * 18) as i32;
+    let mut angle = rom
+        .hirom_u16(0xC2_CF17 + (bt * 8 + s * 2) as u32)
+        .unwrap_or(0x0170) as i32;
+    if back_row {
+        angle += if angle >= 0x0100 { 0x0018 } else { -0x0018 };
+    }
+    let delta = (angle & 0x01FF) - 0x0100;
+    let x = (((y + 0x68) * delta) >> 8) + 0x78;
+    (x as i16, y as i16)
+}
+
 /// Decoded ROM monster battle graphics (`MonsterGfxProp` + `MonsterGfx` + `MonsterPal` + `MonsterStencil`).
 #[derive(Debug, Clone)]
 pub struct MonsterGfxData {

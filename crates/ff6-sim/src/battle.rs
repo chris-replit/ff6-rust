@@ -624,7 +624,8 @@ impl BattleState {
                 if (stats.relic_flags & crate::rules::RELIC_AUTO_REFLECT) != 0 {
                     stats.status |= 0x0080_0000;
                 }
-                let row_offset = if stats.back_row { 16 } else { 0 };
+                let (rom_x, rom_y) =
+                    ff6_rom::battle::read_char_battle_pos(rom, 0, i, stats.back_row);
                 BattleUnit {
                     slot: i,
                     alive: stats.hp > 0,
@@ -636,16 +637,8 @@ impl BattleState {
                     gil_reward: 0,
                     ai_script: Vec::new(),
                     ai_pc: 0,
-                    x: if is_magitek_opening {
-                        188 + (i as i16) * 8 + row_offset
-                    } else {
-                        184 + (i as i16) * 8 + row_offset
-                    },
-                    y: if is_magitek_opening {
-                        60 + (i as i16) * 24
-                    } else {
-                        88 + (i as i16) * 24
-                    },
+                    x: rom_x - 4,
+                    y: rom_y - 2,
                     is_magitek: is_magitek_opening,
                     pose: BattlePose::Idle,
                     pose_timer: 0,
@@ -2464,10 +2457,10 @@ impl BattleState {
         // leaving BG1 palette 0 on scanlines `0..151` completely untouched!).
         let _ = (r0, g0, b0);
         for y in 152..214usize {
-            let step = (y.saturating_sub(154) / 3) as i32;
-            let r = (12 - step).clamp(0, 12) as u16;
-            let g = (12 - step).clamp(0, 12) as u16;
-            let b = (22 - step).clamp(5, 22) as u16;
+            let step = ((y.saturating_sub(154) * 3) / 8) as i32;
+            let r = (13 - step).clamp(0, 13) as u16;
+            let g = (13 - step).clamp(0, 13) as u16;
+            let b = (24 - step).clamp(5, 24) as u16;
             let color = r | (g << 5) | (b << 10);
             ppu.hdma[y].cgram_write = Some((1, color));
         }
@@ -2736,11 +2729,11 @@ impl BattleState {
             for r in 0..8 {
                 bg_tile[r * 2] = 0xFF;
                 bg_tile[r * 2 + 1] = 0x00;
-                if r == 0 || r == 2 {
-                    h_border[r * 2] = 0x00;
+                if r == 0 {
+                    h_border[r * 2] = 0xFF;
                     h_border[r * 2 + 1] = 0xFF;
                 } else if r == 1 {
-                    h_border[r * 2] = 0xFF;
+                    h_border[r * 2] = 0x00;
                     h_border[r * 2 + 1] = 0xFF;
                 } else {
                     h_border[r * 2] = 0xFF;
@@ -2802,9 +2795,9 @@ impl BattleState {
                     }
                 }
             };
-            // Left Command/Enemy window (cols 0..=11, rows 19..=26) + Right Party Status window (cols 12..=31, rows 19..=26)
-            draw_bg3_frame(ppu, 0, 19, 11, 26);
-            draw_bg3_frame(ppu, 12, 19, 31, 26);
+            // Left Command/Enemy window (cols 0..=12, rows 19..=26) + Right Party Status window (cols 13..=31, rows 19..=26)
+            draw_bg3_frame(ppu, 0, 19, 12, 26);
+            draw_bg3_frame(ppu, 13, 19, 31, 26);
             // Authentic SNES FF6 top battle message banner during victory
             if self.victory_frames > 0 {
                 ppu.bg3_top_priority = true;
@@ -2842,17 +2835,19 @@ impl BattleState {
         let map_base = crate::field::VRAM_BG3_MAP as usize;
         for (i, p) in self.party.iter().enumerate().take(4) {
             let line = format!(
-                "{:<6} {:>4}",
+                "{:<6} {:>3}",
                 &p.stats.name[..p.stats.name.len().min(6)],
                 p.stats.hp,
             );
-            draw_bg3_text_box(ppu, 14, party_rows[i], 12, &line);
-            // Graphical 4-tile ATB bar at cols 26..30
-            let atb_segs = ((p.atb as usize * 4) / 65535).min(4);
+            draw_bg3_text_box(ppu, 14, party_rows[i], 10, &line);
+            // Authentic ROM 6-tile capsule ATB gauge from `small_font.en.2bpp` (`$C4/87C0` tiles 0x79, 0x70..=0x78, 0x7A)
+            let fill_px = ((p.atb as usize * 32) / 65535).min(32);
+            ppu.vram[map_base + party_rows[i] * 32 + 24] = 0x2000 | 0x0079; // left rounded cap
             for s in 0..4usize {
-                let tile = if s < atb_segs { 0x00F9u16 } else { 0x00F8u16 };
-                ppu.vram[map_base + party_rows[i] * 32 + 26 + s] = 0x2000 | tile;
+                let seg = fill_px.saturating_sub(s * 8).min(8) as u16;
+                ppu.vram[map_base + party_rows[i] * 32 + 25 + s] = 0x2000 | (0x0070 + seg);
             }
+            ppu.vram[map_base + party_rows[i] * 32 + 29] = 0x2000 | 0x007A; // right rounded cap
         }
 
         // Upload real ROM pointing-hand cursor (`MenuSpriteGfx` $ED/5AC0 tiles 0,1 / 16,17) to OBJ tiles 0x80..0x91

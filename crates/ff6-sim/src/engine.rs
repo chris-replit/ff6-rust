@@ -1445,17 +1445,10 @@ impl Ff6Engine {
             VmEffect::SetParty(chars) => {
                 for (slot, &cid) in chars.iter().enumerate() {
                     if cid < 16 && (slot == 0 || cid != 0) && slot < self.party.len() {
-                        self.party[slot].char_id = cid;
-                        if let Ok(cp) = ff6_rom::battle::CharProp::decode(&self.rom, cid as usize) {
-                            self.party[slot].max_hp = (cp.hp as i32).max(1);
-                            self.party[slot].hp = self.party[slot].max_hp;
-                            self.party[slot].max_mp = cp.mp as i32;
-                            self.party[slot].mp = self.party[slot].max_mp;
-                            self.party[slot].vigor = cp.vigor;
-                            self.party[slot].speed = cp.speed;
-                            self.party[slot].stamina = cp.stamina;
-                            self.party[slot].mag_pwr = cp.mag_pwr;
-                            self.party[slot].battle_cmds = cp.cmds;
+                        if let Some(rm) = self.roster.iter().find(|m| m.char_id == cid).cloned() {
+                            self.party[slot] = rm;
+                        } else {
+                            self.party[slot].char_id = cid;
                         }
                     }
                 }
@@ -1463,19 +1456,42 @@ impl Ff6Engine {
             }
             VmEffect::InitCharProp { char_id, prop_id } => {
                 if let Ok(cp) = ff6_rom::battle::CharProp::decode(&self.rom, prop_id as usize) {
-                    if let Some(m) = self.party.iter_mut().find(|m| m.char_id == char_id) {
-                        m.max_hp = (cp.hp as i32).max(1);
-                        m.hp = m.max_hp;
-                        m.max_mp = cp.mp as i32;
-                        m.mp = m.max_mp;
+                    let avg_level = 3u8;
+                    let (level, max_hp, max_mp) =
+                        ff6_rom::battle::compute_init_hp_mp(&self.rom, &cp, avg_level);
+                    let apply = |m: &mut CombatantStats| {
+                        m.level = level;
+                        m.max_hp = max_hp;
+                        m.hp = max_hp;
+                        m.max_mp = max_mp;
+                        m.mp = max_mp;
                         m.vigor = cp.vigor;
                         m.speed = cp.speed;
                         m.stamina = cp.stamina;
                         m.mag_pwr = cp.mag_pwr;
                         m.battle_cmds = cp.cmds;
+                    };
+                    if let Some(m) = self.party.iter_mut().find(|m| m.char_id == char_id) {
+                        apply(m);
+                    }
+                    if let Some(m) = self.roster.iter_mut().find(|m| m.char_id == char_id) {
+                        apply(m);
                     }
                 }
                 self.log("init_char_prop", format!("Char #{char_id} initialized from CharProp #{prop_id}"));
+            }
+            VmEffect::SetCharName { char_id, name_id } => {
+                if let Ok(name) = ff6_rom::battle::read_char_name(&self.rom, name_id as usize) {
+                    if !name.is_empty() {
+                        if let Some(m) = self.party.iter_mut().find(|m| m.char_id == char_id) {
+                            m.name = name.clone();
+                        }
+                        if let Some(m) = self.roster.iter_mut().find(|m| m.char_id == char_id) {
+                            m.name = name.clone();
+                        }
+                    }
+                }
+                self.log("set_char_name", format!("Char #{char_id} named from CharName #{name_id}"));
             }
             VmEffect::MoveParty { x, y } => {
                 self.field.party_x = (x as f32) * 16.0;
@@ -1662,21 +1678,31 @@ fn build_full_roster(rom: &Rom) -> Vec<CombatantStats> {
         (11, "Gau", [0, 16, 2, 1]),   // Fight, Rage, Magic, Item
         (12, "Gogo", [0, 18, 2, 1]),  // Fight, Mimic, Magic, Item
         (13, "Umaro", [0, 21, 1, 21]),
-        (14, "Vicks", [0, 2, 1, 21]),
-        (15, "Wedge", [0, 2, 1, 21]),
+        (14, "WEDGE", [0, 2, 1, 21]),
+        (15, "VICKS", [0, 2, 1, 21]),
     ];
     chars
         .iter()
-        .map(|&(id, name, cmds)| {
-            let c = CharProp::decode(rom, id).expect("valid ROM CharProp");
+        .map(|&(id, fallback, cmds)| {
+            let prop_id = match id {
+                14 => 32, // WEDGE
+                15 => 33, // VICKS
+                _ => id,
+            };
+            let c = CharProp::decode(rom, prop_id).expect("valid ROM CharProp");
+            let (level, max_hp, max_mp) = ff6_rom::battle::compute_init_hp_mp(rom, &c, 3);
+            let name = ff6_rom::battle::read_char_name(rom, prop_id)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| fallback.to_string());
             CombatantStats {
-                name: name.to_string(),
+                name,
                 is_monster: false,
-                level: 3 + ((c.flags >> 2) & 3),
-                hp: c.hp as i32,
-                max_hp: c.hp as i32,
-                mp: c.mp as i32,
-                max_mp: c.mp as i32,
+                level,
+                hp: max_hp,
+                max_hp,
+                mp: max_mp,
+                max_mp,
                 vigor: c.vigor,
                 speed: c.speed,
                 stamina: c.stamina,
@@ -1707,19 +1733,30 @@ fn build_full_roster(rom: &Rom) -> Vec<CombatantStats> {
 }
 
 fn build_opening_party(rom: &Rom) -> Vec<CombatantStats> {
-    let entries = [(0usize, "Terra"), (14usize, "Vicks"), (15usize, "Wedge")];
+    // Exact GameStart ($CA/5E38) initial party: (char_id, CharName idx, CharProp idx)
+    // TERRA -> CharName[16] ("?????"), CharProp[0] (L3 -> 63 HP)
+    // WEDGE -> CharName[32] ("WEDGE"), CharProp[32] (L1 -> 68 HP)
+    // VICKS -> CharName[33] ("VICKS"), CharProp[33] (L1 -> 70 HP)
+    let entries = [
+        (0usize, 16usize, 0usize),
+        (14usize, 32usize, 32usize),
+        (15usize, 33usize, 33usize),
+    ];
     entries
         .iter()
-        .map(|&(id, fallback)| {
-            let c = CharProp::decode(rom, id).expect("valid ROM CharProp for opening party");
+        .map(|&(char_id, name_id, prop_id)| {
+            let c = CharProp::decode(rom, prop_id).expect("valid ROM CharProp for opening party");
+            let (level, max_hp, max_mp) = ff6_rom::battle::compute_init_hp_mp(rom, &c, 3);
+            let name = ff6_rom::battle::read_char_name(rom, name_id)
+                .expect("valid ROM CharName for opening party");
             CombatantStats {
-                name: fallback.to_string(),
+                name,
                 is_monster: false,
-                level: 3 + ((c.flags >> 2) & 3),
-                hp: c.hp as i32,
-                max_hp: c.hp as i32,
-                mp: c.mp as i32,
-                max_mp: c.mp as i32,
+                level,
+                hp: max_hp,
+                max_hp,
+                mp: max_mp,
+                max_mp,
                 vigor: c.vigor,
                 speed: c.speed,
                 stamina: c.stamina,
@@ -1742,7 +1779,7 @@ fn build_opening_party(rom: &Rom) -> Vec<CombatantStats> {
                 morph_active: false,
                 relic_flags: 0,
                 immune_status: 0,
-                char_id: id as u8,
+                char_id: char_id as u8,
                 weapon_id: 0,
             }
         })
