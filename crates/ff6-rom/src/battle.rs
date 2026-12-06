@@ -1375,3 +1375,48 @@ pub fn decode_battle_damage_digits(rom: &Rom) -> Result<BattleDamageDigitsGfx> {
         heal_pal,
     })
 }
+
+pub const MONSTER_CONTROL_ADDR: u32 = 0xCF_3D00;
+pub const MONSTER_SKETCH_ADDR: u32 = 0xCF_4300;
+pub const MONSTER_RAGE_ADDR: u32 = 0xCF_4600;
+pub const DANCE_PROP_ADDR: u32 = 0xCF_FE80;
+pub const DANCE_BG_ADDR: u32 = 0xD1_F9AB;
+pub const BATTLE_BG_DANCE_ADDR: u32 = 0xED_8E5B;
+
+/// Decode a monster's 4 Control command attacks from `MonsterControl` (`$CF/3D00`, 4 bytes per monster).
+pub fn decode_monster_control(rom: &Rom, monster_id: usize) -> Result<[u8; 4]> {
+    let idx = monster_id.min(MONSTER_COUNT - 1);
+    let b = rom.hirom_slice(MONSTER_CONTROL_ADDR + (idx as u32) * 4, 4)?;
+    Ok([b[0], b[1], b[2], b[3]])
+}
+
+/// Decode a monster's 2 Sketch attacks from `MonsterSketch` (`$CF/4300`, 2 bytes per monster: [rare 25%, common 75%]).
+pub fn decode_monster_sketch(rom: &Rom, monster_id: usize) -> Result<[u8; 2]> {
+    let idx = monster_id.min(MONSTER_COUNT - 1);
+    let b = rom.hirom_slice(MONSTER_SKETCH_ADDR + (idx as u32) * 2, 2)?;
+    Ok([b[0], b[1]])
+}
+
+/// Decode a monster's 2 Rage attacks from `MonsterRage` (`$CF/4600`, 2 bytes per monster: [Battle, Special]).
+pub fn decode_monster_rage(rom: &Rom, monster_id: usize) -> Result<[u8; 2]> {
+    let idx = monster_id.min(255);
+    let b = rom.hirom_slice(MONSTER_RAGE_ADDR + (idx as u32) * 2, 2)?;
+    Ok([b[0], b[1]])
+}
+
+/// Decode the 4 attacks for Mog's Dance `0..=7` from `DanceProp` (`$CF/FE80`, weights 7/16, 5/16, 3/16, 1/16).
+pub fn decode_dance_prop(rom: &Rom, dance_id: usize) -> Result<[u8; 4]> {
+    let idx = dance_id.min(7);
+    let b = rom.hirom_slice(DANCE_PROP_ADDR + (idx as u32) * 4, 4)?;
+    Ok([b[0], b[1], b[2], b[3]])
+}
+
+/// Decode the terrain Battle BG ID associated with Mog's Dance `0..=7` from `DanceBG` (`$D1/F9AB`).
+pub fn decode_dance_bg(rom: &Rom, dance_id: usize) -> Result<u8> {
+    rom.hirom_u8(DANCE_BG_ADDR + (dance_id.min(7) as u32))
+}
+
+/// Map a Battle BG ID (`0..=55`) to Mog's default terrain Dance (`0..=7`) via `BattleBGDance` (`$ED/8E5B`).
+pub fn decode_battle_bg_dance(rom: &Rom, bg_id: usize) -> Result<u8> {
+    rom.hirom_u8(BATTLE_BG_DANCE_ADDR + (bg_id.min(55) as u32))
+}

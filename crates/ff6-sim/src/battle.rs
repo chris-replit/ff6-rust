@@ -6,14 +6,16 @@
 use ff6_ppu::{OamEntry, SPpu, LAYER_BG1, LAYER_BG2, LAYER_BG3, LAYER_OBJ};
 use ff6_rom::{
     battle::{
-        decode_attack_anim_script, decode_attack_vfx_asset, decode_battle_char_palette,
-        decode_battle_char_pose, decode_battle_cmd_name, decode_battle_damage_digits,
-        decode_battle_event_script, decode_blitz_codes, decode_bushido_levels, decode_esper_gfx,
-        decode_esper_name, decode_item_name, decode_magic_name, decode_monster_ai,
-        decode_monster_gfx, decode_monster_name, decode_status_palette, decode_weapon_vfx_asset,
-        read_battle_magic_points, read_natural_magic, AnimInstruction, AttackAnimProp, AttackProp,
-        BattleDamageDigitsGfx, BattleFormation, ItemProp, MonsterAiOp, MonsterItems, MonsterProp,
-        FROZEN_PAL_ADDR, PETRIFY_PAL_ADDR,
+        decode_attack_anim_script, decode_attack_vfx_asset, decode_battle_bg_dance,
+        decode_battle_char_palette, decode_battle_char_pose, decode_battle_cmd_name,
+        decode_battle_damage_digits, decode_battle_event_script, decode_blitz_codes,
+        decode_bushido_levels, decode_dance_prop, decode_esper_gfx, decode_esper_name,
+        decode_item_name, decode_magic_name, decode_monster_ai, decode_monster_control,
+        decode_monster_gfx, decode_monster_name, decode_monster_rage, decode_monster_sketch,
+        decode_status_palette, decode_weapon_vfx_asset, read_battle_magic_points,
+        read_natural_magic, AnimInstruction, AttackAnimProp, AttackProp, BattleDamageDigitsGfx,
+        BattleFormation, ItemProp, MonsterAiOp, MonsterItems, MonsterProp, FROZEN_PAL_ADDR,
+        PETRIFY_PAL_ADDR,
     },
     codec::gfx::read_vehicle_gfx,
     field::{decode_map_sprite_palettes, read_map_sprite_gfx, BattleBgAssets},
@@ -52,6 +54,15 @@ pub struct ActiveSummon {
     pub total_frames: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FormationType {
+    #[default]
+    Normal,
+    BackAttack,
+    Pincer,
+    SideAttack,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BattleAction {
     Attack(u8),
@@ -59,6 +70,14 @@ pub enum BattleAction {
     Defend,
     Steal,
     Special(u8), // 7=SwdTech, 8=Throw, 9=Tools, 10=Blitz
+    Sketch,
+    Control,
+    Slot,
+    GpRain,
+    Rage(u8),
+    Dance,
+    Jump,
+    Mimic,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +158,23 @@ pub struct BattleUnit {
     pub pose: BattlePose,
     #[serde(default)]
     pub pose_timer: u8,
+    /// Jump command airborne timer (`> 0` = untargetable in air, lands at 0 for 1.5x physical damage).
+    #[serde(default)]
+    pub airborne_frames: u8,
+    #[serde(default)]
+    pub airborne_target: usize,
+    /// Gau's active Rage monster ID (`$CF/4600` 50/50 Battle vs Special auto-loop).
+    #[serde(default)]
+    pub rage_monster: Option<u8>,
+    /// Mog's active Dance ID (`0..=7`, `$CF/FE80` 7/5/3/1 weighted auto-loop).
+    #[serde(default)]
+    pub active_dance: Option<u8>,
+    /// Terra's Morph/Trance duration gauge (`0..=255`, decays per turn while morphed).
+    #[serde(default)]
+    pub morph_gauge: u16,
+    /// Enemy controlled by Relm's Control command (`$CF/3D00`).
+    #[serde(default)]
+    pub controlled_by: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,6 +493,18 @@ pub struct BattleState {
     pub battle_frames: u32,
     #[serde(default)]
     pub floating_damages: Vec<FloatingDamage>,
+    #[serde(default)]
+    pub formation_type: FormationType,
+    #[serde(default)]
+    pub atb_wait_mode: bool,
+    #[serde(default)]
+    pub battle_bg_id: u8,
+    /// Strago's learned Blue Magic Lores (`0x8B..=0xA2`), auto-learned when cast by enemies.
+    #[serde(default)]
+    pub learned_lores: Vec<u8>,
+    /// Last party action executed (for Gogo's Mimic command).
+    #[serde(default)]
+    pub last_party_action: Option<BattleAction>,
     #[serde(skip)]
     pub enemy_bg2_tiles: Vec<Vec<(usize, u16)>>,
     #[serde(skip)]
@@ -494,6 +542,11 @@ impl Default for BattleState {
             swdtech_gauge: 0,
             battle_frames: 0,
             floating_damages: Vec::new(),
+            formation_type: FormationType::Normal,
+            atb_wait_mode: false,
+            battle_bg_id: 0,
+            learned_lores: vec![0x8B, 0x8C, 0x8D], // Aqua Rake, Aero, CleanSweep / starting Lores
+            last_party_action: None,
             enemy_bg2_tiles: Vec::new(),
             dmg_digits_gfx: None,
         }
@@ -553,6 +606,7 @@ impl BattleState {
                 if (stats.relic_flags & crate::rules::RELIC_AUTO_REFLECT) != 0 {
                     stats.status |= 0x0080_0000;
                 }
+                let row_offset = if stats.back_row { 16 } else { 0 };
                 BattleUnit {
                     slot: i,
                     alive: stats.hp > 0,
@@ -564,11 +618,17 @@ impl BattleState {
                     gil_reward: 0,
                     ai_script: Vec::new(),
                     ai_pc: 0,
-                    x: 184 + (i as i16) * 8,
+                    x: 184 + (i as i16) * 8 + row_offset,
                     y: 88 + (i as i16) * 24,
                     is_magitek: is_magitek_opening,
                     pose: BattlePose::Idle,
                     pose_timer: 0,
+                    airborne_frames: 0,
+                    airborne_target: 0,
+                    rage_monster: None,
+                    active_dance: None,
+                    morph_gauge: 128,
+                    controlled_by: None,
                 }
             })
             .collect();
@@ -609,6 +669,32 @@ impl BattleState {
 
         self.combat_log
             .push(format!("Formation #{formation_id} started ({} enemies)", self.enemies.len()));
+    }
+
+    /// Configure Battle Formation Type (`Normal`, `BackAttack`, `Pincer`, `SideAttack`) with Bank `$C2` ATB offsets.
+    pub fn set_formation_type(&mut self, ft: FormationType) {
+        self.formation_type = ft;
+        match ft {
+            FormationType::Normal => {}
+            FormationType::BackAttack => {
+                for e in &mut self.enemies {
+                    e.atb = e.atb.saturating_add(32768).min(65535);
+                }
+                self.combat_log.push("Back Attack!".to_string());
+            }
+            FormationType::Pincer => {
+                for e in &mut self.enemies {
+                    e.atb = e.atb.saturating_add(16384).min(65535);
+                }
+                self.combat_log.push("Pincer Attack!".to_string());
+            }
+            FormationType::SideAttack => {
+                for p in &mut self.party {
+                    p.atb = p.atb.saturating_add(45000).min(65535);
+                }
+                self.combat_log.push("Side Attack! Pre-emptive strike!".to_string());
+            }
+        }
     }
 
     fn next_rng_u8(&mut self) -> u8 {
@@ -780,7 +866,10 @@ impl BattleState {
                                     self.ui_phase = BattleUiPhase::ItemSelect;
                                 }
                                 3 | 4 => {
-                                    // Morph / Revert (Terra Trance: toggles 2x damage output)
+                                    // Morph / Revert (Terra Trance: toggles 2x damage output with morph_gauge timer)
+                                    if !self.party[slot].stats.morph_active && self.party[slot].morph_gauge == 0 {
+                                        self.party[slot].morph_gauge = 128;
+                                    }
                                     self.party[slot].stats.morph_active =
                                         !self.party[slot].stats.morph_active;
                                     self.party[slot].atb = 0;
@@ -819,21 +908,91 @@ impl BattleState {
                                     self.cursor_sub = 0;
                                     self.ui_phase = BattleUiPhase::SpecialSelect { cmd_id };
                                 }
-                                12 | 13 | 15 | 16 | 18 | 19 | 22 => {
-                                    // Lore(12), Sketch(13), Slot(15), Rage(16), Mimic(18), Dance(19), Jump(22)
-                                    let atk_id = match cmd_id {
-                                        12 => 0x8B, // Lore (Aqua Rake / Blue Magic)
-                                        13 => 0xEF, // Sketch (enemy attack mimic)
-                                        15 => 0x7A, // Slot (Lagomorph / Joker Doom)
-                                        16 => 0xEF, // Rage
-                                        18 => self.last_action_atk, // Mimic
-                                        19 => 0x71, // Dance (Wind Song)
-                                        _ => 0xEF,  // Jump
-                                    };
+                                12 => {
+                                    // Lore (Strago Blue Magic: uses first learned Lore from `learned_lores`)
+                                    let lore_atk = self.learned_lores.first().copied().unwrap_or(0x8B);
                                     self.cursor_target =
                                         self.enemies.iter().position(|e| e.alive).unwrap_or(0);
                                     self.ui_phase = BattleUiPhase::TargetSelect {
-                                        action: BattleAction::Attack(atk_id),
+                                        action: BattleAction::Attack(lore_atk),
+                                        target_party: false,
+                                    };
+                                }
+                                13 => {
+                                    // Sketch (Relm: uses real ROM `MonsterSketch` `$CF/4300`)
+                                    self.cursor_target =
+                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                                    self.ui_phase = BattleUiPhase::TargetSelect {
+                                        action: BattleAction::Sketch,
+                                        target_party: false,
+                                    };
+                                }
+                                14 => {
+                                    // Control (Relm: uses real ROM `MonsterControl` `$CF/3D00`)
+                                    self.cursor_target =
+                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                                    self.ui_phase = BattleUiPhase::TargetSelect {
+                                        action: BattleAction::Control,
+                                        target_party: false,
+                                    };
+                                }
+                                15 => {
+                                    // Slot (Setzer: resolves 3-reel `SlotAttackTbl`)
+                                    self.cursor_target =
+                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                                    self.ui_phase = BattleUiPhase::TargetSelect {
+                                        action: BattleAction::Slot,
+                                        target_party: false,
+                                    };
+                                }
+                                24 => {
+                                    // GP Rain (Setzer with Coin Toss relic)
+                                    self.cursor_target =
+                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                                    self.ui_phase = BattleUiPhase::TargetSelect {
+                                        action: BattleAction::GpRain,
+                                        target_party: false,
+                                    };
+                                }
+                                16 => {
+                                    // Rage (Gau: activates real ROM `MonsterRage` `$CF/4600` auto-loop)
+                                    let rage_mid = self
+                                        .enemies
+                                        .iter()
+                                        .find(|e| e.alive)
+                                        .and_then(|e| e.monster_id)
+                                        .unwrap_or(0) as u8;
+                                    self.cursor_target =
+                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                                    self.ui_phase = BattleUiPhase::TargetSelect {
+                                        action: BattleAction::Rage(rage_mid),
+                                        target_party: false,
+                                    };
+                                }
+                                18 => {
+                                    // Mimic (Gogo: repeats last party action at 0 cost)
+                                    self.cursor_target =
+                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                                    self.ui_phase = BattleUiPhase::TargetSelect {
+                                        action: BattleAction::Mimic,
+                                        target_party: false,
+                                    };
+                                }
+                                19 => {
+                                    // Dance (Mog: maps Battle BG via `$ED/8E5B` -> `DanceProp` `$CF/FE80`)
+                                    self.cursor_target =
+                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                                    self.ui_phase = BattleUiPhase::TargetSelect {
+                                        action: BattleAction::Dance,
+                                        target_party: false,
+                                    };
+                                }
+                                22 => {
+                                    // Jump (launches airborne for 90 frames, untargetable, lands for 1.5x)
+                                    self.cursor_target =
+                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0);
+                                    self.ui_phase = BattleUiPhase::TargetSelect {
+                                        action: BattleAction::Jump,
                                         target_party: false,
                                     };
                                 }
@@ -1287,6 +1446,150 @@ impl BattleState {
                             BattleAction::Defend => {
                                 self.party[slot].defending = true;
                             }
+                            BattleAction::Sketch => {
+                                let t = self.pick_alive_enemy_target();
+                                let atk_id = self
+                                    .enemies
+                                    .get(t)
+                                    .and_then(|e| e.monster_id)
+                                    .and_then(|mid| decode_monster_sketch(rom, mid as usize).ok())
+                                    .map(|[rare, common]| {
+                                        if self.next_rng_u8() < 64 { rare } else { common }
+                                    })
+                                    .unwrap_or(0xEF);
+                                self.combat_log.push(format!(
+                                    "{} sketched enemy attack 0x{atk_id:02X}!",
+                                    self.party[slot].stats.name
+                                ));
+                                self.execute_attack_targeted(rom, true, slot, false, t, atk_id, rules);
+                            }
+                            BattleAction::Control => {
+                                let t = self.pick_alive_enemy_target();
+                                let atk_id = self
+                                    .enemies
+                                    .get(t)
+                                    .and_then(|e| e.monster_id)
+                                    .and_then(|mid| decode_monster_control(rom, mid as usize).ok())
+                                    .map(|cmds| {
+                                        cmds.iter()
+                                            .copied()
+                                            .find(|&c| c != 0xFF)
+                                            .unwrap_or(0xEF)
+                                    })
+                                    .unwrap_or(0xEF);
+                                if let Some(enemy) = self.enemies.get_mut(t) {
+                                    enemy.controlled_by = Some(slot);
+                                }
+                                self.combat_log.push(format!(
+                                    "{} took Control (attack 0x{atk_id:02X})!",
+                                    self.party[slot].stats.name
+                                ));
+                                self.execute_attack_targeted(rom, true, slot, false, t, atk_id, rules);
+                            }
+                            BattleAction::Slot => {
+                                // Real Bank `$C2` `SlotAttackTbl` (action_2.asm:432)
+                                const SLOT_TBL: [u8; 8] = [0x92, 0x92, 0x3D, 0xFF, 0x7D, 0x7E, 0x7F, 0x7A];
+                                let roll = (self.next_rng_u8() & 7) as usize;
+                                let atk_id = SLOT_TBL[roll];
+                                if atk_id == 0x7A {
+                                    // Lagomorph heals all alive party members!
+                                    for p in &mut self.party {
+                                        if p.alive {
+                                            p.stats.hp = (p.stats.hp + 80).min(p.stats.max_hp);
+                                        }
+                                    }
+                                    self.combat_log.push(format!(
+                                        "{} rolled Slot -> Lagomorph (party healed!)",
+                                        self.party[slot].stats.name
+                                    ));
+                                } else {
+                                    let t = self.pick_alive_enemy_target();
+                                    let resolved = if atk_id == 0xFF { 0x3D } else { atk_id };
+                                    self.combat_log.push(format!(
+                                        "{} rolled Slot -> attack 0x{resolved:02X}!",
+                                        self.party[slot].stats.name
+                                    ));
+                                    self.execute_attack_targeted(rom, true, slot, false, t, resolved, rules);
+                                }
+                            }
+                            BattleAction::GpRain => {
+                                let lv = self.party[slot].stats.level.max(1) as i32;
+                                let alive_cnt = self.enemies.iter().filter(|e| e.alive).count().max(1) as i32;
+                                let dmg = ((lv * 30) * 2 / alive_cnt).max(1);
+                                for ei in 0..self.enemies.len() {
+                                    if self.enemies[ei].alive {
+                                        self.enemies[ei].stats.hp = (self.enemies[ei].stats.hp - dmg).max(0);
+                                        if self.enemies[ei].stats.hp == 0 {
+                                            self.enemies[ei].alive = false;
+                                        }
+                                    }
+                                }
+                                self.combat_log.push(format!(
+                                    "{} threw GP Rain ({dmg} dmg to all enemies)!",
+                                    self.party[slot].stats.name
+                                ));
+                            }
+                            BattleAction::Rage(mid) => {
+                                self.party[slot].rage_monster = Some(mid);
+                                let atk_id = decode_monster_rage(rom, mid as usize)
+                                    .map(|[a0, a1]| if (self.next_rng_u8() & 1) == 0 { a0 } else { a1 })
+                                    .unwrap_or(0xEF);
+                                let t = self.pick_alive_enemy_target();
+                                self.combat_log.push(format!(
+                                    "{} Rages (monster #{mid} -> 0x{atk_id:02X})!",
+                                    self.party[slot].stats.name
+                                ));
+                                self.execute_attack_targeted(rom, true, slot, false, t, atk_id, rules);
+                            }
+                            BattleAction::Dance => {
+                                let dance_id = decode_battle_bg_dance(rom, self.battle_bg_id as usize)
+                                    .unwrap_or(0)
+                                    .min(7);
+                                self.party[slot].active_dance = Some(dance_id);
+                                let atk_id = self.pick_dance_attack(rom, dance_id);
+                                let t = self.pick_alive_enemy_target();
+                                self.combat_log.push(format!(
+                                    "{} starts Dance #{dance_id} -> 0x{atk_id:02X}!",
+                                    self.party[slot].stats.name
+                                ));
+                                self.execute_attack_targeted(rom, true, slot, false, t, atk_id, rules);
+                            }
+                            BattleAction::Jump => {
+                                let t = self.pick_alive_enemy_target();
+                                self.party[slot].airborne_frames = 90;
+                                self.party[slot].airborne_target = t;
+                                self.combat_log.push(format!(
+                                    "{} leaped into the air!",
+                                    self.party[slot].stats.name
+                                ));
+                            }
+                            BattleAction::Mimic => {
+                                let prev = self.last_party_action.unwrap_or(BattleAction::Attack(self.last_action_atk));
+                                let t = self.pick_alive_enemy_target();
+                                let atk_id = match prev {
+                                    BattleAction::Attack(id) => id,
+                                    _ => self.last_action_atk,
+                                };
+                                self.combat_log.push(format!(
+                                    "{} Mimicked action 0x{atk_id:02X}!",
+                                    self.party[slot].stats.name
+                                ));
+                                self.execute_attack_targeted(rom, true, slot, false, t, atk_id, rules);
+                            }
+                        }
+                        if !matches!(action, BattleAction::Mimic) {
+                            self.last_party_action = Some(action);
+                        }
+                        // Morph/Trance gauge decays each turn while morphed and auto-reverts at 0
+                        if self.party[slot].stats.morph_active {
+                            self.party[slot].morph_gauge = self.party[slot].morph_gauge.saturating_sub(32);
+                            if self.party[slot].morph_gauge == 0 {
+                                self.party[slot].stats.morph_active = false;
+                                self.combat_log.push(format!(
+                                    "{}'s Morph wore off!",
+                                    self.party[slot].stats.name
+                                ));
+                            }
                         }
                         self.party[slot].atb = 0;
                         self.active_actor_slot = None;
@@ -1298,10 +1601,56 @@ impl BattleState {
             return self.last_sfx;
         }
 
+        // ATB Wait Mode: pause all ATB gauges while inside Magic/Item/Special/Target submenus
+        if self.atb_wait_mode && !matches!(self.ui_phase, BattleUiPhase::Command) {
+            return self.last_sfx;
+        }
+
+        // Tick Jump airborne landing timers (lands for 1.5x damage on target!)
+        for i in 0..self.party.len() {
+            if self.party[i].alive && self.party[i].airborne_frames > 0 {
+                self.party[i].airborne_frames -= 1;
+                if self.party[i].airborne_frames == 0 {
+                    let t = if self
+                        .enemies
+                        .get(self.party[i].airborne_target)
+                        .map(|e| e.alive)
+                        .unwrap_or(false)
+                    {
+                        self.party[i].airborne_target
+                    } else {
+                        self.enemies.iter().position(|e| e.alive).unwrap_or(0)
+                    };
+                    if let Some(enemy) = self.enemies.get(t) {
+                        if enemy.alive {
+                            let before_hp = enemy.stats.hp;
+                            self.execute_attack_targeted(rom, true, i, false, t, 0xEF, rules);
+                            // Add +50% Jump bonus damage (1.5x total)
+                            let dealt = (before_hp - self.enemies[t].stats.hp).max(0);
+                            let bonus = dealt / 2;
+                            if bonus > 0 && self.enemies[t].alive {
+                                self.enemies[t].stats.hp = (self.enemies[t].stats.hp - bonus).max(0);
+                                if self.enemies[t].stats.hp == 0 {
+                                    self.enemies[t].alive = false;
+                                }
+                            }
+                            self.combat_log.push(format!(
+                                "{} landed Jump (+{bonus} bonus)!",
+                                self.party[i].stats.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         // Pause ATB while Stopped (0x0010), Petrified (0x0040), or Asleep (0x0200_0000)
         const ATB_PAUSE_MASK: u32 = 0x0200_0050;
         for i in 0..self.party.len() {
-            if !self.party[i].alive || (self.party[i].stats.status & ATB_PAUSE_MASK) != 0 {
+            if !self.party[i].alive
+                || self.party[i].airborne_frames > 0
+                || (self.party[i].stats.status & ATB_PAUSE_MASK) != 0
+            {
                 continue;
             }
             let haste = (self.party[i].stats.status & 0x0800) != 0;
@@ -1312,8 +1661,26 @@ impl BattleState {
                 // Confuse (0x0020_0000): automatically attack a random living target
                 if (self.party[i].stats.status & 0x0020_0000) != 0 {
                     self.party[i].atb = 0;
-                    if let Some(t) = self.party.iter().position(|p| p.alive) {
+                    if let Some(t) = self.party.iter().position(|p| p.alive && p.airborne_frames == 0) {
                         self.execute_attack_targeted(rom, true, i, true, t, 0xEF, rules);
+                        self.event_vm.turn_counter += 1;
+                    }
+                } else if let Some(mid) = self.party[i].rage_monster {
+                    // Gau's Rage auto-loop (`$CF/4600`: 50% Battle / 50% Special)
+                    self.party[i].atb = 0;
+                    let atk_id = decode_monster_rage(rom, mid as usize)
+                        .map(|[a0, a1]| if (self.next_rng_u8() & 1) == 0 { a0 } else { a1 })
+                        .unwrap_or(0xEF);
+                    if let Some(t) = self.enemies.iter().position(|e| e.alive) {
+                        self.execute_attack_targeted(rom, true, i, false, t, atk_id, rules);
+                        self.event_vm.turn_counter += 1;
+                    }
+                } else if let Some(dance_id) = self.party[i].active_dance {
+                    // Mog's Dance auto-loop (`$CF/FE80`: 7/16, 5/16, 3/16, 1/16)
+                    self.party[i].atb = 0;
+                    let atk_id = self.pick_dance_attack(rom, dance_id);
+                    if let Some(t) = self.enemies.iter().position(|e| e.alive) {
+                        self.execute_attack_targeted(rom, true, i, false, t, atk_id, rules);
                         self.event_vm.turn_counter += 1;
                     }
                 } else if self.active_actor_slot.is_none() {
@@ -1335,7 +1702,15 @@ impl BattleState {
             if self.enemies[i].atb >= 65536 {
                 self.enemies[i].atb = 0;
                 let atk_id = self.pick_monster_ai_attack(i);
-                if let Some(target_idx) = self.party.iter().position(|p| p.alive) {
+                // Auto-learn enemy Blue Magic Lore (0x8B..=0xA2) if Strago (char_id=7) is alive in party!
+                if (0x8B..=0xA2).contains(&atk_id)
+                    && self.party.iter().any(|p| p.alive && p.stats.char_id == 7)
+                    && !self.learned_lores.contains(&atk_id)
+                {
+                    self.learned_lores.push(atk_id);
+                    self.combat_log.push(format!("Strago learned Lore 0x{atk_id:02X}!"));
+                }
+                if let Some(target_idx) = self.party.iter().position(|p| p.alive && p.airborne_frames == 0) {
                     self.execute_attack(rom, false, i, target_idx, atk_id, rules);
                     self.event_vm.turn_counter += 1;
                     break;
@@ -1344,6 +1719,29 @@ impl BattleState {
         }
 
         self.last_sfx
+    }
+
+    fn pick_alive_enemy_target(&self) -> usize {
+        if self.enemies.get(self.cursor_target).map(|e| e.alive).unwrap_or(false) {
+            self.cursor_target
+        } else {
+            self.enemies.iter().position(|e| e.alive).unwrap_or(0)
+        }
+    }
+
+    /// Pick one of Mog's 4 Dance attacks from real ROM `DanceProp` (`$CF/FE80`) using SNES 7/16, 5/16, 3/16, 1/16 weights.
+    fn pick_dance_attack(&mut self, rom: &Rom, dance_id: u8) -> u8 {
+        let attacks = decode_dance_prop(rom, dance_id as usize).unwrap_or([0x71; 4]);
+        let r = self.next_rng_u8() & 0x0F;
+        if r < 7 {
+            attacks[0]
+        } else if r < 12 {
+            attacks[1]
+        } else if r < 15 {
+            attacks[2]
+        } else {
+            attacks[3]
+        }
     }
 
     fn pick_monster_ai_attack(&mut self, enemy_idx: usize) -> u8 {
@@ -2013,8 +2411,8 @@ impl BattleState {
         let mut oam_i = 0usize;
         for p in &self.party {
             let st = p.stats.status;
-            // Vanish / Invisible hides alive sprites
-            if p.alive && (st & STATUS_INVISIBLE) != 0 {
+            // Vanish / Invisible or Jump airborne hides alive sprites
+            if p.alive && ((st & STATUS_INVISIBLE) != 0 || p.airborne_frames > 0) {
                 continue;
             }
             let (dx, mut dy) = match p.pose {
@@ -2521,5 +2919,11 @@ fn monster_to_unit(
         is_magitek: false,
         pose: BattlePose::Idle,
         pose_timer: 0,
+        airborne_frames: 0,
+        airborne_target: 0,
+        rage_monster: None,
+        active_dance: None,
+        morph_gauge: 0,
+        controlled_by: None,
     }
 }

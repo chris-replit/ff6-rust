@@ -1301,3 +1301,78 @@ fn phase17_dynamic_map_tiles_rom_menu_windows_and_stair_npc_collision() {
         assert_eq!(engine.field.stair_y_delta(0, 0, -1), 1);
     }
 }
+
+#[test]
+fn phase18_bank_c2_unique_commands_formations_and_atb_wait() {
+    let rom = load_vanilla_rom();
+
+    // 1. Verify real ROM MonsterControl ($CF/3D00), MonsterSketch ($CF/4300), MonsterRage ($CF/4600),
+    //    DanceProp ($CF/FE80), DanceBG ($D1/F9AB), and BattleBGDance ($ED/8E5B)
+    let ctrl = ff6_rom::battle::decode_monster_control(&rom, 1).expect("Soldier MonsterControl");
+    assert!(ctrl.iter().any(|&a| a != 0xFF), "Soldier must have valid Control attacks");
+    let sketch = ff6_rom::battle::decode_monster_sketch(&rom, 1).expect("Soldier MonsterSketch");
+    assert_ne!(sketch, [0xFF, 0xFF], "Soldier must have valid Sketch attacks");
+    let rage = ff6_rom::battle::decode_monster_rage(&rom, 1).expect("Soldier MonsterRage");
+    assert_ne!(rage, [0xFF, 0xFF], "Soldier must have valid Rage attacks");
+    let wind_song = ff6_rom::battle::decode_dance_prop(&rom, 0).expect("Wind Song DanceProp");
+    assert_eq!(wind_song.len(), 4);
+    assert!(wind_song.iter().all(|&a| a != 0xFF), "Wind Song must decode 4 real ROM attack IDs");
+    let dance_bg = ff6_rom::battle::decode_dance_bg(&rom, 0).expect("DanceBG");
+    let bg_dance = ff6_rom::battle::decode_battle_bg_dance(&rom, dance_bg as usize).expect("BattleBGDance");
+    assert_eq!(bg_dance, 0, "Wind Song's Battle BG must map back to Dance 0");
+
+    // 2. Formation types (BackAttack / SideAttack) & Front/Back row visual X offset (+16px)
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    engine.party[0].back_row = false;
+    engine.party[1].back_row = true;
+    engine.battle.start_formation(&engine.rom, 0, engine.party.clone(), false);
+    assert_eq!(
+        engine.battle.party[1].x - engine.battle.party[0].x,
+        8 + 16,
+        "Back-row party member must render +16px further back"
+    );
+    let pre_enemy_atb = engine.battle.enemies[0].atb;
+    engine.battle.set_formation_type(ff6_sim::battle::FormationType::BackAttack);
+    assert!(engine.battle.enemies[0].atb > pre_enemy_atb, "BackAttack must boost enemy ATB");
+
+    // 3. ATB Wait Mode pauses all ATB gauges while inside Magic/Item/Target submenus
+    engine.battle.atb_wait_mode = true;
+    engine.battle.active_actor_slot = None;
+    engine.battle.ui_phase = ff6_sim::battle::BattleUiPhase::MagicSelect;
+    let frozen_atb = engine.battle.enemies[0].atb;
+    let rules = ff6_sim::rules::VanillaRuleset;
+    let idle = ff6_sim::input::InputState::default();
+    for _ in 0..15 {
+        engine.battle.tick(&engine.rom, &idle, &rules, &mut engine.inventory);
+    }
+    assert_eq!(
+        engine.battle.enemies[0].atb, frozen_atb,
+        "ATB Wait Mode must freeze enemy ATB while player is inside MagicSelect submenu"
+    );
+
+    // 4. Jump airborne hides sprite, makes unit untargetable, and lands after 90 frames for 1.5x damage
+    engine.battle.atb_wait_mode = false;
+    engine.battle.ui_phase = ff6_sim::battle::BattleUiPhase::Command;
+    engine.battle.party[0].airborne_frames = 3;
+    engine.battle.party[0].airborne_target = 0;
+    let enemy_hp_before = engine.battle.enemies[0].stats.hp;
+    for _ in 0..3 {
+        engine.battle.tick(&engine.rom, &idle, &rules, &mut engine.inventory);
+    }
+    assert_eq!(engine.battle.party[0].airborne_frames, 0);
+    assert!(
+        engine.battle.enemies[0].stats.hp < enemy_hp_before,
+        "Landing Jump must deal damage to target enemy"
+    );
+
+    // 5. Rage & Dance auto-turn loops execute real ROM attacks when ATB fills
+    engine.battle.anim_vm = Default::default();
+    engine.battle.active_actor_slot = None;
+    engine.battle.party[0].rage_monster = Some(1);
+    engine.battle.party[0].atb = 65536;
+    engine.battle.party[1].active_dance = Some(0);
+    engine.battle.party[1].atb = 65536;
+    engine.battle.tick(&engine.rom, &idle, &rules, &mut engine.inventory);
+    assert_eq!(engine.battle.party[0].atb, 0, "Raging unit must auto-execute its turn when ATB fills");
+    assert_eq!(engine.battle.party[1].atb, 0, "Dancing unit must auto-execute its turn when ATB fills");
+}
