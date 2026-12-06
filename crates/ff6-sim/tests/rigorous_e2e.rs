@@ -651,8 +651,8 @@ fn phase8_relics_equipment_stats_and_animated_spell_vfx() {
     engine.battle.execute_attack_targeted(&engine.rom, true, 0, false, 0, 0x00, &ff6_sim::rules::VanillaRuleset);
     assert!(engine.battle.anim_vm.active, "Casting Fire must activate BattleAnimVm");
     engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
-    let vfx_oam_count = engine.ppu.oam.iter().filter(|o| (0xF0..=0xF3).contains(&o.tile)).count();
-    assert_eq!(vfx_oam_count, 4, "Active BattleAnimVm must render 4 animated OAM spell VFX sprites");
+    let vfx_oam_count = engine.ppu.oam.iter().filter(|o| (0xE0..=0xEF).contains(&o.tile)).count();
+    assert_eq!(vfx_oam_count, 4, "Active BattleAnimVm must render 4 real ROM OAM spell VFX sprites");
 
     // 3. Sprint Shoes (2x field walk speed) & Moogle Charm (suppresses random encounters)
     engine.menu.loadouts[0].relic1 = Some(0xE6); // Sprint Shoes
@@ -809,4 +809,30 @@ fn phase10_rom_blitz_input_swdtech_charge_and_battle_poses() {
     inp.update(Joypad::default());
     engine.battle.tick(&engine.rom, &inp, &ff6_sim::rules::VanillaRuleset, &mut engine.inventory);
     assert_eq!(engine.battle.party[0].pose, ff6_sim::battle::BattlePose::LowHpKneel);
+}
+
+#[test]
+fn phase11_real_rom_spell_vfx_gfx_and_palettes() {
+    let rom = load_vanilla_rom();
+
+    // 1. Decode real ROM spell VFX graphics & palettes for Fire (0), Ice (1), Bolt (2), Cure (45), Ifrit (0x37)
+    let fire = ff6_rom::battle::decode_attack_vfx_asset(&rom, 0).unwrap();
+    let ice = ff6_rom::battle::decode_attack_vfx_asset(&rom, 1).unwrap();
+    let cure = ff6_rom::battle::decode_attack_vfx_asset(&rom, 45).unwrap();
+    let ifrit = ff6_rom::battle::decode_attack_vfx_asset(&rom, 0x37).unwrap();
+
+    assert_eq!(fire.tiles_4bpp.len(), 16);
+    assert_eq!(cure.tiles_4bpp.len(), 16);
+    assert!(fire.tiles_4bpp.iter().flatten().any(|&b| b != 0), "Fire ROM VFX tiles must be non-empty");
+    assert!(cure.tiles_4bpp.iter().flatten().any(|&b| b != 0), "Cure ROM VFX tiles must be non-empty");
+    assert!(ifrit.tiles_4bpp.iter().flatten().any(|&b| b != 0), "Ifrit ROM VFX tiles must be non-empty");
+    assert_ne!(fire.palette, ice.palette, "Fire and Ice must decode distinct AttackPal BGR555 palettes");
+    assert_ne!(fire.tiles_4bpp, cure.tiles_4bpp, "Fire and Cure must decode distinct ROM tile graphics");
+
+    // 2. Verify BattleState::render uploads real ROM AttackPal into OBJ palette 7 (CGRAM 240..248)
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    engine.battle.start_formation(&engine.rom, 0x0024, engine.party.clone(), false);
+    engine.battle.execute_attack_targeted(&engine.rom, true, 0, false, 0, 0x00, &ff6_sim::rules::VanillaRuleset);
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    assert_eq!(&engine.ppu.cgram[240..248], &fire.palette[..], "OBJ palette 7 must hold Fire's real ROM AttackPal");
 }

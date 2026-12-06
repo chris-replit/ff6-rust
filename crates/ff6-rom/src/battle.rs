@@ -812,6 +812,10 @@ pub const BATTLE_GROUPS_ADDR: u32 = 0xCF_4800;
 pub const BLITZ_CODE_ADDR: u32 = 0xC4_7A40;
 pub const BUSHIDO_LEVEL_TBL_ADDR: u32 = 0xE6_F490;
 pub const BLITZ_LEVEL_TBL_ADDR: u32 = 0xE6_F498;
+pub const ATTACK_PAL_ADDR: u32 = 0xD2_6000;
+pub const ATTACK_GFX_3BPP_ADDR: u32 = 0xD3_0000;
+pub const ATTACK_GFX_PROP_ADDR: u32 = 0xD4_D000;
+pub const ATTACK_GFX_2BPP_ADDR: u32 = 0xD8_7000;
 pub const MONSTER_GFX_PROP_ADDR: u32 = 0xD2_7000;
 pub const MONSTER_PAL_ADDR: u32 = 0xD2_7820;
 pub const MONSTER_STENCIL_SMALL_ADDR: u32 = 0xD2_A824;
@@ -891,6 +895,85 @@ pub fn decode_world_encounter_formations(
         u16::from_le_bytes([b[4], b[5]]),
         u16::from_le_bytes([b[6], b[7]]),
     ])
+}
+
+/// Decoded real ROM spell/attack animation graphics (`AttackGfx2bpp` `$D8/7000` or `AttackGfx3bpp` `$D3/0000`)
+/// and 8-color BGR555 palette (`AttackPal` `$D2/6000`) referenced via `AttackAnimProp` & `AttackGfxProp` (`$D4/D000`).
+#[derive(Debug, Clone)]
+pub struct AttackGfxAsset {
+    pub attack_id: u8,
+    pub gfx_id: u8,
+    pub pal_id: u8,
+    pub is_2bpp: bool,
+    pub num_frames: u8,
+    pub frame_w: u8,
+    pub frame_h: u8,
+    pub palette: [u16; 8],
+    pub tiles_4bpp: Vec<[u8; 32]>,
+}
+
+/// Decode real ROM spell/attack animation tiles (converted losslessly to 4bpp OBJ format) and `AttackPal` BGR555 palette.
+pub fn decode_attack_vfx_asset(rom: &Rom, attack_id: usize) -> Result<AttackGfxAsset> {
+    let anim = AttackAnimProp::decode(rom, attack_id)?;
+    let gfx_id = if anim.gfx2 != 0 && anim.gfx2 != 0xFF {
+        anim.gfx2
+    } else {
+        anim.gfx1
+    };
+    let pal_id = if anim.pal2 != 0 && anim.pal2 != 0xFF {
+        anim.pal2
+    } else {
+        anim.pal1
+    };
+    let gp = rom.hirom_slice(ATTACK_GFX_PROP_ADDR + (gfx_id as u32) * 6, 6)?;
+    let is_2bpp = (gp[0] & 0x80) != 0;
+    let num_frames = (gp[0] & 0x3F).max(1);
+    let tile_off = (((gp[0] & 0x40) as u32) << 2) | (gp[1] as u32);
+    let frame_w = gp[4].max(1);
+    let frame_h = gp[5].max(1);
+
+    let pal_raw = rom.hirom_slice(ATTACK_PAL_ADDR + (pal_id as u32) * 16, 16)?;
+    let mut palette = [0u16; 8];
+    for c in 0..8 {
+        palette[c] = u16::from_le_bytes([pal_raw[c * 2], pal_raw[c * 2 + 1]]);
+    }
+    palette[0] = 0; // Color 0 is transparent on SNES OBJ
+
+    let mut tiles_4bpp = Vec::with_capacity(16);
+    if is_2bpp {
+        let base = ATTACK_GFX_2BPP_ADDR + tile_off * 256;
+        let raw = rom.hirom_slice(base, 16 * 16)?;
+        for t in 0..16 {
+            let mut tile = [0u8; 32];
+            tile[..16].copy_from_slice(&raw[t * 16..(t + 1) * 16]);
+            tiles_4bpp.push(tile);
+        }
+    } else {
+        let base = ATTACK_GFX_3BPP_ADDR + tile_off * 384;
+        let raw = rom.hirom_slice(base, 16 * 24)?;
+        for t in 0..16 {
+            let src = &raw[t * 24..(t + 1) * 24];
+            let mut tile = [0u8; 32];
+            tile[..16].copy_from_slice(&src[..16]); // bitplanes 0 & 1
+            for row in 0..8 {
+                tile[16 + row * 2] = src[16 + row]; // bitplane 2
+                tile[16 + row * 2 + 1] = 0;         // bitplane 3 = 0
+            }
+            tiles_4bpp.push(tile);
+        }
+    }
+
+    Ok(AttackGfxAsset {
+        attack_id: attack_id as u8,
+        gfx_id,
+        pal_id,
+        is_2bpp,
+        num_frames,
+        frame_w,
+        frame_h,
+        palette,
+        tiles_4bpp,
+    })
 }
 
 /// Decode all 8 authentic FF6 Blitz input sequences from `BlitzCode` (`$C4/7A40`, 12 bytes per entry).

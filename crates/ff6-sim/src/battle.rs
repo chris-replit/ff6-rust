@@ -6,11 +6,12 @@
 use ff6_ppu::{OamEntry, SPpu, LAYER_BG1, LAYER_BG2, LAYER_BG3, LAYER_OBJ};
 use ff6_rom::{
     battle::{
-        decode_attack_anim_script, decode_battle_cmd_name, decode_battle_event_script,
-        decode_blitz_codes, decode_bushido_levels, decode_esper_name, decode_item_name,
-        decode_magic_name, decode_monster_ai, decode_monster_gfx, decode_monster_name,
-        read_battle_magic_points, read_natural_magic, AnimInstruction, AttackAnimProp, AttackProp,
-        BattleFormation, ItemProp, MonsterAiOp, MonsterItems, MonsterProp,
+        decode_attack_anim_script, decode_attack_vfx_asset, decode_battle_cmd_name,
+        decode_battle_event_script, decode_blitz_codes, decode_bushido_levels, decode_esper_name,
+        decode_item_name, decode_magic_name, decode_monster_ai, decode_monster_gfx,
+        decode_monster_name, read_battle_magic_points, read_natural_magic, AnimInstruction,
+        AttackAnimProp, AttackProp, BattleFormation, ItemProp, MonsterAiOp, MonsterItems,
+        MonsterProp,
     },
     codec::gfx::read_vehicle_gfx,
     field::{decode_map_sprite_palettes, read_map_sprite_gfx, BattleBgAssets},
@@ -1967,53 +1968,38 @@ impl BattleState {
             }
         }
 
-        // Animated multi-sprite OAM spell VFX driven by BattleAnimVm (`AttackAnimScript` frame & offset)
+        // Real ROM multi-sprite OAM spell VFX (`AttackGfx2bpp`/`AttackGfx3bpp` + `AttackPal` via `AttackAnimProp`)
         if self.anim_vm.active && oam_i + 4 <= 128 {
-            let elem_c = match self.anim_vm.element {
-                e if (e & 0x01) != 0 => [0x0000, 0x001F, 0x025F, 0x7FFF], // Fire: red/orange/white
-                e if (e & 0x02) != 0 => [0x0000, 0x7E00, 0x7FA0, 0x7FFF], // Ice: blue/cyan/white
-                e if (e & 0x04) != 0 => [0x0000, 0x03FF, 0x03DF, 0x7FFF], // Bolt: yellow/gold/white
-                e if (e & 0x08) != 0 => [0x0000, 0x6018, 0x7C1F, 0x7FFF], // Poison/Dark: purple
-                _ => [0x0000, 0x03E0, 0x7FFF, 0x7FFF],                    // Neutral/Heal: bright white/green
-            };
-            let pal_base = 128 + 7 * 16;
-            ppu.cgram[pal_base] = elem_c[0];
-            ppu.cgram[pal_base + 1] = elem_c[1];
-            ppu.cgram[pal_base + 2] = elem_c[2];
-            ppu.cgram[pal_base + 3] = elem_c[3];
-            let vfx_tile_base = (VRAM_BATTLE_OBJ_CHR as usize) + 0xF0 * 16;
-            let patterns: [[u8; 8]; 4] = [
-                [0x18, 0x3C, 0x7E, 0xFF, 0xFF, 0x7E, 0x3C, 0x18],
-                [0x81, 0x42, 0x3C, 0x7E, 0x7E, 0x3C, 0x42, 0x81],
-                [0x18, 0x18, 0xFF, 0xFF, 0xFF, 0xFF, 0x18, 0x18],
-                [0x3C, 0x66, 0xC3, 0x99, 0x99, 0xC3, 0x66, 0x3C],
-            ];
-            for (f, pat) in patterns.iter().enumerate() {
-                let w = vfx_tile_base + f * 16;
-                for row in 0..8 {
-                    let b = pat[row];
-                    ppu.vram[w + row] = (b as u16) | (((b & 0x7E) as u16) << 8);
-                    ppu.vram[w + 8 + row] = 0;
+            if let Ok(vfx) = decode_attack_vfx_asset(rom, self.anim_vm.attack_id as usize) {
+                let pal_base = 128 + 7 * 16;
+                for c in 0..8 {
+                    ppu.cgram[pal_base + c] = vfx.palette[c];
                 }
-            }
-            let cx = self.anim_vm.target_x + self.anim_vm.offset_x;
-            let cy = self.anim_vm.target_y + self.anim_vm.offset_y;
-            let phase = (self.anim_vm.current_frame as usize + self.anim_vm.frames_left as usize) & 3;
-            let spread = 4 + ((self.anim_vm.frames_left as i16) & 7);
-            let offsets = [(-spread, -spread), (spread, -spread), (-spread, spread), (spread, spread)];
-            for (k, (dx, dy)) in offsets.into_iter().enumerate() {
-                ppu.oam[oam_i] = OamEntry {
-                    x: (cx + dx).clamp(0, 247),
-                    y: (cy + dy).clamp(0, 215),
-                    tile: 0xF0 + ((phase + k) & 3) as u16,
-                    palette: 7,
-                    priority: 3,
-                    hflip: (k & 1) != 0,
-                    vflip: (k & 2) != 0,
-                    large: false,
-                    visible: true,
-                };
-                oam_i += 1;
+                let tile_count = vfx.tiles_4bpp.len().min(16);
+                for (t, tile_bytes) in vfx.tiles_4bpp.iter().take(tile_count).enumerate() {
+                    let vram_word = VRAM_BATTLE_OBJ_CHR + (0xE0 + t as u16) * 16;
+                    ppu.upload_vram_bytes(vram_word, tile_bytes);
+                }
+                let cx = self.anim_vm.target_x + self.anim_vm.offset_x;
+                let cy = self.anim_vm.target_y + self.anim_vm.offset_y;
+                let phase = (self.anim_vm.current_frame as usize + self.anim_vm.frames_left as usize)
+                    % tile_count.max(1);
+                let spread = 4 + ((self.anim_vm.frames_left as i16) & 7);
+                let offsets = [(-spread, -spread), (spread, -spread), (-spread, spread), (spread, spread)];
+                for (k, (dx, dy)) in offsets.into_iter().enumerate() {
+                    ppu.oam[oam_i] = OamEntry {
+                        x: (cx + dx).clamp(0, 247),
+                        y: (cy + dy).clamp(0, 215),
+                        tile: 0xE0 + ((phase + k) % tile_count.max(1)) as u16,
+                        palette: 7,
+                        priority: 3,
+                        hflip: (k & 1) != 0,
+                        vflip: (k & 2) != 0,
+                        large: false,
+                        visible: true,
+                    };
+                    oam_i += 1;
+                }
             }
         }
 
