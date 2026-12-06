@@ -519,6 +519,9 @@ impl Ff6Engine {
                 self.tick_field();
                 match self.mode {
                     GameMode::Field => {
+                        self.field.event_cutscene_active =
+                            self.event_vm.active && !self.event_vm.user_controlled;
+                        self.field.party_in_magitek = self.event_vm.party_in_magitek;
                         self.field.render(
                             &self.rom,
                             &mut self.ppu,
@@ -734,8 +737,16 @@ impl Ff6Engine {
                 }
             }
             if self.input.just_pressed_a() && dlg.frames_shown >= 4 {
-                if dlg.revealed_chars < dlg.text.len() {
-                    dlg.revealed_chars = dlg.text.len();
+                let pages = crate::field::split_dialog_pages(&dlg.text);
+                let wrap_width = if dlg.bottom_window { 28 } else { 30 };
+                let cur_page = pages.get(dlg.page_idx).map(|s| s.as_str()).unwrap_or("");
+                let cur_len = crate::field::format_dialog_for_display(cur_page, wrap_width).chars().count();
+                if dlg.revealed_chars < cur_len {
+                    dlg.revealed_chars = cur_len;
+                } else if dlg.page_idx + 1 < pages.len() {
+                    dlg.page_idx += 1;
+                    dlg.revealed_chars = 0;
+                    cursor_sfx = true;
                 } else {
                     let chosen = dlg.choice_cursor;
                     self.field.dialog = None;
@@ -768,8 +779,10 @@ impl Ff6Engine {
             self.field.center_camera_on(cam.x, cam.y);
         } else if self.event_vm.party_in_magitek {
             if let Some(p0) = self.event_vm.actors.first().filter(|a| a.is_busy()) {
-                self.field.party_x = p0.x;
-                self.field.party_y = p0.y;
+                if self.field.map_id != 18 {
+                    self.field.party_x = p0.x;
+                    self.field.party_y = p0.y;
+                }
                 self.field.center_camera_on(p0.x, p0.y);
             }
         } else if let Some(lead) = self.event_vm.actors.first() {
@@ -861,6 +874,11 @@ impl Ff6Engine {
                     self.enter_world_map();
                 } else {
                     self.field.load_map(&self.rom, &mut self.ppu, dest_map, dest_x, dest_y, dest_facing);
+                    // Clear stale cutscene actor positions from the previous map so the party leader renders cleanly
+                    for a in &mut self.event_vm.actors {
+                        a.visible = false;
+                        a.queue.clear();
+                    }
                 }
                 self.log(
                     "map_exit",
@@ -927,6 +945,7 @@ impl Ff6Engine {
                                 text: format!("Found {amt} GP!"),
                                 revealed_chars: 32,
                                 frames_shown: 0,
+                                page_idx: 0,
                                 wait_for_input: true,
                                 bottom_window: true,
                                 choice_cursor: 0,
@@ -943,6 +962,7 @@ impl Ff6Engine {
                                 text: format!("Received {item_name}!"),
                                 revealed_chars: 32,
                                 frames_shown: 0,
+                                page_idx: 0,
                                 wait_for_input: true,
                                 bottom_window: true,
                                 choice_cursor: 0,
@@ -967,6 +987,7 @@ impl Ff6Engine {
                                 text: "Empty!".to_string(),
                                 revealed_chars: 6,
                                 frames_shown: 0,
+                                page_idx: 0,
                                 wait_for_input: true,
                                 bottom_window: true,
                                 choice_cursor: 0,
@@ -1209,6 +1230,7 @@ impl Ff6Engine {
                     dialog_id,
                     text,
                     revealed_chars: 0,
+                    page_idx: 0,
                     wait_for_input,
                     bottom_window,
                     frames_shown: 0,

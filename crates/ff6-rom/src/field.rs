@@ -854,6 +854,7 @@ pub struct TreasureChest {
 pub struct MapNpc {
     pub event_addr: u32, // HiROM `$CA/0000 + offset`
     pub palette: u8,
+    pub switch_bit: u16, // 10-bit NPC visibility switch (`$1EE0..$1F5F`, initialized from `$C0/E0A0`)
     pub x: u8,
     pub y: u8,
     pub facing: u8,
@@ -950,9 +951,11 @@ pub fn decode_map_npcs(rom: &Rom, map_id: u16) -> Result<Vec<MapNpc>> {
     let mut out = Vec::new();
     for c in slice.chunks_exact(9) {
         let ev_off = (c[0] as u32) | ((c[1] as u32) << 8) | (((c[2] & 0x03) as u32) << 16);
+        let switch_bit = (((c[2] as u16) | ((c[3] as u16) << 8)) >> 6) & 0x03FF;
         out.push(MapNpc {
             event_addr: 0xCA_0000 + ev_off,
             palette: (c[2] >> 2) & 0x07,
+            switch_bit,
             x: c[4] & 0x7F,
             y: c[5] & 0x3F,
             facing: (c[5] >> 6) & 0x03,

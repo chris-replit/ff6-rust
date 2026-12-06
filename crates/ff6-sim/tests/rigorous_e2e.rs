@@ -701,6 +701,7 @@ fn phase9_town_services_dialog_choices_equip_opcodes_and_chocobo() {
         dialog_id: 1,
         text: "Stay at the Inn?\nYes\nNo".to_string(),
         revealed_chars: 24,
+        page_idx: 0,
         wait_for_input: true,
         bottom_window: true,
         frames_shown: 10,

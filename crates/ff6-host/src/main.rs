@@ -203,6 +203,94 @@ fn setup_engine(cli: &Cli, overlay: &mut DevOverlayState) -> Result<Ff6Engine, S
                 engine.battle.start_formation(&engine.rom, 0, engine.party.clone(), true);
                 engine.mode = GameMode::Battle;
             }
+            "playthrough-capture" => {
+                // Real cold New Game ($CA/0003) visual storyboard capture into /tmp/ff6_story/
+                let out_dir = std::path::Path::new("/tmp/ff6_story");
+                let _ = std::fs::remove_dir_all(out_dir);
+                let _ = std::fs::create_dir_all(out_dir);
+                let mut shot_idx = 0usize;
+                let mut last_map = u16::MAX;
+                let mut map_captured = false;
+                let mut last_dlg_id = u16::MAX;
+                let mut captured_interactive = false;
+                engine.start_new_game();
+                for f in 0..7200u32 {
+                    let mut pad = ff6_sim::Joypad::default();
+                    if engine.field.dialog.is_some() && f % 60 == 59 {
+                        pad.a = true;
+                    }
+                    engine.tick(pad);
+                    if engine.field.map_id != last_map {
+                        last_map = engine.field.map_id;
+                        map_captured = false;
+                    }
+                    if !map_captured && engine.field.fade_level >= 15 && f > 60 {
+                        map_captured = true;
+                        shot_idx += 1;
+                        let vis_actors = engine.event_vm.actors.iter().filter(|a| a.visible && a.id < 0x30).count();
+                        let name = format!("{shot_idx:02}_map{:02X}_f{f}.png", engine.field.map_id);
+                        let _ = write_png(&out_dir.join(&name), &engine.framebuffer);
+                        println!(
+                            "shot {name}: mode={:?} actors={vis_actors} npcs={} magitek={} dlg={}",
+                            engine.mode,
+                            engine.field.npcs.len(),
+                            engine.event_vm.party_in_magitek,
+                            engine.field.dialog.is_some()
+                        );
+                    }
+                    if let Some(d) = &engine.field.dialog {
+                        if d.bottom_window && d.dialog_id != last_dlg_id && d.revealed_chars >= 20 {
+                            last_dlg_id = d.dialog_id;
+                            shot_idx += 1;
+                            let name = format!("{shot_idx:02}_dlg{:03X}_map{:02X}.png", d.dialog_id, engine.field.map_id);
+                            let _ = write_png(&out_dir.join(&name), &engine.framebuffer);
+                            println!("shot {name}: text={:?}", &d.text[..d.text.len().min(60)]);
+                        }
+                    }
+                    if !captured_interactive && f > 1200 && (!engine.event_vm.active || engine.event_vm.user_controlled) {
+                        captured_interactive = true;
+                        let _ = captured_interactive;
+                        shot_idx += 1;
+                        let name = format!("{shot_idx:02}_interactive_map{:02X}.png", engine.field.map_id);
+                        let _ = write_png(&out_dir.join(&name), &engine.framebuffer);
+                        break;
+                    }
+                }
+                // Capture Battle Command Open + Battle Target Select (Formation 0 = 2x Guard, Magitek opening)
+                engine.event_vm.active = false;
+                engine.battle.start_formation(&engine.rom, 0, engine.party.clone(), true);
+                engine.battle.upload_battle_bg(&engine.rom, &mut engine.ppu, 0x05);
+                engine.mode = GameMode::Battle;
+                for _ in 0..140 {
+                    engine.tick(ff6_sim::Joypad::default());
+                    if engine.battle.active_actor_slot.is_some() {
+                        break;
+                    }
+                }
+                let _ = write_png(&out_dir.join("08_battle_cmd.png"), &engine.framebuffer);
+                // Press A to open TargetSelect on Guard
+                engine.tick(ff6_sim::Joypad { a: true, ..Default::default() });
+                engine.tick(ff6_sim::Joypad::default());
+                let _ = write_png(&out_dir.join("09_battle_target.png"), &engine.framebuffer);
+
+                // Capture Main Menu, Skills OOM, Status Menu
+                engine.mode = GameMode::Menu;
+                engine.menu.active = true;
+                engine.menu.screen = ff6_sim::menu::MenuScreen::Main;
+                engine.tick(ff6_sim::Joypad::default());
+                let _ = write_png(&out_dir.join("10_menu_main.png"), &engine.framebuffer);
+
+                engine.menu.screen = ff6_sim::menu::MenuScreen::Skills;
+                engine.menu.status_message = "Not enough MP".to_string();
+                engine.tick(ff6_sim::Joypad::default());
+                let _ = write_png(&out_dir.join("11_menu_skills_oom.png"), &engine.framebuffer);
+
+                engine.menu.status_message.clear();
+                engine.menu.screen = ff6_sim::menu::MenuScreen::Status;
+                engine.tick(ff6_sim::Joypad::default());
+                let _ = write_png(&out_dir.join("12_menu_status.png"), &engine.framebuffer);
+                return Ok(engine);
+            }
             "menu-main" | "menu-items" | "menu-skills" | "menu-equip" | "menu-status" => {
                 engine.event_vm.active = false;
                 engine.mode = GameMode::Menu;

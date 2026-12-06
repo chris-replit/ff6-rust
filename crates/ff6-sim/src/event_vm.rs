@@ -657,10 +657,7 @@ impl EventVm {
                 let obj_idx = (op as usize).min(self.actors.len() - 1);
                 self.actors[obj_idx].queue = q;
                 self.actors[obj_idx].queue_idx = 0;
-                // Objects >= 0x30 (0x30 = camera, 0x31..0x33 = party placeholders) must never be shown as sprites
-                if obj_idx < 0x30 {
-                    self.actors[obj_idx].visible = true;
-                }
+                // Per Bank $C0, queuing movement does NOT force visibility — only $41 (ShowObject) or queue $D0 does.
                 if wait {
                     self.waiting_for_object = Some(op);
                     break;
@@ -728,11 +725,11 @@ impl EventVm {
                     self.pc += 5;
                     effects.push(VmEffect::SetParty(c));
                 }
-                // $3D: Create object
+                // $3D: Create object (per Bank $C0 EventCmd_3d: enables object INVISIBLE; $41 shows it)
                 0x3D => {
                     let obj = self.read_u8(rom, self.pc + 1) as usize;
                     if obj < self.actors.len() {
-                        self.actors[obj].visible = true;
+                        self.actors[obj].visible = false;
                     }
                     self.pc += 2;
                 }
@@ -780,16 +777,17 @@ impl EventVm {
                     }
                     self.pc += 3;
                 }
-                // $44: Set object vehicle (0=none, 1=Chocobo, 2=Magitek, 3=Raft)
+                // $44: Set object vehicle (Bank $C0 EventCmd_44: bits 5..6 = 0 none, 1 chocobo, 2 magitek, 3 raft; bit 7 = show rider)
                 0x44 => {
                     let obj = self.read_u8(rom, self.pc + 1) as usize;
                     let veh = self.read_u8(rom, self.pc + 2);
                     if obj < self.actors.len() {
                         self.actors[obj].vehicle = veh;
                     }
-                    if veh == 2 {
+                    let veh_kind = (veh >> 5) & 3;
+                    if veh_kind == 2 || veh == 2 {
                         self.party_in_magitek = true;
-                    } else if veh == 0 && obj == 0 {
+                    } else if veh_kind == 0 && veh == 0 && obj == 0 {
                         self.party_in_magitek = false;
                     }
                     self.pc += 3;

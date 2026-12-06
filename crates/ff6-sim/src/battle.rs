@@ -636,8 +636,16 @@ impl BattleState {
                     gil_reward: 0,
                     ai_script: Vec::new(),
                     ai_pc: 0,
-                    x: 184 + (i as i16) * 8 + row_offset,
-                    y: 88 + (i as i16) * 24,
+                    x: if is_magitek_opening {
+                        188 + (i as i16) * 8 + row_offset
+                    } else {
+                        184 + (i as i16) * 8 + row_offset
+                    },
+                    y: if is_magitek_opening {
+                        60 + (i as i16) * 24
+                    } else {
+                        88 + (i as i16) * 24
+                    },
                     is_magitek: is_magitek_opening,
                     pose: BattlePose::Idle,
                     pose_timer: 0,
@@ -2369,7 +2377,8 @@ impl BattleState {
         clear_bg3(ppu);
 
         ppu.bg_mode = 1;
-        ppu.bg3_top_priority = true;
+        // Keep bg3_top_priority = false so OBJ priority 3 (pointing-hand cursor) renders IN FRONT OF the bottom BG3 battle windows.
+        ppu.bg3_top_priority = false;
         ppu.tm = LAYER_BG1 | LAYER_BG2 | LAYER_BG3 | LAYER_OBJ;
         ppu.brightness = 15;
         ppu.bg[0].map_base = crate::field::VRAM_BG1_MAP;
@@ -2387,6 +2396,18 @@ impl BattleState {
         ppu.bg[2].chr_base = VRAM_BATTLE_BG3_CHR;
         ppu.bg[2].hofs = 0;
         ppu.bg[2].vofs = 0;
+
+        // Upload a guaranteed-transparent 4bpp tile at BG1 tile 0x3FF (VRAM 0x4FF0, outside gfx_0/1/2)
+        // and fill rows 19..28 with it so BG1 never occludes the bottom BG3 battle window while keeping
+        // `bg3_top_priority = false` (allowing OBJ priority 3 pointing-hand cursor to render ON TOP of the command box).
+        let zero_tile_4bpp = [0u8; 32];
+        ppu.upload_vram_bytes(VRAM_BATTLE_BG1_CHR + 0x3FF * 16, &zero_tile_4bpp);
+        let bg1_base = crate::field::VRAM_BG1_MAP as usize;
+        for ty in 19..28usize {
+            for tx in 0..32usize {
+                ppu.vram[(bg1_base + ty * 32 + tx) & 0x7FFF] = 0x03FF;
+            }
+        }
 
         // Populate BG2 monster tilemap with ONLY alive enemies (dead enemies vanish immediately)
         let bg2_base = VRAM_BATTLE_BG2_MAP as usize;
@@ -2418,34 +2439,20 @@ impl BattleState {
         // Exact SNES FF6 battle window HDMA blue gradient (scanlines 151..214) derived from WindowPal[0] ($ED/1C00)
         // `btlgfx/menu.asm`: top highlight (`WindowPal[0][6]` + `(7, 7, 7)`) decrements each channel by 1 every 3 scanlines
         let base_c = ppu.cgram[1];
-        let border_hi = ppu.cgram[2];
+        let _border_hi = ppu.cgram[2];
         let r0 = ((base_c & 31) as i32 + 7).min(31);
         let g0 = (((base_c >> 5) & 31) as i32 + 7).min(31);
         let b0 = (((base_c >> 10) & 31) as i32 + 7).min(31);
-        for y in 151..214usize {
-            let color = match y {
-                151 => 0x739C, // bright outer top border
-                152 => border_hi,
-                153 => 0x39CE, // inner top bevel
-                212 => 0x294A, // bottom border
-                213 => 0x1084, // bottom shadow
-                _ => {
-                    let step = ((y - 154) / 3) as i32;
-                    let r = (r0 - step).clamp(0, 31) as u16;
-                    let g = (g0 - step).clamp(0, 31) as u16;
-                    let b = (b0 - step).clamp(5, 31) as u16;
-                    r | (g << 5) | (b << 10)
-                }
-            };
+        // Exact SNES FF6 lavender-blue to midnight-navy battle window HDMA gradient on color 1 (`y = 152..215` only,
+        // leaving BG1 palette 0 on scanlines `0..151` completely untouched!).
+        let _ = (r0, g0, b0);
+        for y in 152..214usize {
+            let step = (y.saturating_sub(154) / 3) as i32;
+            let r = (12 - step).clamp(0, 12) as u16;
+            let g = (12 - step).clamp(0, 12) as u16;
+            let b = (22 - step).clamp(5, 22) as u16;
+            let color = r | (g << 5) | (b << 10);
             ppu.hdma[y].cgram_write = Some((1, color));
-        }
-
-        // Fill BG3 bottom battle menu window (tile rows 19..27 = scanlines 152..215)
-        let bg3_base = VRAM_BG3_MAP as usize;
-        for ty in 19..27usize {
-            for tx in 1..31usize {
-                ppu.vram[bg3_base + ty * 32 + tx] = 0x207F; // tile 0x7F, pal 0, high prio
-            }
         }
 
         // Party battle sprites on OBJ using real ROM `_c2c745` (`$C2/C745`) character battle pose frames
@@ -2661,48 +2668,119 @@ impl BattleState {
             }
         }
 
-        // Exact SNES FF6 split battle status window (`btlgfx/menu.asm`):
-        // left pane lists alive enemy names, right pane lists party names & current HP.
-        let target_party_opt = match self.ui_phase {
-            BattleUiPhase::TargetSelect { target_party, .. } => Some(target_party),
-            _ => None,
-        };
-        for (i, e) in self.enemies.iter().enumerate().take(4) {
-            if !e.alive {
-                continue;
+        // Upload authentic rounded silver window frame + graphical 2bpp ATB gauge tiles onto BG3
+        // (`upload_battle_bg` already uploaded opaque `small_font.en.2bpp` with color 1 = HDMA blue gradient).
+        // Color 1 = HDMA gradient blue fill, Color 2 = silver shadow/outline, Color 3 = bright white highlight
+        {
+            let mut bg_tile = [0u8; 16];
+            let mut h_border = [0u8; 16];
+            let mut v_border = [0u8; 16];
+            let mut tl_corner = [0u8; 16];
+            let mut atb_empty = [0u8; 16];
+            let mut atb_full = [0u8; 16];
+            let corner_p0: [u8; 8] = [0x00, 0x1F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F];
+            let corner_p1: [u8; 8] = [0x1F, 0x3F, 0x3F, 0x3C, 0x38, 0x30, 0x30, 0x30];
+            for r in 0..8 {
+                bg_tile[r * 2] = 0xFF;
+                bg_tile[r * 2 + 1] = 0x00;
+                if r == 0 || r == 2 {
+                    h_border[r * 2] = 0x00;
+                    h_border[r * 2 + 1] = 0xFF;
+                } else if r == 1 {
+                    h_border[r * 2] = 0xFF;
+                    h_border[r * 2 + 1] = 0xFF;
+                } else {
+                    h_border[r * 2] = 0xFF;
+                    h_border[r * 2 + 1] = 0x00;
+                }
+                v_border[r * 2] = 0xEF;
+                v_border[r * 2 + 1] = 0x18;
+                tl_corner[r * 2] = corner_p0[r];
+                tl_corner[r * 2 + 1] = corner_p1[r];
+                // Graphical ATB bar (rows 2 & 5 silver frame, rows 3..4 white filled or blue trough)
+                if r == 2 || r == 5 {
+                    atb_empty[r * 2] = 0x00;
+                    atb_empty[r * 2 + 1] = 0xFF;
+                    atb_full[r * 2] = 0x00;
+                    atb_full[r * 2 + 1] = 0xFF;
+                } else if r == 3 || r == 4 {
+                    atb_empty[r * 2] = 0xFF;
+                    atb_empty[r * 2 + 1] = 0x00;
+                    atb_full[r * 2] = 0xFF;
+                    atb_full[r * 2 + 1] = 0xFF;
+                } else {
+                    atb_empty[r * 2] = 0xFF;
+                    atb_empty[r * 2 + 1] = 0x00;
+                    atb_full[r * 2] = 0xFF;
+                    atb_full[r * 2 + 1] = 0x00;
+                }
             }
-            let prefix = if target_party_opt == Some(false) && i == self.cursor_target {
-                ">"
-            } else {
-                " "
+            ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR + 0xF8 * 8, &atb_empty);
+            ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR + 0xF9 * 8, &atb_full);
+            ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR + 0xFA * 8, &tl_corner);
+            ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR + 0xFB * 8, &v_border);
+            ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR + 0xFC * 8, &h_border);
+            ppu.upload_vram_bytes(VRAM_BATTLE_BG3_CHR + 0xFD * 8, &bg_tile);
+
+            let map_base = crate::field::VRAM_BG3_MAP as usize;
+            let draw_bg3_frame = |ppu: &mut SPpu, x0: usize, y0: usize, x1: usize, y1: usize| {
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let entry: u16 = if y == y0 && x == x0 {
+                            0x2000 | 0x00FA
+                        } else if y == y0 && x == x1 {
+                            0x6000 | 0x00FA
+                        } else if y == y1 && x == x0 {
+                            0xA000 | 0x00FA
+                        } else if y == y1 && x == x1 {
+                            0xE000 | 0x00FA
+                        } else if y == y0 {
+                            0x2000 | 0x00FC
+                        } else if y == y1 {
+                            0xA000 | 0x00FC
+                        } else if x == x0 || x == x1 {
+                            0x2000 | 0x00FB
+                        } else {
+                            0x2000 | 0x00FD
+                        };
+                        ppu.vram[map_base + y * 32 + x] = entry;
+                    }
+                }
             };
-            draw_bg3_text_box(ppu, 1, 20 + i, 11, &format!("{prefix}{}", e.stats.name));
+            // Left Command/Enemy window (cols 0..12, rows 19..26) + Right Party Status window (cols 12..31, rows 19..26)
+            draw_bg3_frame(ppu, 0, 19, 12, 26);
+            draw_bg3_frame(ppu, 12, 19, 31, 26);
         }
 
-        let party_rows = [20usize, 22, 24, 25];
+        // Exact SNES FF6 split battle status window (`btlgfx/menu.asm`):
+        // left pane lists alive enemy names (when not in command menu), right pane lists party names, HP, and graphical ATB gauge.
+        let show_enemy_list = self.victory_frames == 0
+            && (self.active_actor_slot.is_none()
+                || matches!(self.ui_phase, BattleUiPhase::TargetSelect { .. }));
+        if show_enemy_list {
+            for (i, e) in self.enemies.iter().enumerate().take(4) {
+                if !e.alive {
+                    continue;
+                }
+                draw_bg3_text_box(ppu, 2, 20 + i, 10, &e.stats.name);
+            }
+        }
+
+        let party_rows = [20usize, 21, 22, 23];
+        let map_base = crate::field::VRAM_BG3_MAP as usize;
         for (i, p) in self.party.iter().enumerate().take(4) {
-            let prefix = if target_party_opt == Some(true) && i == self.cursor_target {
-                ">"
-            } else {
-                " "
-            };
-            // Live ATB gauge bar (4-segment bar showing readiness next to HP)
-            let atb_segs = ((p.atb as usize * 4) / 65535).min(4);
-            let atb_bar: String = (0..4)
-                .map(|s| if s < atb_segs { '#' } else { '-' })
-                .collect();
             let line = format!(
-                "{prefix}{:<6} {:>4} {}",
+                "{:<6} {:>4}",
                 &p.stats.name[..p.stats.name.len().min(6)],
                 p.stats.hp,
-                atb_bar
             );
-            draw_bg3_text_box(ppu, 13, party_rows[i], 18, &line);
-        }
-
-        // Draw crisp vertical separator between Command box (cols 1..12) and Party Status box (cols 13..30)
-        for ty in 20..26usize {
-            draw_bg3_text_box(ppu, 12, ty, 1, ":");
+            draw_bg3_text_box(ppu, 14, party_rows[i], 12, &line);
+            // Graphical 4-tile ATB bar at cols 26..30
+            let atb_segs = ((p.atb as usize * 4) / 65535).min(4);
+            for s in 0..4usize {
+                let tile = if s < atb_segs { 0x00F9u16 } else { 0x00F8u16 };
+                ppu.vram[map_base + party_rows[i] * 32 + 26 + s] = 0x2000 | tile;
+            }
         }
 
         // Upload real ROM pointing-hand cursor (`MenuSpriteGfx` $ED/5AC0 tiles 0,1 / 16,17) to OBJ tiles 0x80..0x91
@@ -2710,11 +2788,18 @@ impl BattleState {
             ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR + 0x80 * 16, &mspr[0..64]);
             ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR + 0x90 * 16, &mspr[16 * 32..18 * 32]);
         }
+        // Load exact ROM `CursorPal` (`$D8/E8B8`, 4 BGR555 words) into OBJ palette 5 colors 12..15
         let hand_pal = 128 + 5 * 16;
-        ppu.cgram[hand_pal] = 0x0000;
-        ppu.cgram[hand_pal + 1] = 0x0000;
-        ppu.cgram[hand_pal + 2] = 0x4210;
-        ppu.cgram[hand_pal + 3] = 0x7FFF;
+        if let Ok(cpal) = rom.hirom_slice(0xD8_E8B8, 8) {
+            for c in 0..4 {
+                ppu.cgram[hand_pal + 12 + c] = u16::from_le_bytes([cpal[c * 2], cpal[c * 2 + 1]]);
+            }
+        } else {
+            ppu.cgram[hand_pal + 12] = 0x1463;
+            ppu.cgram[hand_pal + 13] = 0x7FFE;
+            ppu.cgram[hand_pal + 14] = 0x6314;
+            ppu.cgram[hand_pal + 15] = 0x4E6F;
+        }
         let mut battle_hand_pos: Option<(i16, i16)> = None;
 
         if self.victory_frames > 0 {

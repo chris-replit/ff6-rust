@@ -652,23 +652,28 @@ impl MenuState {
             ppu.cgram[3] = 0x7FFF;
         }
 
+        // Always upload real ROM `small_font.en.2bpp` into `VRAM_BG3_CHR` so menu text is crisp
+        // even right after transitioning from Battle (which reuses VRAM for monster/BG1 tiles).
+        if let Ok(font) = rom.hirom_slice(ff6_rom::codec::text::SMALL_FONT_EN_GFX_ADDR, 0x0800) {
+            ppu.upload_vram_bytes(crate::field::VRAM_BG3_CHR, font);
+        }
+
         // Upload real ROM `MenuSpriteGfx` (`$ED/5AC0`) to OBJ tile 0..31 for the pointing-hand cursor
         if let Ok(mspr) = rom.hirom_slice(0xED_5AC0, 0x0400) {
             ppu.upload_vram_bytes(0x2000, mspr);
         }
-        // Crisp white/silver/black glove palette on OBJ palette 7 (color 1 = black outline, 2 = shadow, 3 = white)
+        // Load exact ROM `CursorPal` (`GrayscalePal + $18` at `$D8/E8B8`, 4 BGR555 words)
+        // into OBJ palette 7 colors 12..15 (`cgram[$FC..$100]`), matching `LoadMiscMenuSpritePal` (`menu_gfx.asm:322`).
         let hand_pal_base = 128 + 7 * 16;
-        ppu.cgram[hand_pal_base] = 0x0000;
-        ppu.cgram[hand_pal_base + 1] = 0x0000;
-        ppu.cgram[hand_pal_base + 2] = 0x4210;
-        ppu.cgram[hand_pal_base + 3] = 0x7FFF;
-        for c in 4..16 {
-            ppu.cgram[hand_pal_base + c] = match c % 4 {
-                1 => 0x0000,
-                2 => 0x4210,
-                3 => 0x7FFF,
-                _ => 0x5AD6,
-            };
+        if let Ok(cpal) = rom.hirom_slice(0xD8_E8B8, 8) {
+            for c in 0..4 {
+                ppu.cgram[hand_pal_base + 12 + c] = u16::from_le_bytes([cpal[c * 2], cpal[c * 2 + 1]]);
+            }
+        } else {
+            ppu.cgram[hand_pal_base + 12] = 0x1463;
+            ppu.cgram[hand_pal_base + 13] = 0x7FFE;
+            ppu.cgram[hand_pal_base + 14] = 0x6314;
+            ppu.cgram[hand_pal_base + 15] = 0x4E6F;
         }
 
         // Draw exact Bank `$C3` (`reference/ff6disasm/src/menu/*.asm`) multi-window layouts on BG1
@@ -736,7 +741,7 @@ impl MenuState {
                     let row = 1 + i * 2;
                     draw_bg3_text_box(ppu, 24, row, 7, label);
                     if i == self.cursor {
-                        hand_pos = Some((22 * 8 + 2, (row as i16) * 8 - 4));
+                        hand_pos = Some((22 * 8 - 1, (row as i16) * 8 - 4));
                     }
                 }
                 // Place party text at col 8 (x=64), cleanly to the right of the 40x40 portraits (x=8..48)
@@ -758,10 +763,10 @@ impl MenuState {
                         &format!("MP {:>4}/{:>4}", m.mp, m.max_mp),
                     );
                 }
-                draw_bg3_text_box(ppu, 23, 17, 8, "Time");
-                draw_bg3_text_box(ppu, 23, 18, 8, " 0:00");
-                draw_bg3_text_box(ppu, 22, 21, 9, "GP");
-                draw_bg3_text_box(ppu, 22, 23, 9, &format!("{gil:>8}"));
+                draw_bg3_text_box(ppu, 23, 17, 4, "Time");
+                draw_bg3_text_box(ppu, 27, 18, 4, "0:00");
+                draw_bg3_text_box(ppu, 22, 21, 9, "Steps  0");
+                draw_bg3_text_box(ppu, 22, 23, 9, &format!("{gil:>6} GP"));
             }
 
             MenuScreen::Items => {
@@ -780,7 +785,7 @@ impl MenuState {
                             .unwrap_or_else(|_| format!("Item#{id:03}"));
                         draw_bg3_text_box(ppu, 4, row, 25, &format!("{name:<14} : {qty:>2}"));
                         if i == self.cursor {
-                            hand_pos = Some((16, (row as i16) * 8 - 4));
+                            hand_pos = Some((12, (row as i16) * 8 - 4));
                         }
                     }
                 }
@@ -804,8 +809,10 @@ impl MenuState {
                     let spells = read_natural_magic(rom)
                         .map(|(terra, _)| terra)
                         .unwrap_or_default();
-                    for (i, &(spell_id, req_lv)) in spells.iter().enumerate().take(7) {
-                        let row = 12 + i * 2;
+                    let start = (self.cursor / 6) * 6;
+                    for (row_i, &(spell_id, req_lv)) in spells.iter().skip(start).take(6).enumerate() {
+                        let i = start + row_i;
+                        let row = 12 + row_i * 2;
                         let mp = AttackProp::decode(rom, spell_id as usize)
                             .map(|a| a.mp_cost)
                             .unwrap_or(0);
@@ -813,12 +820,12 @@ impl MenuState {
                             .unwrap_or_else(|_| format!("Spell#{spell_id:02}"));
                         draw_bg3_text_box(ppu, 4, row, 26, &format!("{sname:<10} MP {:>2}  Lv{:>2}", mp, req_lv));
                         if i == self.cursor {
-                            hand_pos = Some((16, (row as i16) * 8 - 4));
+                            hand_pos = Some((12, (row as i16) * 8 - 4));
                         }
                     }
                 } else {
-                    let start = (self.cursor / 7) * 7;
-                    for (row_i, eid) in (start..(start + 7).min(ESPER_COUNT)).enumerate() {
+                    let start = (self.cursor / 6) * 6;
+                    for (row_i, eid) in (start..(start + 6).min(ESPER_COUNT)).enumerate() {
                         let row = 12 + row_i * 2;
                         let eq = if active_loadout.esper == Some(eid as u8) { "*" } else { " " };
                         let ename = ff6_rom::battle::decode_esper_name(rom, eid)
@@ -828,7 +835,7 @@ impl MenuState {
                             .unwrap_or(0);
                         draw_bg3_text_box(ppu, 4, row, 26, &format!("{eq}{ename:<10} Bonus:{bonus}"));
                         if eid == self.cursor {
-                            hand_pos = Some((16, (row as i16) * 8 - 4));
+                            hand_pos = Some((12, (row as i16) * 8 - 4));
                         }
                     }
                 }
@@ -908,6 +915,10 @@ impl MenuState {
                     draw_bg3_text_box(ppu, 2, 21, 15, &format!("Defense  {:>3}", m.defense));
                     draw_bg3_text_box(ppu, 2, 23, 15, &format!("Mag.Def  {:>3}", m.mag_def));
                     for (ci, &cmd_id) in m.battle_cmds.iter().take(4).enumerate() {
+                        // Gate Terra's Morph (0x03) until unlocked later in the story (matches vanilla Lv 3 opening)
+                        if cmd_id == 0x03 && m.level < 12 {
+                            continue;
+                        }
                         let cname = ff6_rom::battle::decode_battle_cmd_name(rom, cmd_id as usize)
                             .unwrap_or_else(|_| "Fight".to_string());
                         draw_bg3_text_box(ppu, 20, 12 + ci + (ci / 2), 9, &cname);

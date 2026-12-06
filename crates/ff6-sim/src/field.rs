@@ -43,6 +43,8 @@ pub struct DialogWindow {
     pub dialog_id: u16,
     pub text: String,
     pub revealed_chars: usize,
+    #[serde(default)]
+    pub page_idx: usize,
     pub wait_for_input: bool,
     pub bottom_window: bool,
     pub frames_shown: u32,
@@ -225,6 +227,8 @@ pub struct FieldState {
     pub party_y: f32,
     pub party_facing: u8,
     pub parallax_id: u8,
+    pub event_cutscene_active: bool,
+    pub party_in_magitek: bool,
     pub fade_level: u8,
     pub fade_accum: u8,
     pub fade_target: u8,
@@ -295,6 +299,8 @@ impl Default for FieldState {
             party_y: 112.0,
             party_facing: 2,
             parallax_id: 0,
+            event_cutscene_active: false,
+            party_in_magitek: false,
             fade_level: 15,
             fade_accum: 0xF0,
             fade_target: 15,
@@ -855,7 +861,8 @@ impl FieldState {
         ppu.bg_mode = 1;
         ppu.bg3_top_priority = true;
         ppu.obj_chr_base = VRAM_OBJ_CHR;
-        ppu.obj_small_size = 16;
+        // Real SNES field OAM uses 8x8 small sprites (for 16x24 characters/NPCs) and 16x16 large sprites (for 32x32 Magitek Armor).
+        ppu.obj_small_size = 8;
         ppu.obj_large_size = 16;
 
         ppu.bg[0].map_base = VRAM_BG1_MAP;
@@ -951,17 +958,23 @@ impl FieldState {
         // Populate OAM sprites using real ROM `MapSpriteGfx` (16x24) or `vehicle.4bpp` (32x32 Magitek Armor)
         let mut oam_idx = 0usize;
         let veh_gfx = read_vehicle_gfx(rom).ok();
+        let mut veh_uploaded = false;
         let mut actor_slot = 0u16;
         for actor in actors.iter().filter(|a| a.visible && a.id < 0x30).take(16) {
             let sx = (actor.x - self.camera_x).round() as i16;
             let sy = (actor.y - self.camera_y).round() as i16;
             if sx > -24 && sx < SCREEN_WIDTH as i16 + 24 && sy > -24 && sy < SCREEN_HEIGHT as i16 + 24 {
-                if (actor.sprite_id as usize) >= 24 {
+                let veh_kind = (actor.vehicle >> 5) & 3;
+                let in_magitek = veh_kind == 2 || actor.vehicle == 2 || (actor.sprite_id as usize) >= 24;
+                if in_magitek {
                     // 32x32 Magitek Armor from `vehicle.4bpp` (rows 4..7, tiles 128..255; 2x2 16x16 OAM sprites)
                     if oam_idx + 4 <= 128 {
                         if let Some(veh) = veh_gfx {
-                            let len = veh.len().min(0x2000);
-                            ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh[..len]);
+                            if !veh_uploaded {
+                                let len = veh.len().min(0x2000);
+                                ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh[..len]);
+                                veh_uploaded = true;
+                            }
                             let hflip = (actor.facing & 3) == 1;
                             let quads: [(u16, i16, i16); 4] = match actor.facing & 3 {
                                 0 => [(128, 0, 0), (130, 16, 0), (160, 0, 16), (162, 16, 16)],
@@ -1017,46 +1030,86 @@ impl FieldState {
                 }
             }
         }
-        // Only draw fallback party leader sprite during interactive exploration (not during event cutscenes)
-        let cutscene_active = actors.iter().any(|a| !a.queue.is_empty() || (a.id == 0x30 && (a.x != 0.0 || a.y != 0.0)));
-        if oam_idx == 0 && self.fade_level > 0 && !cutscene_active {
+        // Always draw the interactive party leader when the player has control (even after map transitions).
+        if !self.event_cutscene_active && self.fade_level > 0 && oam_idx == 0 {
             let sx = (self.party_x - self.camera_x).round() as i16;
             let sy = (self.party_y - self.camera_y).round() as i16;
-            let walk_step = ((self.party_x.abs() + self.party_y.abs()) as u32 / 6) as u8;
-            let (pose_id, hflip) = field_walk_pose_id(self.party_facing, walk_step);
-            if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, 0, pose_id) {
-                let tile_base = 0x100u16;
-                for (t, bytes) in pose_tiles.iter().enumerate() {
-                    ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
-                }
-                let bx = sx.clamp(0, 240);
-                let by = (sy - 8).clamp(0, 200);
-                let layout = if hflip {
-                    [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8), (7, 0, 16), (6, 8, 16)]
-                } else {
-                    [(2, 0, 0), (3, 8, 0), (4, 0, 8), (5, 8, 8), (6, 0, 16), (7, 8, 16)]
-                };
-                for (t, ox, oy) in layout {
-                    ppu.oam[oam_idx] = OamEntry {
-                        x: bx + ox,
-                        y: by + oy,
-                        tile: tile_base + t,
-                        palette: 0,
-                        priority: 2,
-                        hflip,
-                        vflip: false,
-                        large: false,
-                        visible: true,
+            if self.party_in_magitek {
+                if let Some(veh) = veh_gfx {
+                    if !veh_uploaded {
+                        let len = veh.len().min(0x2000);
+                        ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh[..len]);
+                        veh_uploaded = true;
+                    }
+                    let hflip = (self.party_facing & 3) == 1;
+                    let quads: [(u16, i16, i16); 4] = match self.party_facing & 3 {
+                        0 => [(128, 0, 0), (130, 16, 0), (160, 0, 16), (162, 16, 16)],
+                        2 => [(136, 0, 0), (138, 16, 0), (164, 0, 16), (166, 16, 16)],
+                        _ if hflip => [(170, 0, 0), (168, 16, 0), (174, 0, 16), (172, 16, 16)],
+                        _ => [(168, 0, 0), (170, 16, 0), (172, 0, 16), (174, 16, 16)],
                     };
-                    oam_idx += 1;
+                    for (tile, ox, oy) in quads {
+                        if oam_idx < 128 {
+                            ppu.oam[oam_idx] = OamEntry {
+                                x: (sx - 8 + ox).clamp(-16, 256),
+                                y: (sy - 16 + oy).clamp(-16, 224),
+                                tile,
+                                palette: 0,
+                                priority: 2,
+                                hflip,
+                                vflip: false,
+                                large: true,
+                                visible: true,
+                            };
+                            oam_idx += 1;
+                        }
+                    }
+                }
+            } else {
+                let walk_step = ((self.party_x.abs() + self.party_y.abs()) as u32 / 6) as u8;
+                let (pose_id, hflip) = field_walk_pose_id(self.party_facing, walk_step);
+                if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, 0, pose_id) {
+                    let tile_base = 0x100u16;
+                    for (t, bytes) in pose_tiles.iter().enumerate() {
+                        ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
+                    }
+                    let bx = sx.clamp(0, 240);
+                    let by = (sy - 8).clamp(0, 200);
+                    let layout = if hflip {
+                        [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8), (7, 0, 16), (6, 8, 16)]
+                    } else {
+                        [(2, 0, 0), (3, 8, 0), (4, 0, 8), (5, 8, 8), (6, 0, 16), (7, 8, 16)]
+                    };
+                    for (t, ox, oy) in layout {
+                        ppu.oam[oam_idx] = OamEntry {
+                            x: bx + ox,
+                            y: by + oy,
+                            tile: tile_base + t,
+                            palette: 0,
+                            priority: 2,
+                            hflip,
+                            vflip: false,
+                            large: false,
+                            visible: true,
+                        };
+                        oam_idx += 1;
+                    }
                 }
             }
         }
-        // Render real ROM map NPCs (`MapNpcPtrs`, $C4/1A10) as 16x24 directional sprites during interactive exploration
-        if self.fade_level >= 15 && !cutscene_active {
+        // Render real ROM map NPCs (`MapNpcPtrs`, $C4/1A10) filtered by real ROM `InitNPCSwitch` ($C0/E0A0)
+        if self.fade_level > 0 {
+            let _ = veh_uploaded;
+            let init_npc_switches = rom.hirom_slice(0xC0_E0A0, 128).ok();
             for (npc_i, npc) in self.npcs.iter().take(12).enumerate() {
                 if oam_idx + 6 > 128 || (npc.x == 0 && npc.y == 0) {
                     continue;
+                }
+                if let Some(sw) = init_npc_switches {
+                    let bit = npc.switch_bit as usize;
+                    if bit < 1024 && (sw[bit >> 3] & (1u8 << (bit & 7))) == 0 {
+                        continue;
+                    }
                 }
                 let sx = (npc.x as f32 * 16.0 - self.camera_x).round() as i16;
                 let sy = (npc.y as f32 * 16.0 - self.camera_y).round() as i16;
@@ -1112,10 +1165,12 @@ impl FieldState {
         if let Some(dlg) = &self.dialog {
             let row_start: usize = if dlg.bottom_window { 21 } else { 10 };
             let wrap_width = if dlg.bottom_window { 28 } else { 30 };
-            let formatted = format_dialog_for_display(&dlg.text, wrap_width);
+            let pages = split_dialog_pages(&dlg.text);
+            let page_raw = pages.get(dlg.page_idx).map(|s| s.as_str()).unwrap_or("");
+            let formatted = format_dialog_for_display(page_raw, wrap_width);
             let visible: String = formatted.chars().take(dlg.revealed_chars).collect();
             // Always ensure crisp white text (color 3) with black outline (color 1) for both captions and dialog
-            ppu.cgram[1] = 0x0421;
+            ppu.cgram[1] = 0x0000;
             ppu.cgram[3] = 0x7FFF;
             if dlg.bottom_window && self.fade_level > 0 {
                 ppu.cgram[2] = 0x4800; // FF6 royal blue window backdrop
@@ -1132,14 +1187,16 @@ impl FieldState {
                     }
                     ppu.upload_vram_bytes(VRAM_BG3_CHR + 0x80 * 8, &opaque_font);
                 }
-                // Upload solid blue fill (0xFD) and silver border tiles (0xFC = horiz, 0xFB = vert)
+                // Upload solid blue fill (0xFD), horiz (0xFC), vert (0xFB), and rounded TL corner (0xFA)
                 let mut bg_tile = [0u8; 16];
                 let mut h_border = [0u8; 16];
                 let mut v_border = [0u8; 16];
+                let mut tl_corner = [0u8; 16];
+                let corner_p0: [u8; 8] = [0x00, 0x00, 0x1F, 0x3F, 0x3F, 0x3C, 0x3C, 0x3C];
+                let corner_p1: [u8; 8] = [0x00, 0x00, 0x00, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F];
                 for r in 0..8 {
                     bg_tile[r * 2] = 0x00;
                     bg_tile[r * 2 + 1] = 0xFF;
-                    // Horizontal border: white top/bottom bar (color 3) with dark outline (color 1)
                     if r == 2 || r == 5 {
                         h_border[r * 2] = 0xFF;
                         h_border[r * 2 + 1] = 0x00;
@@ -1150,26 +1207,36 @@ impl FieldState {
                         h_border[r * 2] = 0x00;
                         h_border[r * 2 + 1] = 0xFF;
                     }
-                    // Vertical border: white vertical stripe (color 3) with dark outline (color 1)
                     v_border[r * 2] = 0x3C;
                     v_border[r * 2 + 1] = 0xDF;
+                    tl_corner[r * 2] = corner_p0[r];
+                    tl_corner[r * 2 + 1] = corner_p1[r];
                 }
                 ppu.upload_vram_bytes(VRAM_BG3_CHR + 0xFD * 8, &bg_tile);
                 ppu.upload_vram_bytes(VRAM_BG3_CHR + 0xFC * 8, &h_border);
                 ppu.upload_vram_bytes(VRAM_BG3_CHR + 0xFB * 8, &v_border);
+                ppu.upload_vram_bytes(VRAM_BG3_CHR + 0xFA * 8, &tl_corner);
                 let map_base = VRAM_BG3_MAP as usize;
                 let y_from = row_start.saturating_sub(1);
                 let y_to = (row_start + 5).min(26);
                 for y in y_from..=y_to {
                     for x in 1..31usize {
-                        let tile = if y == y_from || y == y_to {
-                            0x00FC
+                        let entry: u16 = if y == y_from && x == 1 {
+                            0x2000 | 0x00FA
+                        } else if y == y_from && x == 30 {
+                            0x6000 | 0x00FA
+                        } else if y == y_to && x == 1 {
+                            0xA000 | 0x00FA
+                        } else if y == y_to && x == 30 {
+                            0xE000 | 0x00FA
+                        } else if y == y_from || y == y_to {
+                            0x2000 | 0x00FC
                         } else if x == 1 || x == 30 {
-                            0x00FB
+                            0x2000 | 0x00FB
                         } else {
-                            0x00FD
+                            0x2000 | 0x00FD
                         };
-                        ppu.vram[map_base + y * 32 + x] = 0x2000 | tile;
+                        ppu.vram[map_base + y * 32 + x] = entry;
                     }
                 }
                 // Draw dialog text using the opaque-blue font bank (+0x80)
@@ -1396,6 +1463,20 @@ pub fn clear_bg3(ppu: &mut SPpu) {
 
 /// Strip FF6 dialog control tags (`{n}`, `{tab:N}`, `{wait:N}`, `{page}`, `{pause}`, `{terra}`, etc.)
 /// into clean display lines wrapped on word boundaries at `max_width` columns.
+/// Split a decoded FF6 dialog string on real `{page}` opcodes into individual pages.
+pub fn split_dialog_pages(raw: &str) -> Vec<String> {
+    let pages: Vec<String> = raw
+        .split("{page}")
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if pages.is_empty() {
+        vec![String::new()]
+    } else {
+        pages
+    }
+}
+
 pub fn format_dialog_for_display(raw: &str, max_width: usize) -> String {
     let mut cleaned = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -1433,6 +1514,7 @@ pub fn format_dialog_for_display(raw: &str, max_width: usize) -> String {
         }
     }
 
+    let cleaned = cleaned.trim_end_matches('"').replace("  ", " ");
     // Reflow soft single `{n}` line breaks (authored for FF6's proportional VWF width) into continuous
     // paragraphs before word-wrapping to `max_width`, while preserving speaker headers (`NAME:`) and blank lines.
     let mut paragraphs: Vec<String> = Vec::new();
