@@ -318,7 +318,11 @@ impl BattleAnimVm {
                 0x87 => self.offset_x += args.first().copied().unwrap_or(1) as i16,
                 // 0xC9: play animation SFX
                 0xC9 => {
-                    let sfx = args.first().copied().filter(|&s| s != 0).unwrap_or(self.sfx1);
+                    let sfx = args
+                        .first()
+                        .copied()
+                        .filter(|&s| s != 0)
+                        .unwrap_or(if self.sfx1 != 0 { self.sfx1 } else { self.sfx2 });
                     self.sfx_played.push(sfx);
                     sfx_out = Some(sfx);
                 }
@@ -505,6 +509,9 @@ pub struct BattleState {
     pub window_color: u8,
     #[serde(default)]
     pub battle_bg_id: u8,
+    /// Victory fanfare / results screen countdown (0 = battle ongoing, >0 = showing Victory results).
+    #[serde(default)]
+    pub victory_frames: u16,
     /// Strago's learned Blue Magic Lores (`0x8B..=0xA2`), auto-learned when cast by enemies.
     #[serde(default)]
     pub learned_lores: Vec<u8>,
@@ -554,6 +561,7 @@ impl Default for BattleState {
             saved_cmd_cursor: [0; 4],
             window_color: 0,
             battle_bg_id: 0,
+            victory_frames: 0,
             learned_lores: vec![0x8B, 0x8C, 0x8D], // Aqua Rake, Aero, CleanSweep / starting Lores
             last_party_action: None,
             enemy_bg2_tiles: Vec::new(),
@@ -574,6 +582,7 @@ impl BattleState {
     ) {
         self.active = true;
         self.formation_id = formation_id;
+        self.victory_frames = 0;
         self.outcome = BattleOutcome::Ongoing;
         self.active_actor_slot = None;
         self.ui_phase = BattleUiPhase::Command;
@@ -800,9 +809,23 @@ impl BattleState {
         }
 
         if self.enemies.iter().all(|e| !e.alive) {
-            self.ap_earned = read_battle_magic_points(rom, self.formation_id).unwrap_or(1);
-            self.outcome = BattleOutcome::Victory;
-            self.active = false;
+            if self.victory_frames == 0 {
+                self.ap_earned = read_battle_magic_points(rom, self.formation_id).unwrap_or(1);
+                self.outcome = BattleOutcome::Victory;
+                for p in &mut self.party {
+                    if p.alive {
+                        p.pose = BattlePose::Victory;
+                        p.pose_timer = 180;
+                    }
+                }
+            }
+            self.victory_frames = self.victory_frames.saturating_add(1);
+            // Dismiss Victory screen on A/Start after 30 frames, or auto-complete after 160 frames
+            if (self.victory_frames >= 30 && (input.just_pressed_a() || input.just_pressed_start()))
+                || self.victory_frames >= 160
+            {
+                self.active = false;
+            }
             return None;
         }
         if self.party.iter().all(|p| !p.alive) {
@@ -830,14 +853,17 @@ impl BattleState {
                         self.cursor_cmd = (self.cursor_cmd + 3) % 4;
                         self.last_sfx = Some(0x20);
                     } else if input.just_pressed_a() {
-                        self.last_sfx = Some(0x20);
+                        self.last_sfx = Some(0x21);
                         self.saved_cmd_cursor[slot.min(3)] = self.cursor_cmd;
                         if self.party[slot].is_magitek {
+                            // Verified ROM AttackProp ($C4/6AC0) Magitek IDs & real AttackAnimProp SFX:
+                            // 0x83 = Fire Beam (Fire, SFX 0x9C), 0x85 = Ice Beam (Ice, SFX 0xA6),
+                            // 0x84 = Bolt Beam (Bolt, SFX 0xA2), 0x87 = Heal Force (Ally, SFX 0xD0)
                             let (atk_id, heal) = match self.cursor_cmd {
-                                0 => (0x88u8, false), // Fire Beam
-                                1 => (0x89u8, false), // Ice Beam
-                                2 => (0x8Au8, false), // Bolt Beam
-                                _ => (0x8Bu8, true),  // Heal Force (targets party by default!)
+                                0 => (0x83u8, false), // Fire Beam
+                                1 => (0x85u8, false), // Ice Beam
+                                2 => (0x84u8, false), // Bolt Beam
+                                _ => (0x87u8, true),  // Heal Force (targets party by default!)
                             };
                             self.cursor_target = if heal {
                                 slot
@@ -2312,11 +2338,9 @@ impl BattleState {
         let any_magitek = self.party.iter().any(|p| p.is_magitek);
         if any_magitek {
             if let Ok(veh) = read_vehicle_gfx(rom) {
-                // Upload 32x32 (16 consecutive 4bpp tiles) Magitek Armor facing-left frame (`MAGITEK_LEFT_STAND_TILE = 168`)
-                let base_off = ff6_rom::codec::gfx::MAGITEK_LEFT_STAND_TILE * 32;
-                if base_off + 16 * 32 <= veh.len() {
-                    ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR, &veh[base_off..base_off + 16 * 32]);
-                }
+                // `vehicle.4bpp` is in SNES 16-tile OAM row stride; upload full 256-tile bank
+                let len = veh.len().min(0x2000);
+                ppu.upload_vram_bytes(VRAM_BATTLE_OBJ_CHR, &veh[..len]);
             }
         } else {
             // Upload each party member's real ROM MapSpriteGfx (16 tiles = 512 bytes per slot)
@@ -2446,25 +2470,23 @@ impl BattleState {
                 dy -= 6 + if (self.battle_frames & 16) != 0 { 1 } else { 0 };
             }
             if p.is_magitek {
-                // Draw full 32x32 (4x4 8x8 tile) Magitek Armor facing left toward enemies
-                if oam_i + 16 <= 128 {
+                // Draw 32x32 Magitek Armor facing left as 2x2 16x16 OAM sprites (verified tiles 64, 66 / 96, 98 in 16-tile stride)
+                if oam_i + 4 <= 128 {
                     let bx = (p.x + dx - 8).clamp(0, 224);
                     let by = (p.y + dy - 8).clamp(0, 192);
-                    for ty in 0..4usize {
-                        for tx in 0..4usize {
-                            ppu.oam[oam_i] = OamEntry {
-                                x: bx + (tx as i16) * 8,
-                                y: by + (ty as i16) * 8,
-                                tile: (ty * 4 + tx) as u16,
-                                palette: (p.slot as u8) & 7,
-                                priority: 2,
-                                hflip: false,
-                                vflip: false,
-                                large: false,
-                                visible: true,
-                            };
-                            oam_i += 1;
-                        }
+                    for (tile, ox, oy) in [(64u16, 0i16, 0i16), (66, 16, 0), (96, 0, 16), (98, 16, 16)] {
+                        ppu.oam[oam_i] = OamEntry {
+                            x: bx + ox,
+                            y: by + oy,
+                            tile,
+                            palette: (p.slot as u8) & 7,
+                            priority: 2,
+                            hflip: false,
+                            vflip: false,
+                            large: true,
+                            visible: true,
+                        };
+                        oam_i += 1;
                     }
                 }
             } else if oam_i + 6 <= 128 {
@@ -2657,15 +2679,31 @@ impl BattleState {
             } else {
                 " "
             };
+            // Live ATB gauge bar (4-segment bar showing readiness next to HP)
+            let atb_segs = ((p.atb as usize * 4) / 65535).min(4);
+            let atb_bar: String = (0..4)
+                .map(|s| if s < atb_segs { '#' } else { '-' })
+                .collect();
             let line = format!(
-                "{prefix}{:<6} {:>4}",
+                "{prefix}{:<6} {:>4} {}",
                 &p.stats.name[..p.stats.name.len().min(6)],
-                p.stats.hp
+                p.stats.hp,
+                atb_bar
             );
-            draw_bg3_text_box(ppu, 14, party_rows[i], 15, &line);
+            draw_bg3_text_box(ppu, 13, party_rows[i], 18, &line);
         }
 
-        if let Some(slot) = self.active_actor_slot {
+        // Draw crisp vertical separator between Command box (cols 1..12) and Party Status box (cols 13..30)
+        for ty in 20..26usize {
+            draw_bg3_text_box(ppu, 12, ty, 1, ":");
+        }
+
+        if self.victory_frames > 0 {
+            draw_bg3_text_box(ppu, 2, 20, 10, "VICTORY!");
+            draw_bg3_text_box(ppu, 2, 22, 10, &format!("EXP {:>5}", self.exp_earned));
+            draw_bg3_text_box(ppu, 2, 23, 10, &format!("GP  {:>5}", self.gil_earned));
+            draw_bg3_text_box(ppu, 2, 24, 10, &format!("AP  {:>5}", self.ap_earned));
+        } else if let Some(slot) = self.active_actor_slot {
             match self.ui_phase {
                 BattleUiPhase::Command => {
                     if self.party[slot].is_magitek {

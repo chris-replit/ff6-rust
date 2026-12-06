@@ -957,35 +957,31 @@ impl FieldState {
             let sy = (actor.y - self.camera_y).round() as i16;
             if sx > -24 && sx < SCREEN_WIDTH as i16 + 24 && sy > -24 && sy < SCREEN_HEIGHT as i16 + 24 {
                 if (actor.sprite_id as usize) >= 24 {
-                    // 32x32 (4x4 tile) Magitek Armor from `vehicle.4bpp`
-                    if oam_idx + 16 <= 128 {
+                    // 32x32 Magitek Armor from `vehicle.4bpp` (16-tile OAM row stride, 2x2 16x16 sprites)
+                    if oam_idx + 4 <= 128 {
                         if let Some(veh) = veh_gfx {
-                            let base_tile = match actor.facing & 3 {
-                                0 => ff6_rom::codec::gfx::MAGITEK_UP_TILES[0],
-                                2 => ff6_rom::codec::gfx::MAGITEK_DOWN_TILES[0],
-                                _ => ff6_rom::codec::gfx::MAGITEK_LEFT_STAND_TILE,
-                            };
+                            let len = veh.len().min(0x2000);
+                            ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh[..len]);
                             let hflip = (actor.facing & 3) == 1;
-                            let off = base_tile * 32;
-                            if off + 16 * 32 <= veh.len() {
-                                ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh[off..off + 16 * 32]);
-                                for ty in 0..4usize {
-                                    for tx in 0..4usize {
-                                        let src_tx = if hflip { 3 - tx } else { tx };
-                                        ppu.oam[oam_idx] = OamEntry {
-                                            x: sx - 8 + (tx as i16) * 8,
-                                            y: sy - 16 + (ty as i16) * 8,
-                                            tile: (ty * 4 + src_tx) as u16,
-                                            palette: actor.palette & 7,
-                                            priority: 2,
-                                            hflip,
-                                            vflip: false,
-                                            large: false,
-                                            visible: true,
-                                        };
-                                        oam_idx += 1;
-                                    }
-                                }
+                            let quads: [(u16, i16, i16); 4] = match actor.facing & 3 {
+                                0 => [(0, 0, 0), (2, 16, 0), (32, 0, 16), (34, 16, 16)],
+                                2 => [(4, 0, 0), (6, 16, 0), (36, 0, 16), (38, 16, 16)],
+                                _ if hflip => [(66, 0, 0), (64, 16, 0), (98, 0, 16), (96, 16, 16)],
+                                _ => [(64, 0, 0), (66, 16, 0), (96, 0, 16), (98, 16, 16)],
+                            };
+                            for (tile, ox, oy) in quads {
+                                ppu.oam[oam_idx] = OamEntry {
+                                    x: sx - 8 + ox,
+                                    y: sy - 16 + oy,
+                                    tile,
+                                    palette: actor.palette & 7,
+                                    priority: 2,
+                                    hflip,
+                                    vflip: false,
+                                    large: true,
+                                    visible: true,
+                                };
+                                oam_idx += 1;
                             }
                         }
                     }
@@ -1119,24 +1115,65 @@ impl FieldState {
             ppu.cgram[1] = 0x0421;
             ppu.cgram[3] = 0x7FFF;
             if dlg.bottom_window && self.fade_level > 0 {
-                ppu.cgram[2] = 0x4800;
-                // Upload solid color-2 tile at BG3 tile 0xFD (plane0 = 0x00, plane1 = 0xFF per row)
+                ppu.cgram[2] = 0x4800; // FF6 royal blue window backdrop
+                // Upload opaque royal-blue-backed copy of `small_font.en.2bpp` at BG3 tiles 0x80..0xFF
+                // (replaces transparent color 0 with color 2 so ZERO map pixels bleed behind dialog letters)
+                if let Ok(font) = rom.hirom_slice(ff6_rom::codec::text::SMALL_FONT_EN_GFX_ADDR, 0x0800) {
+                    let mut opaque_font = [0u8; 0x0800];
+                    for i in (0..0x0800).step_by(2) {
+                        let p0 = font[i];
+                        let p1 = font[i + 1];
+                        let transparent = !(p0 | p1);
+                        opaque_font[i] = p0;
+                        opaque_font[i + 1] = p1 | transparent; // transparent (0) -> color 2 (plane1=1, plane0=0)
+                    }
+                    ppu.upload_vram_bytes(VRAM_BG3_CHR + 0x80 * 8, &opaque_font);
+                }
+                // Upload solid blue fill (0xFD) and silver border tiles (0xFC = horiz, 0xFB = vert)
                 let mut bg_tile = [0u8; 16];
+                let mut h_border = [0u8; 16];
+                let mut v_border = [0u8; 16];
                 for r in 0..8 {
                     bg_tile[r * 2] = 0x00;
                     bg_tile[r * 2 + 1] = 0xFF;
+                    // Horizontal border: white top/bottom bar (color 3) with dark outline (color 1)
+                    if r == 2 || r == 5 {
+                        h_border[r * 2] = 0xFF;
+                        h_border[r * 2 + 1] = 0x00;
+                    } else if r == 3 || r == 4 {
+                        h_border[r * 2] = 0xFF;
+                        h_border[r * 2 + 1] = 0xFF;
+                    } else {
+                        h_border[r * 2] = 0x00;
+                        h_border[r * 2 + 1] = 0xFF;
+                    }
+                    // Vertical border: white vertical stripe (color 3) with dark outline (color 1)
+                    v_border[r * 2] = 0x3C;
+                    v_border[r * 2 + 1] = 0xDF;
                 }
                 ppu.upload_vram_bytes(VRAM_BG3_CHR + 0xFD * 8, &bg_tile);
+                ppu.upload_vram_bytes(VRAM_BG3_CHR + 0xFC * 8, &h_border);
+                ppu.upload_vram_bytes(VRAM_BG3_CHR + 0xFB * 8, &v_border);
                 let map_base = VRAM_BG3_MAP as usize;
                 let y_from = row_start.saturating_sub(1);
-                let y_to = (row_start + 5).min(27);
+                let y_to = (row_start + 5).min(26);
                 for y in y_from..=y_to {
                     for x in 1..31usize {
-                        ppu.vram[map_base + y * 32 + x] = 0x2000 | 0x00FD;
+                        let tile = if y == y_from || y == y_to {
+                            0x00FC
+                        } else if x == 1 || x == 30 {
+                            0x00FB
+                        } else {
+                            0x00FD
+                        };
+                        ppu.vram[map_base + y * 32 + x] = 0x2000 | tile;
                     }
                 }
+                // Draw dialog text using the opaque-blue font bank (+0x80)
+                draw_bg3_text_box_offset(ppu, 2, row_start, 28, &visible, 0x80);
+            } else {
+                draw_bg3_text_box(ppu, 2, row_start, 28, &visible);
             }
-            draw_bg3_text_box(ppu, 2, row_start, 28, &visible);
         }
 
         ppu.render_frame(fb);
@@ -1418,6 +1455,11 @@ pub fn format_dialog_for_display(raw: &str, max_width: usize) -> String {
 
 /// Draw text onto BG3 tilemap using real ROM `small_font.en.2bpp` tiles (`$C4/87C0`).
 pub fn draw_bg3_text_box(ppu: &mut SPpu, x0: usize, y0: usize, width: usize, text: &str) {
+    draw_bg3_text_box_offset(ppu, x0, y0, width, text, 0);
+}
+
+/// Draw text onto BG3 tilemap with an optional tile bank offset (e.g. `0x80` for opaque-blue dialog font).
+pub fn draw_bg3_text_box_offset(ppu: &mut SPpu, x0: usize, y0: usize, width: usize, text: &str, tile_offset: u16) {
     let base = VRAM_BG3_MAP as usize;
     let mut cx = x0;
     let mut cy = y0;
@@ -1435,7 +1477,7 @@ pub fn draw_bg3_text_box(ppu: &mut SPpu, x0: usize, y0: usize, width: usize, tex
         if let Some(tile_idx) = small_font_tile_index(ch) {
             if cy < 32 && cx < 32 {
                 // Bit 13 = high priority so BG3 draws over BG1/BG2
-                ppu.vram[base + cy * 32 + cx] = (tile_idx as u16) | (1 << 13);
+                ppu.vram[base + cy * 32 + cx] = ((tile_idx as u16) + tile_offset) | (1 << 13);
             }
         }
         cx += 1;

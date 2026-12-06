@@ -423,9 +423,10 @@ fn phase4_rom_names_floating_damage_level_up_and_random_encounters() {
         !engine.battle.floating_damages.is_empty(),
         "Executing a battle attack must spawn a floating damage popup"
     );
-    // Finish animation and victory transition
-    for _ in 0..80 {
-        engine.tick(Joypad::default());
+    // Finish animation and victory fanfare transition (dismiss on A after 30 frames or auto-complete at 160)
+    for f in 0..220 {
+        let inp = if f % 35 == 34 { press_a } else { Joypad::default() };
+        engine.tick(inp);
         if engine.mode == GameMode::Field {
             break;
         }
@@ -519,7 +520,18 @@ fn phase5_espers_ap_learning_character_commands_steal_runic_and_status_ticks() {
         e.stats.hp = 0;
     }
     engine.battle.exp_earned = 600;
-    engine.tick(Joypad::default());
+    // Step through Victory Fanfare transition (`song 0x2F`) and dismiss with A
+    for f in 0..45 {
+        let inp = if f == 35 {
+            Joypad { a: true, ..Default::default() }
+        } else {
+            Joypad::default()
+        };
+        engine.tick(inp);
+        if engine.mode == GameMode::Field {
+            break;
+        }
+    }
     assert_eq!(engine.mode, GameMode::Field);
     assert!(engine.party[0].spell_progress[0] > 0, "Ifrit must advance Fire spell learning from ROM BattleMagicPoints");
     assert!(engine.party[0].vigor > vigor_before, "Ifrit level-up bonus must increase Vigor");

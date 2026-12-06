@@ -541,6 +541,7 @@ impl Ff6Engine {
                 if self.battle.enemy_bg2_tiles.is_empty() && !self.battle.enemies.is_empty() {
                     self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
                 }
+                let prev_victory = self.battle.victory_frames;
                 let sfx = self.battle.tick(
                     &self.rom,
                     &self.input,
@@ -549,6 +550,10 @@ impl Ff6Engine {
                 );
                 if let Some(id) = sfx {
                     self.play_sfx(id);
+                }
+                if prev_victory == 0 && self.battle.victory_frames > 0 {
+                    // Play real ROM FF6 Victory Fanfare (`song 0x2F`) on victory transition
+                    self.play_song(0x2F);
                 }
                 self.battle.render(&self.rom, &mut self.ppu, &mut self.framebuffer, &self.inventory);
                 if !self.battle.active {

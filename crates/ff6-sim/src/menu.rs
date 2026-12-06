@@ -673,23 +673,27 @@ impl MenuState {
                     let p = if i == self.cursor { ">" } else { " " };
                     draw_bg3_text_box(ppu, 22, 2 + i * 2, 9, &format!("{p}{label}"));
                 }
+                // Place party text at col 8 (x=64), cleanly to the right of the 40x40 portraits (x=8..48)
                 for (i, m) in party.iter().enumerate().take(4) {
+                    let base_row = 1 + i * 6;
+                    draw_bg3_text_box(ppu, 8, base_row, 12, &format!("{:<6} LV{:>2}", m.name, m.level));
                     draw_bg3_text_box(
                         ppu,
-                        2,
-                        2 + i * 5,
-                        18,
-                        &format!("{} LV{}", m.name, m.level),
+                        8,
+                        base_row + 2,
+                        12,
+                        &format!("HP {:>4}/{:>4}", m.hp, m.max_hp),
                     );
                     draw_bg3_text_box(
                         ppu,
-                        2,
-                        4 + i * 5,
-                        18,
-                        &format!("HP {}/{} MP {}", m.hp, m.max_hp, m.mp),
+                        8,
+                        base_row + 3,
+                        12,
+                        &format!("MP {:>4}/{:>4}", m.mp, m.max_mp),
                     );
                 }
-                draw_bg3_text_box(ppu, 22, 22, 9, &format!("{gil} GP"));
+                draw_bg3_text_box(ppu, 22, 21, 9, "GP");
+                draw_bg3_text_box(ppu, 22, 23, 9, &format!("{gil:>8}"));
             }
 
             MenuScreen::Items => {
