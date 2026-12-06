@@ -816,6 +816,10 @@ pub const ATTACK_PAL_ADDR: u32 = 0xD2_6000;
 pub const ATTACK_GFX_3BPP_ADDR: u32 = 0xD3_0000;
 pub const ATTACK_GFX_PROP_ADDR: u32 = 0xD4_D000;
 pub const ATTACK_GFX_2BPP_ADDR: u32 = 0xD8_7000;
+pub const CHAR_POSE_TILE_TBL_ADDR: u32 = 0xC2_C745;
+pub const CHAR_PAL_TBL_ADDR: u32 = 0xC2_CE2B;
+pub const CHAR_GFX_PTRS_ADDR: u32 = 0xC2_CE43;
+pub const BATTLE_CHAR_PAL_ADDR: u32 = 0xED_6300;
 pub const MONSTER_GFX_PROP_ADDR: u32 = 0xD2_7000;
 pub const MONSTER_PAL_ADDR: u32 = 0xD2_7820;
 pub const MONSTER_STENCIL_SMALL_ADDR: u32 = 0xD2_A824;
@@ -895,6 +899,40 @@ pub fn decode_world_encounter_formations(
         u16::from_le_bytes([b[4], b[5]]),
         u16::from_le_bytes([b[6], b[7]]),
     ])
+}
+
+/// Decode a character's 16-color BGR555 battle palette from `CharPalTbl` (`$C2/CE2B`) -> `BattleCharPal` (`$ED/6300`).
+pub fn decode_battle_char_palette(rom: &Rom, char_id: u8) -> Result<[u16; 16]> {
+    let cid = (char_id as u32).min(23);
+    let pal_idx = rom.hirom_slice(CHAR_PAL_TBL_ADDR + cid, 1)?[0] as u32;
+    let raw = rom.hirom_slice(BATTLE_CHAR_PAL_ADDR + pal_idx * 32, 32)?;
+    let mut out = [0u16; 16];
+    for c in 0..16 {
+        out[c] = u16::from_le_bytes([raw[c * 2], raw[c * 2 + 1]]);
+    }
+    out[0] = 0; // Transparent OBJ color 0
+    Ok(out)
+}
+
+/// Decode the 8 4bpp tiles (32 bytes each) for a character's battle pose (`0..32`) directly from
+/// `CharGfxPtrs` (`$C2/CE43`) and the `_c2c745` pose tile-offset table (`$C2/C745`).
+/// Poses include: 0=DEAD_HORZ, 4=IDLE, 8/9=CASTING, 17..19=FIGHTING, 20=NEAR_FATAL, 21=READY, 22=HIT, 26/27=VICTORY.
+pub fn decode_battle_char_pose(rom: &Rom, char_id: u8, pose_id: u8) -> Result<[[u8; 32]; 8]> {
+    let cid = (char_id as u32).min(23);
+    let pid = (pose_id as u32) & 31;
+    let ptr_bytes = rom.hirom_slice(CHAR_GFX_PTRS_ADDR + cid * 3, 3)?;
+    let base_addr =
+        (ptr_bytes[0] as u32) | ((ptr_bytes[1] as u32) << 8) | ((ptr_bytes[2] as u32) << 16);
+    let tbl = rom.hirom_slice(CHAR_POSE_TILE_TBL_ADDR + pid * 16, 16)?;
+    let mut tiles = [[0u8; 32]; 8];
+    for i in 0..8 {
+        let off = u16::from_le_bytes([tbl[i * 2], tbl[i * 2 + 1]]);
+        if off != 0xFFFF {
+            let src = rom.hirom_slice(base_addr + (off as u32), 32)?;
+            tiles[i].copy_from_slice(src);
+        }
+    }
+    Ok(tiles)
 }
 
 /// Decoded real ROM spell/attack animation graphics (`AttackGfx2bpp` `$D8/7000` or `AttackGfx3bpp` `$D3/0000`)

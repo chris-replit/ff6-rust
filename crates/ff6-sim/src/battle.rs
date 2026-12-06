@@ -6,12 +6,12 @@
 use ff6_ppu::{OamEntry, SPpu, LAYER_BG1, LAYER_BG2, LAYER_BG3, LAYER_OBJ};
 use ff6_rom::{
     battle::{
-        decode_attack_anim_script, decode_attack_vfx_asset, decode_battle_cmd_name,
-        decode_battle_event_script, decode_blitz_codes, decode_bushido_levels, decode_esper_name,
-        decode_item_name, decode_magic_name, decode_monster_ai, decode_monster_gfx,
-        decode_monster_name, read_battle_magic_points, read_natural_magic, AnimInstruction,
-        AttackAnimProp, AttackProp, BattleFormation, ItemProp, MonsterAiOp, MonsterItems,
-        MonsterProp,
+        decode_attack_anim_script, decode_attack_vfx_asset, decode_battle_char_palette,
+        decode_battle_char_pose, decode_battle_cmd_name, decode_battle_event_script,
+        decode_blitz_codes, decode_bushido_levels, decode_esper_name, decode_item_name,
+        decode_magic_name, decode_monster_ai, decode_monster_gfx, decode_monster_name,
+        read_battle_magic_points, read_natural_magic, AnimInstruction, AttackAnimProp, AttackProp,
+        BattleFormation, ItemProp, MonsterAiOp, MonsterItems, MonsterProp,
     },
     codec::gfx::read_vehicle_gfx,
     field::{decode_map_sprite_palettes, read_map_sprite_gfx, BattleBgAssets},
@@ -81,6 +81,22 @@ pub enum BattlePose {
     Defend,
     Victory,
     Ko,
+}
+
+impl BattlePose {
+    /// Map high-level battle pose to the authentic FF6 `_c2c745` (`$C2/C745`) pose index.
+    pub fn rom_pose_id(self, frame: u32) -> u8 {
+        match self {
+            Self::Idle => 4,                                                 // WALKING_FORWARD_1
+            Self::AttackLunge => if (frame & 4) != 0 { 19 } else { 17 },    // FIGHTING_1 / FIGHTING_3
+            Self::CastMagic => if (frame & 8) != 0 { 9 } else { 8 },        // CASTING_1 / CASTING_2
+            Self::HitRecoil => 22,                                           // HIT
+            Self::LowHpKneel => 20,                                          // NEAR_FATAL
+            Self::Defend => 21,                                              // READY
+            Self::Victory => if (frame & 8) != 0 { 27 } else { 26 },        // LAUGHING_1 / LAUGHING_2
+            Self::Ko => 0,                                                   // DEAD_HORZ
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1824,9 +1840,17 @@ impl BattleState {
             self.enemy_bg2_tiles.push(placements);
         }
 
-        // 2. Upload real ROM MapSpritePal ($E6/8000) into OBJ CGRAM 128..256
+        // 2. Upload real ROM MapSpritePal ($E6/8000) + BattleCharPal ($ED/6300) into OBJ CGRAM 128..256
         if let Ok(spal) = decode_map_sprite_palettes(rom) {
             ppu.cgram[128..256].copy_from_slice(&spal);
+        }
+        if !self.party.iter().any(|p| p.is_magitek) {
+            for (slot, p) in self.party.iter().enumerate().take(4) {
+                if let Ok(pal) = decode_battle_char_palette(rom, p.stats.char_id) {
+                    let base = 128 + slot * 16;
+                    ppu.cgram[base..base + 16].copy_from_slice(&pal);
+                }
+            }
         }
 
         // 3. Upload real ROM party sprites into VRAM_BATTLE_OBJ_CHR ($0000..$1000)
@@ -1935,36 +1959,78 @@ impl BattleState {
             }
         }
 
-        // Party battle sprites on OBJ with BattlePose offsets (AttackLunge, CastMagic, HitRecoil, LowHpKneel, Victory, Ko)
+        // Party battle sprites on OBJ using real ROM `_c2c745` (`$C2/C745`) character battle pose frames
         let mut oam_i = 0usize;
         for p in &self.party {
-            if oam_i < 128 {
-                let tile = if p.is_magitek {
-                    0
+            let (dx, dy) = match p.pose {
+                BattlePose::AttackLunge => (-16, 0),
+                BattlePose::CastMagic => (-10, 0),
+                BattlePose::HitRecoil => (8, 0),
+                BattlePose::Victory => (0, if (self.battle_frames & 8) != 0 { -4 } else { 0 }),
+                BattlePose::Ko => (0, 8),
+                _ => (0, 0),
+            };
+            if p.is_magitek {
+                if oam_i < 128 {
+                    ppu.oam[oam_i] = OamEntry {
+                        x: (p.x + dx).clamp(0, 240),
+                        y: (p.y + dy).clamp(0, 208),
+                        tile: 0,
+                        palette: (p.slot as u8) & 7,
+                        priority: 2,
+                        hflip: false,
+                        vflip: false,
+                        large: true,
+                        visible: true,
+                    };
+                    oam_i += 1;
+                }
+            } else if oam_i + 6 <= 128 {
+                let pose_id = p.pose.rom_pose_id(self.battle_frames);
+                let tile_base = (p.slot as u16) * 8;
+                if let Ok(pose_tiles) = decode_battle_char_pose(rom, p.stats.char_id, pose_id) {
+                    for (t, bytes) in pose_tiles.iter().enumerate() {
+                        let vram_word = VRAM_BATTLE_OBJ_CHR + (tile_base + t as u16) * 16;
+                        ppu.upload_vram_bytes(vram_word, bytes);
+                    }
+                }
+                let bx = (p.x + dx).clamp(0, 232);
+                let by = (p.y + dy).clamp(0, 200);
+                if p.pose == BattlePose::Ko {
+                    // DEAD_HORZ (pose 0): tiles [0,1,4] top row (24x8), [2,3,6] bottom row (24x8)
+                    let ko_layout = [(0, 0, 0), (1, 8, 0), (4, 16, 0), (2, 0, 8), (3, 8, 8), (6, 16, 8)];
+                    for (t, ox, oy) in ko_layout {
+                        ppu.oam[oam_i] = OamEntry {
+                            x: bx + ox,
+                            y: by + oy,
+                            tile: tile_base + t,
+                            palette: (p.slot as u8) & 7,
+                            priority: 2,
+                            hflip: false,
+                            vflip: false,
+                            large: false,
+                            visible: true,
+                        };
+                        oam_i += 1;
+                    }
                 } else {
-                    (p.slot as u16) * 16
-                };
-                let (dx, dy, vflip) = match p.pose {
-                    BattlePose::AttackLunge => (-16, 0, false),
-                    BattlePose::CastMagic => (-10, -2, false),
-                    BattlePose::HitRecoil => (8, 0, false),
-                    BattlePose::LowHpKneel => (0, 3, false),
-                    BattlePose::Victory => (0, if (self.battle_frames & 8) != 0 { -4 } else { 0 }, false),
-                    BattlePose::Ko => (4, 6, true),
-                    _ => (0, 0, false),
-                };
-                ppu.oam[oam_i] = OamEntry {
-                    x: (p.x + dx).clamp(0, 240),
-                    y: (p.y + dy).clamp(0, 208),
-                    tile,
-                    palette: (p.slot as u8) & 7,
-                    priority: 2,
-                    hflip: false,
-                    vflip,
-                    large: true,
-                    visible: true,
-                };
-                oam_i += 1;
+                    // Standing/action 16x24 poses: tiles [2,3]=head, [4,5]=torso, [6,7]=legs
+                    let body_layout = [(2, 0, 0), (3, 8, 0), (4, 0, 8), (5, 8, 8), (6, 0, 16), (7, 8, 16)];
+                    for (t, ox, oy) in body_layout {
+                        ppu.oam[oam_i] = OamEntry {
+                            x: bx + ox,
+                            y: by + oy,
+                            tile: tile_base + t,
+                            palette: (p.slot as u8) & 7,
+                            priority: 2,
+                            hflip: false,
+                            vflip: false,
+                            large: false,
+                            visible: true,
+                        };
+                        oam_i += 1;
+                    }
+                }
             }
         }
 
@@ -2183,6 +2249,7 @@ fn monster_to_unit(
             morph_active: false,
             relic_flags: 0,
             immune_status: 0,
+            char_id: 0,
         },
         atb: (slot as u32) * 8000,
         alive: m.hp > 0,

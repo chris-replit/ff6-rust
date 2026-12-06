@@ -836,3 +836,65 @@ fn phase11_real_rom_spell_vfx_gfx_and_palettes() {
     engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
     assert_eq!(&engine.ppu.cgram[240..248], &fire.palette[..], "OBJ palette 7 must hold Fire's real ROM AttackPal");
 }
+
+#[test]
+fn phase12_real_rom_character_battle_sprite_poses() {
+    let rom = load_vanilla_rom();
+
+    // 1. Real ROM BattleCharPal ($ED/6300 via CharPalTbl $C2/CE2B)
+    let terra_pal = ff6_rom::battle::decode_battle_char_palette(&rom, 0).unwrap();
+    let locke_pal = ff6_rom::battle::decode_battle_char_palette(&rom, 1).unwrap();
+    let cyan_pal = ff6_rom::battle::decode_battle_char_palette(&rom, 2).unwrap();
+    assert_eq!(terra_pal[0], 0);
+    assert_ne!(terra_pal, locke_pal, "Terra and Locke must have distinct BattleCharPal palettes");
+    assert_ne!(locke_pal, cyan_pal, "Locke and Cyan must have distinct BattleCharPal palettes");
+
+    // 2. Real ROM `_c2c745` ($C2/C745) battle pose frames from CharGfxPtrs ($C2/CE43)
+    let idle = ff6_rom::battle::decode_battle_char_pose(&rom, 0, 4).unwrap();
+    let attack = ff6_rom::battle::decode_battle_char_pose(&rom, 0, 17).unwrap();
+    let cast = ff6_rom::battle::decode_battle_char_pose(&rom, 0, 8).unwrap();
+    let kneel = ff6_rom::battle::decode_battle_char_pose(&rom, 0, 20).unwrap();
+    let hit = ff6_rom::battle::decode_battle_char_pose(&rom, 0, 22).unwrap();
+    let victory = ff6_rom::battle::decode_battle_char_pose(&rom, 0, 26).unwrap();
+    let ko = ff6_rom::battle::decode_battle_char_pose(&rom, 0, 0).unwrap();
+
+    for (name, tiles) in [
+        ("idle", &idle),
+        ("attack", &attack),
+        ("cast", &cast),
+        ("kneel", &kneel),
+        ("hit", &hit),
+        ("victory", &victory),
+        ("ko", &ko),
+    ] {
+        assert!(
+            tiles.iter().flatten().any(|&b| b != 0),
+            "Terra {name} pose must decode non-zero 4bpp ROM tiles"
+        );
+    }
+    assert_ne!(idle, cast, "Idle and CastMagic pose frames must be distinct ROM tiles");
+    assert_ne!(idle, attack, "Idle and AttackLunge pose frames must be distinct ROM tiles");
+    assert_ne!(idle, ko, "Idle and DEAD_HORZ (KO) pose frames must be distinct ROM tiles");
+
+    // 3. BattleState::load_vram_from_rom + render uploads real BattleCharPal into OBJ palette 0 & swaps OBJ VRAM tiles on pose change
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    engine.battle.start_formation(&engine.rom, 0x0024, engine.party.clone(), false);
+    engine.battle.upload_battle_sprites(&engine.rom, &mut engine.ppu);
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    assert_eq!(
+        &engine.ppu.cgram[128..144],
+        &terra_pal[..],
+        "OBJ palette 0 must hold Terra's real ROM BattleCharPal"
+    );
+    let vram_idle: Vec<u16> = engine.ppu.vram[0..128].to_vec();
+
+    engine.battle.party[0].pose = ff6_sim::battle::BattlePose::CastMagic;
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    let vram_cast: Vec<u16> = engine.ppu.vram[0..128].to_vec();
+    assert_ne!(vram_idle, vram_cast, "Switching to CastMagic must upload real ROM casting pose tiles");
+
+    engine.battle.party[0].pose = ff6_sim::battle::BattlePose::Ko;
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    let vram_ko: Vec<u16> = engine.ppu.vram[0..128].to_vec();
+    assert_ne!(vram_cast, vram_ko, "Switching to Ko must upload real ROM DEAD_HORZ pose tiles");
+}

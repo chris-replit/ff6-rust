@@ -49,6 +49,8 @@ pub struct CombatantStats {
     pub relic_flags: u16,
     #[serde(default)]
     pub immune_status: u16,
+    #[serde(default)]
+    pub char_id: u8,
 }
 
 pub const RELIC_ECONOMIZER: u16 = 0x0001;
