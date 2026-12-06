@@ -2470,11 +2470,18 @@ impl BattleState {
                 dy -= 6 + if (self.battle_frames & 16) != 0 { 1 } else { 0 };
             }
             if p.is_magitek {
-                // Draw 32x32 Magitek Armor facing left as 2x2 16x16 OAM sprites (verified tiles 64, 66 / 96, 98 in 16-tile stride)
+                // Draw 32x32 Magitek Armor facing left as 2x2 16x16 OAM sprites from `vehicle.4bpp` rows 5 & 7:
+                // Idle = (168, 170 / 172, 174); Action/Victory (`バトル ポーズ 2`) = (224, 226 / 228, 230)
                 if oam_i + 4 <= 128 {
                     let bx = (p.x + dx - 8).clamp(0, 224);
                     let by = (p.y + dy - 8).clamp(0, 192);
-                    for (tile, ox, oy) in [(64u16, 0i16, 0i16), (66, 16, 0), (96, 0, 16), (98, 16, 16)] {
+                    let quads = match p.pose {
+                        BattlePose::AttackLunge | BattlePose::Victory => {
+                            [(192u16, 0i16, 0i16), (194, 16, 0), (196, 0, 16), (198, 16, 16)]
+                        }
+                        _ => [(168u16, 0i16, 0i16), (170, 16, 0), (172, 0, 16), (174, 16, 16)],
+                    };
+                    for (tile, ox, oy) in quads {
                         ppu.oam[oam_i] = OamEntry {
                             x: bx + ox,
                             y: by + oy,

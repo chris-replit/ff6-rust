@@ -657,7 +657,10 @@ impl EventVm {
                 let obj_idx = (op as usize).min(self.actors.len() - 1);
                 self.actors[obj_idx].queue = q;
                 self.actors[obj_idx].queue_idx = 0;
-                self.actors[obj_idx].visible = true;
+                // Objects >= 0x30 (0x30 = camera, 0x31..0x33 = party placeholders) must never be shown as sprites
+                if obj_idx < 0x30 {
+                    self.actors[obj_idx].visible = true;
+                }
                 if wait {
                     self.waiting_for_object = Some(op);
                     break;

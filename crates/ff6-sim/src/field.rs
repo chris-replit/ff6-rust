@@ -952,22 +952,22 @@ impl FieldState {
         let mut oam_idx = 0usize;
         let veh_gfx = read_vehicle_gfx(rom).ok();
         let mut actor_slot = 0u16;
-        for actor in actors.iter().filter(|a| a.visible).take(16) {
+        for actor in actors.iter().filter(|a| a.visible && a.id < 0x30).take(16) {
             let sx = (actor.x - self.camera_x).round() as i16;
             let sy = (actor.y - self.camera_y).round() as i16;
             if sx > -24 && sx < SCREEN_WIDTH as i16 + 24 && sy > -24 && sy < SCREEN_HEIGHT as i16 + 24 {
                 if (actor.sprite_id as usize) >= 24 {
-                    // 32x32 Magitek Armor from `vehicle.4bpp` (16-tile OAM row stride, 2x2 16x16 sprites)
+                    // 32x32 Magitek Armor from `vehicle.4bpp` (rows 4..7, tiles 128..255; 2x2 16x16 OAM sprites)
                     if oam_idx + 4 <= 128 {
                         if let Some(veh) = veh_gfx {
                             let len = veh.len().min(0x2000);
                             ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh[..len]);
                             let hflip = (actor.facing & 3) == 1;
                             let quads: [(u16, i16, i16); 4] = match actor.facing & 3 {
-                                0 => [(0, 0, 0), (2, 16, 0), (32, 0, 16), (34, 16, 16)],
-                                2 => [(4, 0, 0), (6, 16, 0), (36, 0, 16), (38, 16, 16)],
-                                _ if hflip => [(66, 0, 0), (64, 16, 0), (98, 0, 16), (96, 16, 16)],
-                                _ => [(64, 0, 0), (66, 16, 0), (96, 0, 16), (98, 16, 16)],
+                                0 => [(128, 0, 0), (130, 16, 0), (160, 0, 16), (162, 16, 16)],
+                                2 => [(136, 0, 0), (138, 16, 0), (164, 0, 16), (166, 16, 16)],
+                                _ if hflip => [(170, 0, 0), (168, 16, 0), (174, 0, 16), (172, 16, 16)],
+                                _ => [(168, 0, 0), (170, 16, 0), (172, 0, 16), (174, 16, 16)],
                             };
                             for (tile, ox, oy) in quads {
                                 ppu.oam[oam_idx] = OamEntry {
@@ -1017,7 +1017,9 @@ impl FieldState {
                 }
             }
         }
-        if oam_idx == 0 && self.fade_level > 0 {
+        // Only draw fallback party leader sprite during interactive exploration (not during event cutscenes)
+        let cutscene_active = actors.iter().any(|a| !a.queue.is_empty() || (a.id == 0x30 && (a.x != 0.0 || a.y != 0.0)));
+        if oam_idx == 0 && self.fade_level > 0 && !cutscene_active {
             let sx = (self.party_x - self.camera_x).round() as i16;
             let sy = (self.party_y - self.camera_y).round() as i16;
             let walk_step = ((self.party_x.abs() + self.party_y.abs()) as u32 / 6) as u8;
@@ -1051,7 +1053,7 @@ impl FieldState {
             }
         }
         // Render real ROM map NPCs (`MapNpcPtrs`, $C4/1A10) as 16x24 directional sprites during interactive exploration
-        if self.fade_level >= 15 {
+        if self.fade_level >= 15 && !cutscene_active {
             for (npc_i, npc) in self.npcs.iter().take(12).enumerate() {
                 if oam_idx + 6 > 128 || (npc.x == 0 && npc.y == 0) {
                     continue;
@@ -1109,7 +1111,8 @@ impl FieldState {
         let saved_bg3_pal = [ppu.cgram[1], ppu.cgram[2], ppu.cgram[3]];
         if let Some(dlg) = &self.dialog {
             let row_start: usize = if dlg.bottom_window { 21 } else { 10 };
-            let formatted = format_dialog_for_display(&dlg.text, 28);
+            let wrap_width = if dlg.bottom_window { 28 } else { 30 };
+            let formatted = format_dialog_for_display(&dlg.text, wrap_width);
             let visible: String = formatted.chars().take(dlg.revealed_chars).collect();
             // Always ensure crisp white text (color 3) with black outline (color 1) for both captions and dialog
             ppu.cgram[1] = 0x0421;
@@ -1172,7 +1175,7 @@ impl FieldState {
                 // Draw dialog text using the opaque-blue font bank (+0x80)
                 draw_bg3_text_box_offset(ppu, 2, row_start, 28, &visible, 0x80);
             } else {
-                draw_bg3_text_box(ppu, 2, row_start, 28, &visible);
+                draw_bg3_text_box(ppu, 1, row_start, 30, &visible);
             }
         }
 
@@ -1430,14 +1433,42 @@ pub fn format_dialog_for_display(raw: &str, max_width: usize) -> String {
         }
     }
 
-    // Word-wrap each explicit line cleanly on spaces so words never break mid-word
+    // Reflow soft single `{n}` line breaks (authored for FF6's proportional VWF width) into continuous
+    // paragraphs before word-wrapping to `max_width`, while preserving speaker headers (`NAME:`) and blank lines.
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for raw_line in cleaned.split('\n') {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let is_speaker = trimmed.ends_with(':') && trimmed.len() <= 14;
+        if is_speaker {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+            paragraphs.push(trimmed.to_string());
+        } else {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(trimmed);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+
     let mut out = String::with_capacity(cleaned.len());
-    for (li, raw_line) in cleaned.split('\n').enumerate() {
-        if li > 0 {
+    for (pi, para) in paragraphs.iter().enumerate() {
+        if pi > 0 {
             out.push('\n');
         }
         let mut col = 0usize;
-        for word in raw_line.split_whitespace() {
+        for word in para.split_whitespace() {
             let wlen = word.chars().count();
             if col > 0 && col + 1 + wlen > max_width {
                 out.push('\n');
