@@ -10,8 +10,9 @@ use ff6_rom::{
         decode_battle_char_pose, decode_battle_cmd_name, decode_battle_event_script,
         decode_blitz_codes, decode_bushido_levels, decode_esper_name, decode_item_name,
         decode_magic_name, decode_monster_ai, decode_monster_gfx, decode_monster_name,
-        read_battle_magic_points, read_natural_magic, AnimInstruction, AttackAnimProp, AttackProp,
-        BattleFormation, ItemProp, MonsterAiOp, MonsterItems, MonsterProp,
+        decode_weapon_vfx_asset, read_battle_magic_points, read_natural_magic, AnimInstruction,
+        AttackAnimProp, AttackProp, BattleFormation, ItemProp, MonsterAiOp, MonsterItems,
+        MonsterProp,
     },
     codec::gfx::read_vehicle_gfx,
     field::{decode_map_sprite_palettes, read_map_sprite_gfx, BattleBgAssets},
@@ -2030,6 +2031,33 @@ impl BattleState {
                         };
                         oam_i += 1;
                     }
+                    // Real ROM weapon swing sprite (`WeaponAnimProp` $EC/E400) during AttackLunge
+                    if p.pose == BattlePose::AttackLunge && oam_i < 128 {
+                        if let Ok(wvfx) = decode_weapon_vfx_asset(rom, p.stats.weapon_id) {
+                            let wpal_base = 128 + 6 * 16;
+                            for c in 0..8 {
+                                ppu.cgram[wpal_base + c] = wvfx.palette[c];
+                            }
+                            let frame_count = wvfx.tiles_4bpp.len().min(8);
+                            for (wt, wbytes) in wvfx.tiles_4bpp.iter().take(frame_count).enumerate() {
+                                let vram_word = VRAM_BATTLE_OBJ_CHR + (0xD0 + wt as u16) * 16;
+                                ppu.upload_vram_bytes(vram_word, wbytes);
+                            }
+                            let frame = (self.battle_frames as usize / 3) % frame_count.max(1);
+                            ppu.oam[oam_i] = OamEntry {
+                                x: (bx - 10).clamp(0, 247),
+                                y: (by + 4).clamp(0, 215),
+                                tile: 0xD0 + frame as u16,
+                                palette: 6,
+                                priority: 3,
+                                hflip: false,
+                                vflip: false,
+                                large: false,
+                                visible: true,
+                            };
+                            oam_i += 1;
+                        }
+                    }
                 }
             }
         }
@@ -2250,6 +2278,7 @@ fn monster_to_unit(
             relic_flags: 0,
             immune_status: 0,
             char_id: 0,
+            weapon_id: 0,
         },
         atb: (slot as u32) * 8000,
         alive: m.hp > 0,

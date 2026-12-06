@@ -1468,6 +1468,7 @@ fn build_full_roster(rom: &Rom) -> Vec<CombatantStats> {
                 relic_flags: 0,
                 immune_status: 0,
                 char_id: id as u8,
+                weapon_id: 0,
             }
         })
         .collect()
@@ -1510,6 +1511,7 @@ fn build_opening_party(rom: &Rom) -> Vec<CombatantStats> {
                 relic_flags: 0,
                 immune_status: 0,
                 char_id: id as u8,
+                weapon_id: 0,
             }
         })
         .collect()

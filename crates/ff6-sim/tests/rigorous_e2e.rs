@@ -898,3 +898,55 @@ fn phase12_real_rom_character_battle_sprite_poses() {
     let vram_ko: Vec<u16> = engine.ppu.vram[0..128].to_vec();
     assert_ne!(vram_cast, vram_ko, "Switching to Ko must upload real ROM DEAD_HORZ pose tiles");
 }
+
+#[test]
+fn phase13_rom_menu_portraits_and_battle_weapon_swings() {
+    let rom = load_vanilla_rom();
+
+    // 1. Real ROM 40x40 portraits (`PortraitGfx` $ED/1D00 + `PortraitPal` $ED/5860)
+    let terra_port = ff6_rom::battle::decode_character_portrait(&rom, 0).unwrap();
+    let locke_port = ff6_rom::battle::decode_character_portrait(&rom, 1).unwrap();
+    assert_eq!(terra_port.tiles_4bpp.len(), 25);
+    assert!(terra_port.tiles_4bpp.iter().flatten().any(|&b| b != 0));
+    assert_ne!(terra_port.palette, locke_port.palette, "Terra and Locke must have distinct PortraitPal palettes");
+    assert_ne!(terra_port.tiles_4bpp, locke_port.tiles_4bpp, "Terra and Locke must have distinct 40x40 portrait tiles");
+
+    // 2. MenuState::render draws 25 OAM tiles per party member (40x40) and uploads PortraitPal into OBJ CGRAM
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+    engine.menu.active = true;
+    engine.menu.screen = ff6_sim::menu::MenuScreen::Main;
+    engine.menu.render(&mut engine.ppu, &mut engine.framebuffer, &engine.rom, engine.gil, &engine.party, &engine.inventory);
+    let visible_oam = engine.ppu.oam.iter().filter(|o| o.visible).count();
+    assert_eq!(
+        visible_oam,
+        engine.party.len().min(4) * 25,
+        "Main menu must render 25 OAM tiles (40x40) per party member"
+    );
+    assert_eq!(
+        &engine.ppu.cgram[128..144],
+        &terra_port.palette[..],
+        "OBJ palette 0 must hold Terra's real ROM PortraitPal on Main menu"
+    );
+
+    // 3. Real ROM battle weapon swing sprite (`WeaponAnimProp` $EC/E400) during AttackLunge
+    let dirk = ff6_rom::battle::decode_weapon_vfx_asset(&engine.rom, 1).unwrap();
+    let blade = ff6_rom::battle::decode_weapon_vfx_asset(&engine.rom, 17).unwrap();
+    assert!(dirk.tiles_4bpp.iter().flatten().any(|&b| b != 0));
+    assert!(blade.tiles_4bpp.iter().flatten().any(|&b| b != 0));
+    assert_ne!(dirk.r_script, blade.r_script, "Dirk and MithrilBlade must reference distinct WeaponAnimProp scripts");
+
+    engine.party[0].weapon_id = 17; // MithrilBlade
+    engine.battle.start_formation(&engine.rom, 0x0024, engine.party.clone(), false);
+    engine.battle.upload_battle_sprites(&engine.rom, &mut engine.ppu);
+    engine.battle.party[0].pose = ff6_sim::battle::BattlePose::AttackLunge;
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    assert!(
+        engine.ppu.oam.iter().any(|o| o.visible && (0xD0..=0xD7).contains(&o.tile) && o.palette == 6),
+        "AttackLunge must render the equipped weapon's real ROM OAM swing sprite"
+    );
+    assert_eq!(
+        &engine.ppu.cgram[128 + 6 * 16..128 + 6 * 16 + 8],
+        &blade.palette[..],
+        "OBJ palette 6 must hold MithrilBlade's real ROM AttackPal"
+    );
+}

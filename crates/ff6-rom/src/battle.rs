@@ -820,6 +820,9 @@ pub const CHAR_POSE_TILE_TBL_ADDR: u32 = 0xC2_C745;
 pub const CHAR_PAL_TBL_ADDR: u32 = 0xC2_CE2B;
 pub const CHAR_GFX_PTRS_ADDR: u32 = 0xC2_CE43;
 pub const BATTLE_CHAR_PAL_ADDR: u32 = 0xED_6300;
+pub const PORTRAIT_GFX_ADDR: u32 = 0xED_1D00;
+pub const PORTRAIT_PAL_ADDR: u32 = 0xED_5860;
+pub const WEAPON_ANIM_PROP_ADDR: u32 = 0xEC_E400;
 pub const MONSTER_GFX_PROP_ADDR: u32 = 0xD2_7000;
 pub const MONSTER_PAL_ADDR: u32 = 0xD2_7820;
 pub const MONSTER_STENCIL_SMALL_ADDR: u32 = 0xD2_A824;
@@ -899,6 +902,112 @@ pub fn decode_world_encounter_formations(
         u16::from_le_bytes([b[4], b[5]]),
         u16::from_le_bytes([b[6], b[7]]),
     ])
+}
+
+/// Decoded real ROM 40x40 (5x5 tile) character portrait (`PortraitGfx` `$ED/1D00` + `PortraitPal` `$ED/5860`).
+/// Tiles are already de-interleaved into row-major 5x5 order using `PORTRAIT_OAM_LAYOUT`.
+#[derive(Debug, Clone)]
+pub struct PortraitAsset {
+    pub char_id: u8,
+    pub portrait_id: u8,
+    pub palette: [u16; 16],
+    pub tiles_4bpp: [[u8; 32]; 25],
+}
+
+/// Decode a character's real ROM 40x40 portrait (25 4bpp tiles in row-major 5x5 order + 16-color BGR555 palette).
+pub fn decode_character_portrait(rom: &Rom, char_id: u8) -> Result<PortraitAsset> {
+    let pid = crate::codec::gfx::character_portrait_index(char_id).min(18);
+    let gfx_raw = rom.hirom_slice(PORTRAIT_GFX_ADDR + (pid as u32) * 800, 800)?;
+    let pal_raw = rom.hirom_slice(PORTRAIT_PAL_ADDR + (pid as u32) * 32, 32)?;
+    let mut palette = [0u16; 16];
+    for c in 0..16 {
+        palette[c] = u16::from_le_bytes([pal_raw[c * 2], pal_raw[c * 2 + 1]]);
+    }
+    palette[0] = 0; // Transparent OBJ color 0
+
+    let mut tiles_4bpp = [[0u8; 32]; 25];
+    for ty in 0..5 {
+        for tx in 0..5 {
+            let src_idx = crate::codec::gfx::PORTRAIT_OAM_LAYOUT[ty][tx];
+            tiles_4bpp[ty * 5 + tx].copy_from_slice(&gfx_raw[src_idx * 32..(src_idx + 1) * 32]);
+        }
+    }
+    Ok(PortraitAsset {
+        char_id,
+        portrait_id: pid as u8,
+        palette,
+        tiles_4bpp,
+    })
+}
+
+/// Decoded real ROM weapon swing animation asset from `WeaponAnimProp` (`$EC/E400`) -> `AttackGfxProp` (`$D4/D000`) & `AttackPal` (`$D2/6000`).
+#[derive(Debug, Clone)]
+pub struct WeaponVfxAsset {
+    pub weapon_id: u8,
+    pub r_script: u8,
+    pub weapon_pal: u8,
+    pub hit_script: u8,
+    pub hit_pal: u8,
+    pub sfx: u8,
+    pub palette: [u16; 8],
+    pub tiles_4bpp: Vec<[u8; 32]>,
+}
+
+/// Decode real ROM weapon swing tiles (converted losslessly to 4bpp OBJ format) and `AttackPal` palette for `weapon_id` (`0..=92`).
+pub fn decode_weapon_vfx_asset(rom: &Rom, weapon_id: u8) -> Result<WeaponVfxAsset> {
+    let wid = weapon_id.min(92);
+    let w = rom.hirom_slice(WEAPON_ANIM_PROP_ADDR + (wid as u32) * 8, 8)?;
+    let r_script = w[0];
+    let weapon_pal = w[2];
+    let hit_script = w[3];
+    let hit_pal = w[4];
+    let sfx = w[6];
+
+    let gp = rom.hirom_slice(ATTACK_GFX_PROP_ADDR + (r_script as u32) * 6, 6)?;
+    let is_2bpp = (gp[0] & 0x80) != 0;
+    let tile_off = (((gp[0] & 0x40) as u32) << 2) | (gp[1] as u32);
+
+    let pal_raw = rom.hirom_slice(ATTACK_PAL_ADDR + (weapon_pal as u32) * 16, 16)?;
+    let mut palette = [0u16; 8];
+    for c in 0..8 {
+        palette[c] = u16::from_le_bytes([pal_raw[c * 2], pal_raw[c * 2 + 1]]);
+    }
+    palette[0] = 0;
+
+    let mut tiles_4bpp = Vec::with_capacity(8);
+    if is_2bpp {
+        let base = ATTACK_GFX_2BPP_ADDR + tile_off * 256;
+        let raw = rom.hirom_slice(base, 8 * 16)?;
+        for t in 0..8 {
+            let mut tile = [0u8; 32];
+            tile[..16].copy_from_slice(&raw[t * 16..(t + 1) * 16]);
+            tiles_4bpp.push(tile);
+        }
+    } else {
+        let base = ATTACK_GFX_3BPP_ADDR + tile_off * 384;
+        let raw = rom.hirom_slice(base, 8 * 24)?;
+        for t in 0..8 {
+            let src = &raw[t * 24..(t + 1) * 24];
+            let mut tile = [0u8; 32];
+            tile[..16].copy_from_slice(&src[..16]);
+            for row in 0..8 {
+                tile[16 + row * 2] = src[16 + row];
+                tile[16 + row * 2 + 1] = 0;
+            }
+            tiles_4bpp.push(tile);
+        }
+    }
+
+    Ok(WeaponVfxAsset {
+        weapon_id: wid,
+        r_script,
+        weapon_pal,
+        hit_script,
+        hit_pal,
+        sfx,
+        palette,
+        tiles_4bpp,
+    })
 }
 
 /// Decode a character's 16-color BGR555 battle palette from `CharPalTbl` (`$C2/CE2B`) -> `BattleCharPal` (`$ED/6300`).

@@ -51,6 +51,8 @@ pub struct CombatantStats {
     pub immune_status: u16,
     #[serde(default)]
     pub char_id: u8,
+    #[serde(default)]
+    pub weapon_id: u8,
 }
 
 pub const RELIC_ECONOMIZER: u16 = 0x0001;
@@ -76,6 +78,7 @@ pub fn apply_loadout_from_rom(
     let mut abs = 0u8;
     let mut nul = 0u8;
     let mut weak = 0u8;
+    stats.weapon_id = equipped_ids[0].filter(|&id| id <= 92).unwrap_or(0);
     for (slot_idx, opt_id) in equipped_ids.into_iter().enumerate() {
         let Some(item_id) = opt_id else { continue };
         let Ok(prop) = ff6_rom::battle::ItemProp::decode(rom, item_id as usize) else {

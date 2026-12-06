@@ -1,9 +1,11 @@
 //! Bank `$C3` Full Menu Suite (Main, Item, Skills/Magic/Espers, Equip, Relics, Status, Config, Save)
 //! and Shop UI (`ShopProp` at `$C4/7AC0`) rendered on `SPpu` with Bank `$C3` SFX (`$20..$24`).
 
-use ff6_ppu::{SPpu, LAYER_BG3};
+use ff6_ppu::{OamEntry, SPpu, LAYER_BG3, LAYER_OBJ};
 use ff6_rom::{
-    battle::{read_natural_magic, AttackProp, EsperProp, ItemProp, ESPER_COUNT},
+    battle::{
+        decode_character_portrait, read_natural_magic, AttackProp, EsperProp, ItemProp, ESPER_COUNT,
+    },
     field::ShopProp,
     Rom,
 };
@@ -615,7 +617,10 @@ impl MenuState {
 
         ppu.bg_mode = 1;
         ppu.bg3_top_priority = true;
-        ppu.tm = LAYER_BG3;
+        ppu.tm = LAYER_BG3 | LAYER_OBJ;
+        ppu.obj_chr_base = 0x2000;
+        ppu.obj_small_size = 8;
+        ppu.obj_large_size = 16;
         ppu.brightness = 15;
         ppu.bg[2].map_base = VRAM_BG3_MAP;
         ppu.bg[2].chr_base = VRAM_BG3_CHR;
@@ -859,6 +864,72 @@ impl MenuState {
 
         if !self.status_message.is_empty() {
             draw_bg3_text_box(ppu, 2, 24, 28, &self.status_message);
+        }
+
+        // Real ROM 40x40 (5x5 tile) character portraits (`PortraitGfx` $ED/1D00 + `PortraitPal` $ED/5860) on OBJ
+        let mut oam_i = 0usize;
+        match self.screen {
+            MenuScreen::Main => {
+                for (slot, member) in party.iter().enumerate().take(4) {
+                    if let Ok(port) = decode_character_portrait(rom, member.char_id) {
+                        let pal_base = 128 + slot * 16;
+                        ppu.cgram[pal_base..pal_base + 16].copy_from_slice(&port.palette);
+                        let tile_base = (slot as u16) * 25;
+                        for (t, bytes) in port.tiles_4bpp.iter().enumerate() {
+                            ppu.upload_vram_bytes(0x2000 + (tile_base + t as u16) * 16, bytes);
+                        }
+                        let px = 8i16;
+                        let py = 12 + (slot as i16) * 48;
+                        for ty in 0..5 {
+                            for tx in 0..5 {
+                                if oam_i < 128 {
+                                    ppu.oam[oam_i] = OamEntry {
+                                        x: px + (tx as i16) * 8,
+                                        y: py + (ty as i16) * 8,
+                                        tile: tile_base + (ty * 5 + tx) as u16,
+                                        palette: slot as u8,
+                                        priority: 3,
+                                        hflip: false,
+                                        vflip: false,
+                                        large: false,
+                                        visible: true,
+                                    };
+                                    oam_i += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            MenuScreen::Skills | MenuScreen::Equip | MenuScreen::Relics | MenuScreen::Status => {
+                if let Some(member) = party.get(self.char_index).or_else(|| party.first()) {
+                    if let Ok(port) = decode_character_portrait(rom, member.char_id) {
+                        ppu.cgram[128..144].copy_from_slice(&port.palette);
+                        for (t, bytes) in port.tiles_4bpp.iter().enumerate() {
+                            ppu.upload_vram_bytes(0x2000 + (t as u16) * 16, bytes);
+                        }
+                        for ty in 0..5 {
+                            for tx in 0..5 {
+                                if oam_i < 128 {
+                                    ppu.oam[oam_i] = OamEntry {
+                                        x: 204 + (tx as i16) * 8,
+                                        y: 12 + (ty as i16) * 8,
+                                        tile: (ty * 5 + tx) as u16,
+                                        palette: 0,
+                                        priority: 3,
+                                        hflip: false,
+                                        vflip: false,
+                                        large: false,
+                                        visible: true,
+                                    };
+                                    oam_i += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
 
         ppu.render_frame(fb);
