@@ -508,8 +508,17 @@ fn run_windowed(
                         Ok(r) => self.renderer = Some(r),
                         Err(e) => eprintln!("wgpu renderer init failed: {e}"),
                     }
+                    // Render the initial Title Screen frame immediately before the first present
+                    self.engine.tick(Joypad::default());
+                    win.request_redraw();
                     self.window = Some(win);
                 }
+            }
+        }
+
+        fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+            if let Some(win) = &self.window {
+                win.request_redraw();
             }
         }
 
@@ -519,6 +528,9 @@ fn run_windowed(
                 WindowEvent::Resized(new_size) => {
                     if let Some(r) = &mut self.renderer {
                         r.resize(new_size.width, new_size.height);
+                    }
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
                     }
                 }
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
