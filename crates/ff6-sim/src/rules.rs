@@ -45,6 +45,87 @@ pub struct CombatantStats {
     pub spell_progress: Vec<u8>,
     #[serde(default)]
     pub morph_active: bool,
+    #[serde(default)]
+    pub relic_flags: u16,
+    #[serde(default)]
+    pub immune_status: u16,
+}
+
+pub const RELIC_ECONOMIZER: u16 = 0x0001;
+pub const RELIC_GENJI_GLOVE: u16 = 0x0002;
+pub const RELIC_OFFERING: u16 = 0x0004;
+pub const RELIC_MOOGLE_CHARM: u16 = 0x0008;
+pub const RELIC_SPRINT_SHOES: u16 = 0x0010;
+pub const RELIC_AUTO_HASTE: u16 = 0x0020;
+pub const RELIC_AUTO_REGEN: u16 = 0x0040;
+pub const RELIC_AUTO_SHELL: u16 = 0x0080;
+pub const RELIC_AUTO_SAFE: u16 = 0x0100;
+pub const RELIC_AUTO_REFLECT: u16 = 0x0200;
+
+/// Aggregate real ROM `ItemProp` (`$D8/5000`) stats, elemental affinities, status immunities,
+/// and Relic flags from a character's 6 equipped slots (`[r_hand, l_hand, helmet, armor, relic1, relic2]`).
+pub fn apply_loadout_from_rom(
+    rom: &ff6_rom::Rom,
+    stats: &mut CombatantStats,
+    equipped_ids: [Option<u8>; 6],
+) {
+    let mut relic_flags = 0u16;
+    let mut immune = 0u16;
+    let mut abs = 0u8;
+    let mut nul = 0u8;
+    let mut weak = 0u8;
+    for (slot_idx, opt_id) in equipped_ids.into_iter().enumerate() {
+        let Some(item_id) = opt_id else { continue };
+        let Ok(prop) = ff6_rom::battle::ItemProp::decode(rom, item_id as usize) else {
+            continue;
+        };
+        immune |= prop.immune_status;
+        abs |= prop.elem_absorb;
+        nul |= prop.elem_null;
+        weak |= prop.elem_weak;
+        if (prop.relic_effects[2] & 0x40) != 0 {
+            relic_flags |= RELIC_ECONOMIZER;
+        }
+        if (prop.relic_effects[3] & 0x10) != 0 {
+            relic_flags |= RELIC_GENJI_GLOVE;
+        }
+        if (prop.relic_effects[3] & 0x01) != 0 {
+            relic_flags |= RELIC_OFFERING;
+        }
+        if (prop.field_effect & 0x02) != 0 {
+            relic_flags |= RELIC_MOOGLE_CHARM;
+        }
+        if (prop.field_effect & 0x20) != 0 {
+            relic_flags |= RELIC_SPRINT_SHOES;
+        }
+        if (prop.equip_status_hi & 0x08) != 0 {
+            relic_flags |= RELIC_AUTO_HASTE;
+        }
+        if (prop.equip_status_hi & 0x02) != 0 {
+            relic_flags |= RELIC_AUTO_REGEN;
+        }
+        if (prop.equip_status_hi & 0x20) != 0 {
+            relic_flags |= RELIC_AUTO_SHELL;
+        }
+        if (prop.equip_status_hi & 0x40) != 0 {
+            relic_flags |= RELIC_AUTO_SAFE;
+        }
+        if (prop.equip_status_hi & 0x80) != 0 {
+            relic_flags |= RELIC_AUTO_REFLECT;
+        }
+        // Apply armor/shield/helmet defense & magic defense, or weapon battle power
+        if slot_idx == 0 && prop.item_type == 1 {
+            stats.bat_pwr = stats.bat_pwr.max(prop.power);
+        } else if matches!(slot_idx, 1 | 2 | 3) && matches!(prop.item_type, 2 | 3 | 4) {
+            stats.defense = stats.defense.saturating_add(prop.power / 4);
+            stats.mag_def = stats.mag_def.saturating_add(prop.hit_rate_or_mdef / 4);
+        }
+    }
+    stats.relic_flags = relic_flags;
+    stats.immune_status = immune;
+    stats.elem_absorb |= abs;
+    stats.elem_null |= nul;
+    stats.elem_weak |= weak;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

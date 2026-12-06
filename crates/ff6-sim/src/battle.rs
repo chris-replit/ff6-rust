@@ -96,6 +96,12 @@ pub struct BattleAnimVm {
     pub current_frame: u8,
     pub offset_x: i16,
     pub offset_y: i16,
+    #[serde(default)]
+    pub target_x: i16,
+    #[serde(default)]
+    pub target_y: i16,
+    #[serde(default)]
+    pub element: u8,
     pub pal_flash: u8,
     pub executed_ops: usize,
     pub sfx_played: Vec<u8>,
@@ -118,6 +124,9 @@ impl Default for BattleAnimVm {
             current_frame: 0,
             offset_x: 0,
             offset_y: 0,
+            target_x: 128,
+            target_y: 96,
+            element: 0,
             pal_flash: 0,
             executed_ops: 0,
             sfx_played: Vec::new(),
@@ -146,6 +155,9 @@ impl BattleAnimVm {
             current_frame: 0,
             offset_x: 0,
             offset_y: 0,
+            target_x: 128,
+            target_y: 96,
+            element: 0,
             pal_flash: 0,
             executed_ops: 0,
             sfx_played: Vec::new(),
@@ -453,20 +465,37 @@ impl BattleState {
         self.party = party_members
             .into_iter()
             .enumerate()
-            .map(|(i, stats)| BattleUnit {
-                slot: i,
-                alive: stats.hp > 0,
-                defending: false,
-                stats,
-                atb: (i as u32) * 12000 + 20000,
-                monster_id: None,
-                exp_reward: 0,
-                gil_reward: 0,
-                ai_script: Vec::new(),
-                ai_pc: 0,
-                x: 184 + (i as i16) * 8,
-                y: 88 + (i as i16) * 24,
-                is_magitek: is_magitek_opening,
+            .map(|(i, mut stats)| {
+                if (stats.relic_flags & crate::rules::RELIC_AUTO_HASTE) != 0 {
+                    stats.status |= 0x0800;
+                }
+                if (stats.relic_flags & crate::rules::RELIC_AUTO_REGEN) != 0 {
+                    stats.status |= 0x0002_0000;
+                }
+                if (stats.relic_flags & crate::rules::RELIC_AUTO_SHELL) != 0 {
+                    stats.status |= 0x0010_0000;
+                }
+                if (stats.relic_flags & crate::rules::RELIC_AUTO_SAFE) != 0 {
+                    stats.status |= 0x0040_0000;
+                }
+                if (stats.relic_flags & crate::rules::RELIC_AUTO_REFLECT) != 0 {
+                    stats.status |= 0x0080_0000;
+                }
+                BattleUnit {
+                    slot: i,
+                    alive: stats.hp > 0,
+                    defending: false,
+                    stats,
+                    atb: (i as u32) * 12000 + 20000,
+                    monster_id: None,
+                    exp_reward: 0,
+                    gil_reward: 0,
+                    ai_script: Vec::new(),
+                    ai_pc: 0,
+                    x: 184 + (i as i16) * 8,
+                    y: 88 + (i as i16) * 24,
+                    is_magitek: is_magitek_opening,
+                }
             })
             .collect();
 
@@ -753,9 +782,17 @@ impl BattleState {
                         self.last_sfx = Some(0x20);
                     } else if input.just_pressed_a() {
                         if let Some(&spell_id) = spells.get(self.cursor_sub) {
-                            let mp_cost = AttackProp::decode(rom, spell_id as usize)
+                            let base_mp = AttackProp::decode(rom, spell_id as usize)
                                 .map(|a| a.mp_cost as i32)
                                 .unwrap_or(0);
+                            let mp_cost = if (self.party[slot].stats.relic_flags
+                                & crate::rules::RELIC_ECONOMIZER)
+                                != 0
+                            {
+                                1.min(base_mp.max(1))
+                            } else {
+                                base_mp
+                            };
                             if self.party[slot].stats.mp >= mp_cost {
                                 let is_heal = matches!(spell_id, 0x2D | 0x2E | 0x2F | 0x30 | 0x31);
                                 self.cursor_target = if is_heal {
@@ -875,37 +912,55 @@ impl BattleState {
                     } else if input.just_pressed_a() {
                         match action {
                             BattleAction::Attack(atk_id) => {
-                                // Deduct MP for magical spells
+                                // Deduct MP for magical spells (Economizer reduces MP cost to 1)
                                 if atk_id != 0xEF && !self.party[slot].is_magitek {
-                                    let mp_cost = AttackProp::decode(rom, atk_id as usize)
+                                    let base_mp = AttackProp::decode(rom, atk_id as usize)
                                         .map(|a| a.mp_cost as i32)
                                         .unwrap_or(0);
+                                    let mp_cost = if (self.party[slot].stats.relic_flags
+                                        & crate::rules::RELIC_ECONOMIZER)
+                                        != 0
+                                    {
+                                        1.min(base_mp.max(1))
+                                    } else {
+                                        base_mp
+                                    };
                                     self.party[slot].stats.mp =
                                         (self.party[slot].stats.mp - mp_cost).max(0);
                                 }
-                                let target_idx = if target_party {
-                                    self.cursor_target.min(self.party.len().saturating_sub(1))
+                                let rf = self.party[slot].stats.relic_flags;
+                                let hit_count = if atk_id == 0xEF && !target_party {
+                                    let mult_genji = if (rf & crate::rules::RELIC_GENJI_GLOVE) != 0 { 2 } else { 1 };
+                                    let mult_offer = if (rf & crate::rules::RELIC_OFFERING) != 0 { 4 } else { 1 };
+                                    mult_genji * mult_offer
                                 } else {
-                                    if self
+                                    1
+                                };
+                                for _ in 0..hit_count {
+                                    let target_idx = if target_party {
+                                        self.cursor_target.min(self.party.len().saturating_sub(1))
+                                    } else if self
                                         .enemies
                                         .get(self.cursor_target)
                                         .map(|e| e.alive)
                                         .unwrap_or(false)
                                     {
                                         self.cursor_target
+                                    } else if let Some(next_e) = self.enemies.iter().position(|e| e.alive) {
+                                        next_e
                                     } else {
-                                        self.enemies.iter().position(|e| e.alive).unwrap_or(0)
-                                    }
-                                };
-                                self.execute_attack_targeted(
-                                    rom,
-                                    true,
-                                    slot,
-                                    target_party,
-                                    target_idx,
-                                    atk_id,
-                                    rules,
-                                );
+                                        break;
+                                    };
+                                    self.execute_attack_targeted(
+                                        rom,
+                                        true,
+                                        slot,
+                                        target_party,
+                                        target_idx,
+                                        atk_id,
+                                        rules,
+                                    );
+                                }
                             }
                             BattleAction::Item(item_id) => {
                                 if let Some(pos) =
@@ -1442,6 +1497,16 @@ impl BattleState {
         }
 
         self.anim_vm = BattleAnimVm::start_from_rom(rom, attack_id, anim_prop.as_ref());
+        let (vfx_x, vfx_y) = if !target_is_party {
+            let def = &self.enemies[target_idx];
+            (def.x, def.y)
+        } else {
+            let def = &self.party[target_idx];
+            (def.x, def.y)
+        };
+        self.anim_vm.target_x = vfx_x;
+        self.anim_vm.target_y = vfx_y;
+        self.anim_vm.element = atk_prop.as_ref().map(|a| a.element).unwrap_or(0);
         self.last_sfx = Some(self.anim_vm.sfx1);
 
         // Spawn floating damage/heal number over the target on BG3
@@ -1712,6 +1777,56 @@ impl BattleState {
             }
         }
 
+        // Animated multi-sprite OAM spell VFX driven by BattleAnimVm (`AttackAnimScript` frame & offset)
+        if self.anim_vm.active && oam_i + 4 <= 128 {
+            let elem_c = match self.anim_vm.element {
+                e if (e & 0x01) != 0 => [0x0000, 0x001F, 0x025F, 0x7FFF], // Fire: red/orange/white
+                e if (e & 0x02) != 0 => [0x0000, 0x7E00, 0x7FA0, 0x7FFF], // Ice: blue/cyan/white
+                e if (e & 0x04) != 0 => [0x0000, 0x03FF, 0x03DF, 0x7FFF], // Bolt: yellow/gold/white
+                e if (e & 0x08) != 0 => [0x0000, 0x6018, 0x7C1F, 0x7FFF], // Poison/Dark: purple
+                _ => [0x0000, 0x03E0, 0x7FFF, 0x7FFF],                    // Neutral/Heal: bright white/green
+            };
+            let pal_base = 128 + 7 * 16;
+            ppu.cgram[pal_base] = elem_c[0];
+            ppu.cgram[pal_base + 1] = elem_c[1];
+            ppu.cgram[pal_base + 2] = elem_c[2];
+            ppu.cgram[pal_base + 3] = elem_c[3];
+            let vfx_tile_base = (VRAM_BATTLE_OBJ_CHR as usize) + 0xF0 * 16;
+            let patterns: [[u8; 8]; 4] = [
+                [0x18, 0x3C, 0x7E, 0xFF, 0xFF, 0x7E, 0x3C, 0x18],
+                [0x81, 0x42, 0x3C, 0x7E, 0x7E, 0x3C, 0x42, 0x81],
+                [0x18, 0x18, 0xFF, 0xFF, 0xFF, 0xFF, 0x18, 0x18],
+                [0x3C, 0x66, 0xC3, 0x99, 0x99, 0xC3, 0x66, 0x3C],
+            ];
+            for (f, pat) in patterns.iter().enumerate() {
+                let w = vfx_tile_base + f * 16;
+                for row in 0..8 {
+                    let b = pat[row];
+                    ppu.vram[w + row] = (b as u16) | (((b & 0x7E) as u16) << 8);
+                    ppu.vram[w + 8 + row] = 0;
+                }
+            }
+            let cx = self.anim_vm.target_x + self.anim_vm.offset_x;
+            let cy = self.anim_vm.target_y + self.anim_vm.offset_y;
+            let phase = (self.anim_vm.current_frame as usize + self.anim_vm.frames_left as usize) & 3;
+            let spread = 4 + ((self.anim_vm.frames_left as i16) & 7);
+            let offsets = [(-spread, -spread), (spread, -spread), (-spread, spread), (spread, spread)];
+            for (k, (dx, dy)) in offsets.into_iter().enumerate() {
+                ppu.oam[oam_i] = OamEntry {
+                    x: (cx + dx).clamp(0, 247),
+                    y: (cy + dy).clamp(0, 215),
+                    tile: 0xF0 + ((phase + k) & 3) as u16,
+                    palette: 7,
+                    priority: 3,
+                    hflip: (k & 1) != 0,
+                    vflip: (k & 2) != 0,
+                    large: false,
+                    visible: true,
+                };
+                oam_i += 1;
+            }
+        }
+
         // Exact SNES FF6 split battle status window (`btlgfx/menu.asm`):
         // left pane lists alive enemy names, right pane lists party names & current HP.
         let target_party_opt = match self.ui_phase {
@@ -1872,6 +1987,8 @@ fn monster_to_unit(
             esper: None,
             spell_progress: Vec::new(),
             morph_active: false,
+            relic_flags: 0,
+            immune_status: 0,
         },
         atb: (slot as u32) * 8000,
         alive: m.hp > 0,

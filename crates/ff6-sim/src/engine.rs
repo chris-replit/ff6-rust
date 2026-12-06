@@ -643,6 +643,7 @@ impl Ff6Engine {
                     &self.inventory,
                 );
                 if !self.menu.active {
+                    self.sync_party_equipment();
                     self.mode = GameMode::Field;
                 }
             }
@@ -706,7 +707,11 @@ impl Ff6Engine {
     }
 
     fn tick_field_walk_input(&mut self) {
-        let speed = 2.0f32;
+        let has_sprint = self
+            .party
+            .iter()
+            .any(|m| (m.relic_flags & crate::rules::RELIC_SPRINT_SHOES) != 0);
+        let speed = if has_sprint { 4.0f32 } else { 2.0f32 };
         let mut next_x = self.field.party_x;
         let mut next_y = self.field.party_y;
         let mut moved = false;
@@ -784,7 +789,12 @@ impl Ff6Engine {
                 return;
             }
             // Real ROM step-counter random encounters (`MapProp.random_battles` + `$CF/5600` + `$CF/4800`)
-            if self.field.random_battles {
+            // Suppressed when any party member equips Moogle Charm (`RELIC_MOOGLE_CHARM`)
+            let has_moogle_charm = self
+                .party
+                .iter()
+                .any(|m| (m.relic_flags & crate::rules::RELIC_MOOGLE_CHARM) != 0);
+            if self.field.random_battles && !has_moogle_charm {
                 self.field.encounter_accum = self.field.encounter_accum.saturating_add(192);
                 if self.field.encounter_accum >= 4096 {
                     self.field.encounter_accum = 0;
@@ -978,8 +988,14 @@ impl Ff6Engine {
                 return;
             }
             // 2. Real ROM 8x8 sector World Map random encounters (`WorldBattleGroup`, $CF/5400)
-            self.field.encounter_accum = self.field.encounter_accum.saturating_add(160);
-            if self.field.encounter_accum >= 4096 {
+            let has_moogle_charm = self
+                .party
+                .iter()
+                .any(|m| (m.relic_flags & crate::rules::RELIC_MOOGLE_CHARM) != 0);
+            if !has_moogle_charm {
+                self.field.encounter_accum = self.field.encounter_accum.saturating_add(160);
+            }
+            if !has_moogle_charm && self.field.encounter_accum >= 4096 {
                 self.field.encounter_accum = 0;
                 if let Ok(forms) = ff6_rom::battle::decode_world_encounter_formations(
                     &self.rom,
@@ -1160,6 +1176,19 @@ impl Ff6Engine {
         }
     }
 
+    /// Sync equipped weapon, armor, shield, helmet, and relics from `menu.loadouts` into `party` stats.
+    pub fn sync_party_equipment(&mut self) {
+        for (i, member) in self.party.iter_mut().enumerate() {
+            if let Some(lo) = self.menu.loadouts.get(i) {
+                crate::rules::apply_loadout_from_rom(
+                    &self.rom,
+                    member,
+                    [lo.r_hand, lo.l_hand, lo.helmet, lo.armor, lo.relic1, lo.relic2],
+                );
+            }
+        }
+    }
+
     pub fn rebuild_active_party(&mut self) {
         let mut next = Vec::new();
         for (cid, &pid) in self.party_assignments.iter().enumerate() {
@@ -1286,6 +1315,8 @@ fn build_full_roster(rom: &Rom) -> Vec<CombatantStats> {
                 esper: None,
                 spell_progress: vec![0u8; 54],
                 morph_active: false,
+                relic_flags: 0,
+                immune_status: 0,
             }
         })
         .collect()
@@ -1325,6 +1356,8 @@ fn build_opening_party(rom: &Rom) -> Vec<CombatantStats> {
                 esper: None,
                 spell_progress: vec![0u8; 54],
                 morph_active: false,
+                relic_flags: 0,
+                immune_status: 0,
             }
         })
         .collect()

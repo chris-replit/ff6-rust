@@ -629,3 +629,49 @@ fn phase7_learned_spells_esper_summon_special_submenus_status_and_wor_terrain() 
     assert_eq!(engine.battle.enemies[0].stats.hp, enemy_hp, "Reflect must bounce Fire away from reflected enemy");
     assert!(engine.battle.combat_log.iter().any(|l| l.contains("reflected")));
 }
+
+#[test]
+fn phase8_relics_equipment_stats_and_animated_spell_vfx() {
+    let rom = load_vanilla_rom();
+    let mut engine = Ff6Engine::new_with_apu(rom, false);
+
+    // 1. Real ROM Relic decoding: Economizer (0xCE) + Marvel Shoes (0xE0) + Offering (0xD3) + Sprint Shoes (0xE6) + Moogle Charm (0xDE)
+    engine.menu.loadouts[0].relic1 = Some(0xCE); // Economizer (1 MP spells)
+    engine.menu.loadouts[0].relic2 = Some(0xE0); // Marvel Shoes (Auto-Haste/Regen/Safe/Shell)
+    engine.sync_party_equipment();
+    assert_ne!(engine.party[0].relic_flags & ff6_sim::rules::RELIC_ECONOMIZER, 0);
+    assert_ne!(engine.party[0].relic_flags & ff6_sim::rules::RELIC_AUTO_HASTE, 0);
+    assert_ne!(engine.party[0].relic_flags & ff6_sim::rules::RELIC_AUTO_REGEN, 0);
+
+    // 2. Auto-Haste/Regen/Safe/Shell active at battle start + Animated OAM Spell VFX during BattleAnimVm
+    engine.battle.start_formation(&engine.rom, 0x0024, engine.party.clone(), false);
+    assert_ne!(engine.battle.party[0].stats.status & 0x0800, 0, "Marvel Shoes must grant Auto-Haste");
+    assert_ne!(engine.battle.party[0].stats.status & 0x0002_0000, 0, "Marvel Shoes must grant Auto-Regen");
+
+    engine.battle.execute_attack_targeted(&engine.rom, true, 0, false, 0, 0x00, &ff6_sim::rules::VanillaRuleset);
+    assert!(engine.battle.anim_vm.active, "Casting Fire must activate BattleAnimVm");
+    engine.battle.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &engine.inventory);
+    let vfx_oam_count = engine.ppu.oam.iter().filter(|o| (0xF0..=0xF3).contains(&o.tile)).count();
+    assert_eq!(vfx_oam_count, 4, "Active BattleAnimVm must render 4 animated OAM spell VFX sprites");
+
+    // 3. Sprint Shoes (2x field walk speed) & Moogle Charm (suppresses random encounters)
+    engine.menu.loadouts[0].relic1 = Some(0xE6); // Sprint Shoes
+    engine.menu.loadouts[0].relic2 = Some(0xDE); // Moogle Charm
+    engine.sync_party_equipment();
+    assert_ne!(engine.party[0].relic_flags & ff6_sim::rules::RELIC_SPRINT_SHOES, 0);
+    assert_ne!(engine.party[0].relic_flags & ff6_sim::rules::RELIC_MOOGLE_CHARM, 0);
+
+    engine.mode = GameMode::Field;
+    engine.event_vm.active = false;
+    engine.field.dialog = None;
+    engine.field.mode7_march.active = false;
+    engine.field.world_map.active = false;
+    engine.field.load_map(&engine.rom, &mut engine.ppu, 20, 38, 55, 2);
+    let start_y = engine.field.party_y;
+    engine.field.encounter_accum = 4050;
+    let mut down = Joypad::default();
+    down.down = true;
+    engine.tick(down);
+    assert!((engine.field.party_y - start_y - 4.0).abs() < 0.01, "Sprint Shoes must double walk speed to 4.0 px/frame");
+    assert_eq!(engine.mode, GameMode::Field, "Moogle Charm must suppress field random encounters");
+}
