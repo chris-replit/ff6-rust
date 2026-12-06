@@ -1391,8 +1391,8 @@ fn phase19_config_live_wiring_title_opening_and_mode7_airship_wor() {
         engine.tick(ff6_sim::input::Joypad::default());
     }
     assert!(
-        engine.ppu.bg[1].vofs > 0,
-        "Title BG2 flames must animate smoothly after frame 2"
+        engine.ppu.bg[1].hofs > 0 && engine.ppu.bg[1].vofs == 0,
+        "Title BG2 flames must shimmer horizontally inside the logo stencil without rising above it"
     );
 
     // 2. Narshe Snowfield Mode 7 Opening Credits activate cleanly after frame 240
