@@ -55,22 +55,15 @@ pub fn probe(e: &Ff6Engine) -> Value {
     });
     match module {
         "field" => {
-            if let Some(d) = &e.field.dialog {
-                // Same "is the current page fully shown" test the engine applies on an A press.
-                let pages = ff6_sim::field::split_dialog_pages(&d.text);
-                let wrap = if d.bottom_window { 28 } else { 30 };
-                let page = pages.get(d.page_idx).map(|s| s.as_str()).unwrap_or("");
-                let len = ff6_sim::field::format_dialog_for_display(page, wrap, &e.field.char_names)
-                    .chars()
-                    .count();
-                p["dialog_id"] = json!(d.dialog_id);
-                p["dialog_wait"] = json!(d.wait_for_input && d.revealed_chars >= len);
-                p["dialog_progress"] = json!(d.page_idx * 65536 + d.revealed_chars);
+            // Same variables `ff6_probe.probe` reads: `$0568`, `$BA`, `$D0`, `$D3`, `$C9`, `$CF`.
+            let d = &e.field.dlg;
+            if d.flags != 0 || d.window != 0 {
+                p["dialog_id"] = json!(d.index);
+                p["dialog_wait"] = json!(d.key_state == 1);
+                p["dialog_progress"] = json!((d.text_ptr & 0xFFFF) * 256 + d.buf_pos as u32);
             }
             p["player_control"] = json!(
-                (!e.event_vm.active || e.event_vm.user_controlled)
-                    && e.field.dialog.is_none()
-                    && e.field.fade_level >= 15
+                (!e.event_vm.active || e.event_vm.user_controlled) && d.flags == 0 && e.field.fade_level >= 15
             );
         }
         "battle" => {
@@ -156,6 +149,23 @@ pub fn field_state(e: &Ff6Engine) -> Value {
         "bg2_scroll": [f.bg2_scroll().0, f.bg2_scroll().1],
         "player_px": [f.party_x as i32, f.party_y as i32],
         "player_tile": [(f.party_x / 16.0).floor() as i32, (f.party_y / 16.0).floor() as i32],
+        "dialog": {
+            "window": f.dlg.window,
+            "open_step": f.dlg.open_step,
+            "window_y": f.dlg.window_y,
+            "text_only": f.dlg.text_only,
+            "flags": f.dlg.flags,
+            "pause": f.dlg.pause,
+            "key_timer": f.dlg.key_timer,
+            "text_x": f.dlg.text_x,
+            "tile_ptr": f.dlg.tile_ptr,
+            "text_ptr": f.dlg.text_ptr,
+            "buf_pos": f.dlg.buf_pos,
+            "clear_region": f.dlg.clear_region,
+            "key_state": f.dlg.key_state,
+            "choice": f.dlg.choice,
+            "num_choices": f.dlg.num_choices,
+        },
     })
 }
 

@@ -81,7 +81,8 @@ fn hdma_per_scanline_scroll_and_color_math_half_blend() {
         ppu.vram[0x0400 + t] = 0x0401;
     }
 
-    // Enable half-add color math on BG1 with subscreen BG2 -> purple (127, 0, 127)
+    // Enable half-add color math on BG1 with subscreen BG2 -> purple. Colour math works on the
+    // 5-bit channels: (31 + 0) >> 1 = 15, which is 123 when expanded to 8 bits.
     ppu.color_math = ColorMathState {
         add_subscreen: true,
         subtract: false,
@@ -96,7 +97,7 @@ fn hdma_per_scanline_scroll_and_color_math_half_blend() {
 
     let mut fb = vec![0u8; FRAMEBUFFER_LEN];
     ppu.render_frame(&mut fb);
-    assert_eq!(pixel(&fb, 10, 10), [127, 0, 127, 255]);
+    assert_eq!(pixel(&fb, 10, 10), [123, 0, 123, 255]);
     let bot = pixel(&fb, 10, 150);
     assert!(bot[0] < 70 && bot[0] > 50 && bot[2] == bot[0], "HDMA brightness split failed: {bot:?}");
 }

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     battle::BattleState,
     event_vm::{EventVm, VmEffect, NEW_GAME_EVENT_OFFSET},
-    field::{DialogWindow, FieldState},
+    field::FieldState,
     input::{InputState, Joypad},
     menu::MenuState,
     rules::{CombatRuleset, CombatantStats, VanillaRuleset},
@@ -60,6 +60,10 @@ pub struct EngineSnapshot {
     pub mod_data: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub treasure_bits: Vec<u8>,
+    /// VRAM `$3800..$4800`: the dialog text graphics and the dialog window/text tilemaps. The
+    /// text drawn so far exists only there, so it has to travel with the dialog state.
+    #[serde(default)]
+    pub dialog_vram: Vec<u16>,
 }
 
 pub struct Ff6Engine {
@@ -155,7 +159,15 @@ impl Ff6Engine {
             title_assets,
             title_opening_assets,
         };
-        engine.field.char_names = engine.roster.iter().map(|c| c.name.clone()).collect();
+        engine.field.dlg = crate::dialog::Dialog::new(&engine.rom);
+        // The roster starts with the ROM's default names, so the dialog names (`$1602 + n*$25`)
+        // start with the same `CharName` entries (`$C4/78C0`, 6 bytes each). The game itself
+        // only writes them with event command `$7F` (event.asm:1008).
+        for id in 0..16usize {
+            if let Ok(raw) = engine.rom.hirom_slice(0xC4_78C0 + (id as u32) * 6, 6) {
+                engine.field.dlg.char_names[id].copy_from_slice(raw);
+            }
+        }
         if let Ok(march) = ff6_rom::field::OpeningMarchAssets::decode(&engine.rom) {
             engine.field.mode7_march.rom_credits = march.credits;
         }
@@ -278,6 +290,9 @@ impl Ff6Engine {
         for (i, member) in self.party.iter_mut().enumerate() {
             if let Some(ch) = slot.character(i) {
                 if ch.max_hp > 0 {
+                    if let Some(slot) = self.field.dlg.char_names.get_mut(member.char_id as usize) {
+                        *slot = ch.name_raw;
+                    }
                     member.level = ch.level.max(1);
                     member.hp = ch.current_hp as i32;
                     member.max_hp = ch.max_hp as i32;
@@ -441,6 +456,7 @@ impl Ff6Engine {
             menu: self.menu.clone(),
             mod_data: self.mod_data.clone(),
             treasure_bits: self.treasure_bits.clone(),
+            dialog_vram: self.ppu.vram[0x3800..0x4800].to_vec(),
         }
     }
 
@@ -468,6 +484,8 @@ impl Ff6Engine {
         let saved_layer = self.field.party_layer;
         let saved_enc = self.field.encounter_accum;
         let saved_anim_counters = self.field.bg12_anim_counters;
+        // Loading the map re-initialises the dialog (init.asm:367-394); put the saved one back.
+        let saved_dlg = self.field.dlg.clone();
         let x = (saved_px / 16.0) as u8;
         let y = (saved_py / 16.0) as u8;
         let facing = self.field.party_facing;
@@ -479,6 +497,10 @@ impl Ff6Engine {
         self.field.party_layer = saved_layer;
         self.field.encounter_accum = saved_enc;
         self.field.bg12_anim_counters = saved_anim_counters;
+        self.field.dlg = saved_dlg;
+        if snap.dialog_vram.len() == 0x1000 {
+            self.ppu.vram[0x3800..0x4800].copy_from_slice(&snap.dialog_vram);
+        }
         self.field.upload_bg_anim_tiles(&self.rom, &mut self.ppu);
         if self.mode == GameMode::Battle {
             self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
@@ -707,18 +729,15 @@ impl Ff6Engine {
             let cx = self.field.camera_x;
             let cy = self.field.camera_y;
             let facing = self.field.party_facing;
-            let dialog = self.field.dialog.clone();
             self.field.load_map(&self.rom, &mut self.ppu, map_id, (px / 16.0) as u8, (py / 16.0) as u8, facing);
             self.field.party_x = px;
             self.field.party_y = py;
             self.field.camera_x = cx;
             self.field.camera_y = cy;
-            self.field.dialog = dialog;
         }
     }
 
     fn tick_field(&mut self) {
-        self.field.msg_speed = self.menu.config.msg_speed;
         if self.field.mode7_march.active && self.input.just_pressed_start() {
             self.field.request_skip_mode7_march();
         }
@@ -731,46 +750,31 @@ impl Ff6Engine {
             self.log("mode7_end", "Mode 7 Magitek March completed");
         }
 
-        let mut cursor_sfx = false;
-        if let Some(dlg) = &mut self.field.dialog {
-            if dlg.num_choices > 1 {
-                if self.input.just_pressed_down() {
-                    dlg.choice_cursor = (dlg.choice_cursor + 1) % dlg.num_choices;
-                    cursor_sfx = true;
-                } else if self.input.just_pressed_up() {
-                    dlg.choice_cursor = (dlg.choice_cursor + dlg.num_choices - 1) % dlg.num_choices;
-                    cursor_sfx = true;
-                }
-            }
-            if self.input.just_pressed_a() && dlg.frames_shown >= 4 {
-                let pages = crate::field::split_dialog_pages(&dlg.text);
-                let wrap_width = if dlg.bottom_window { 28 } else { 30 };
-                let cur_page = pages.get(dlg.page_idx).map(|s| s.as_str()).unwrap_or("");
-                let cur_len = crate::field::format_dialog_for_display(cur_page, wrap_width, &self.field.char_names).chars().count();
-                if dlg.revealed_chars < cur_len {
-                    dlg.revealed_chars = cur_len;
-                } else if dlg.page_idx + 1 < pages.len() {
-                    dlg.page_idx += 1;
-                    dlg.revealed_chars = 0;
-                    cursor_sfx = true;
-                } else {
-                    let chosen = dlg.choice_cursor;
-                    self.field.dialog = None;
-                    self.event_vm.on_dialog_closed(chosen);
-                    cursor_sfx = true;
-                }
-            }
-        }
-        if cursor_sfx {
-            self.play_sfx(0x20);
-        }
+        // Dialog text transfers the NMI makes at the start of the frame (reset.asm:260-262).
+        self.field.dlg.nmi(&self.rom, &mut self.ppu.vram);
 
-        let effects = self.event_vm.tick(&self.rom);
+        let effects = self.event_vm.tick(&self.rom, &mut self.field.dlg);
         for eff in effects {
             self.apply_vm_effect(eff);
         }
 
-        if !self.event_vm.active && self.field.dialog.is_none() && !self.field.mode7_march.active {
+        // `UpdateDlgText` then `UpdateDlgWindow` (reset.asm:126-127). `$06` bit 7 is the A button,
+        // `$07 & $0F` the direction pad (right 1, left 2, down 4, up 8).
+        if !self.field.mode7_march.active && !self.field.world_map.active {
+            let h = self.input.held;
+            let dir = (h.right as u8) | ((h.left as u8) << 1) | ((h.down as u8) << 2) | ((h.up as u8) << 3);
+            self.field.dlg.update_dlg_text(&self.rom, h.a, dir);
+            for (i, c) in self.field.dlg.font_cgram() {
+                self.ppu.cgram[i] = c;
+            }
+            // `$1ed8 & 1`: fade bars from the ending.
+            let fade_bars = self.event_vm.event_bits[0x58] & 1 != 0;
+            self.field.dlg.update_dlg_window(&self.rom, fade_bars);
+        }
+
+        // The player has no control while an event runs or the dialog window is open
+        // (player.asm:150-161).
+        if !self.event_vm.active && self.field.dlg.window == 0 && !self.field.mode7_march.active {
             if self.input.just_pressed_x() {
                 self.menu.open_main();
                 self.mode = GameMode::Menu;
@@ -955,37 +959,24 @@ impl Ff6Engine {
                     self.set_treasure_bit(chest.bit_id as usize, true);
                     self.play_sfx(0x20);
                     match chest.kind {
+                        // `CheckTreasure` (player.asm:800-853): the chest only sets up the text
+                        // variables and starts one of the treasure events, which show the dialog.
                         TreasureKind::Gil(amt) => {
                             self.gil = self.gil.saturating_add(amt).min(9_999_999);
-                            self.field.dialog = Some(crate::field::DialogWindow {
-                                dialog_id: 0,
-                                text: format!("Found {amt} GP!"),
-                                revealed_chars: 32,
-                                frames_shown: 0,
-                                page_idx: 0,
-                                wait_for_input: true,
-                                bottom_window: true,
-                                choice_cursor: 0,
-                                num_choices: 0,
-                            });
+                            // `HexToDec` (reset.asm:403): 8 decimal digits of the amount into `$0754..`.
+                            let mut v = amt;
+                            for d in self.field.dlg.dec_digits.iter_mut().rev() {
+                                *d = (v % 10) as u8;
+                                v /= 10;
+                            }
+                            self.event_vm.start_event(crate::event_vm::TREASURE_GIL_EVENT_OFFSET);
                             self.log("treasure", format!("gil={amt} bit={}", chest.bit_id));
                         }
                         TreasureKind::Item(item_id) => {
+                            self.field.dlg.item_index = item_id;
                             self.add_inventory_item(item_id, 1);
-                            let item_name = ff6_rom::battle::decode_item_name(&self.rom, item_id as usize)
-                                .unwrap_or_else(|_| format!("item #{item_id:02X}"));
-                            self.field.dialog = Some(crate::field::DialogWindow {
-                                dialog_id: 0,
-                                text: format!("Received {item_name}!"),
-                                revealed_chars: 32,
-                                frames_shown: 0,
-                                page_idx: 0,
-                                wait_for_input: true,
-                                bottom_window: true,
-                                choice_cursor: 0,
-                                num_choices: 0,
-                            });
-                            self.log("treasure", format!("item={item_id:#04X} ({item_name}) bit={}", chest.bit_id));
+                            self.event_vm.start_event(crate::event_vm::TREASURE_ITEM_EVENT_OFFSET);
+                            self.log("treasure", format!("item={item_id:#04X} bit={}", chest.bit_id));
                         }
                         TreasureKind::Monster(form_id) => {
                             self.battle.start_formation(
@@ -999,17 +990,7 @@ impl Ff6Engine {
                             self.log("treasure", format!("monster_box form={form_id} bit={}", chest.bit_id));
                         }
                         TreasureKind::Empty => {
-                            self.field.dialog = Some(crate::field::DialogWindow {
-                                dialog_id: 0,
-                                text: "Empty!".to_string(),
-                                revealed_chars: 6,
-                                frames_shown: 0,
-                                page_idx: 0,
-                                wait_for_input: true,
-                                bottom_window: true,
-                                choice_cursor: 0,
-                                num_choices: 0,
-                            });
+                            self.event_vm.start_event(crate::event_vm::TREASURE_EMPTY_EVENT_OFFSET);
                         }
                     }
                     return;
@@ -1258,21 +1239,6 @@ impl Ff6Engine {
                 }
                 self.log("map", format!("map_id={map_id} xy=({x},{y})"));
             }
-            VmEffect::ShowDialog { dialog_id, text, wait_for_input, bottom_window } => {
-                self.log("dialog", format!("id={dialog_id}: {}", text.chars().take(48).collect::<String>()));
-                let num_choices = if text.contains('\n') { 2 } else { 0 };
-                self.field.dialog = Some(DialogWindow {
-                    dialog_id,
-                    text,
-                    revealed_chars: 0,
-                    page_idx: 0,
-                    wait_for_input,
-                    bottom_window,
-                    frames_shown: 0,
-                    choice_cursor: 0,
-                    num_choices,
-                });
-            }
             VmEffect::PlaySong { song_id, .. } => self.play_song(song_id),
             VmEffect::FadeOutSong { .. } => self.log("song_fade", "Fade out BGM"),
             VmEffect::PlaySfx { sfx_id } => self.play_sfx(sfx_id),
@@ -1283,7 +1249,6 @@ impl Ff6Engine {
                 self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
                 // EventCmd_4d saves the scroll centre tile `$0541` to `$1F66` (field/event.asm:1749-1750).
                 self.field.saved_scroll_tile = self.field.scroll_tile();
-                self.field.dialog = None;
                 self.mode = GameMode::Battle;
                 // Exact `field/battle.asm:28-32`: play SFX::BATTLE_SFX ($C0/C0F7) unless bit 6 ($40) of $078a disables it
                 if (bg_override & 0x40) == 0 {
@@ -1508,6 +1473,13 @@ impl Ff6Engine {
                 self.log("init_char_prop", format!("Char #{char_id} initialized from CharProp #{prop_id}"));
             }
             VmEffect::SetCharName { char_id, name_id } => {
+                // `EventCmd_7f` (event.asm:1008): 6 name bytes from `CharName` to `$1602 + n*$25`.
+                if let (Some(slot), Ok(raw)) = (
+                    self.field.dlg.char_names.get_mut(char_id as usize),
+                    self.rom.hirom_slice(0xC4_78C0 + (name_id as u32) * 6, 6),
+                ) {
+                    slot.copy_from_slice(raw);
+                }
                 if let Ok(name) = ff6_rom::battle::read_char_name(&self.rom, name_id as usize) {
                     if !name.is_empty() {
                         if let Some(m) = self.party.iter_mut().find(|m| m.char_id == char_id) {
@@ -1515,9 +1487,6 @@ impl Ff6Engine {
                         }
                         if let Some(m) = self.roster.iter_mut().find(|m| m.char_id == char_id) {
                             m.name = name.clone();
-                        }
-                        if let Some(slot_name) = self.field.char_names.get_mut(char_id as usize) {
-                            *slot_name = name;
                         }
                     }
                 }

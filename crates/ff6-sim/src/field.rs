@@ -21,6 +21,7 @@ use ff6_rom::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::dialog::Dialog;
 use crate::event_vm::EventActor;
 
 // Hardware-aligned VRAM word-address layout for Mode 1 rendering (32K words = 64 KB):
@@ -37,22 +38,14 @@ pub const VRAM_BG1_MAP: u16 = 0x6000;
 pub const VRAM_BG2_MAP: u16 = 0x6800;
 pub const VRAM_BG3_MAP: u16 = 0x7000;
 
-/// Active dialog/caption window rendered on BG3 (stays visible even during BG1/BG2 fades!).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DialogWindow {
-    pub dialog_id: u16,
-    pub text: String,
-    pub revealed_chars: usize,
-    #[serde(default)]
-    pub page_idx: usize,
-    pub wait_for_input: bool,
-    pub bottom_window: bool,
-    pub frames_shown: u32,
-    #[serde(default)]
-    pub choice_cursor: u8,
-    #[serde(default)]
-    pub num_choices: u8,
-}
+// Field maps use the game's own layout, because the dialog window owns `$2E00` (window graphics),
+// `$3800..$4000` (text graphics) and `$4000..$4800` (window and text tilemaps):
+// BG1/BG2/BG3 tilemaps from `InitMosaicHDMATbl` (hdma.asm:649-668: `$48`, `$50`, `$58`), sprite
+// graphics at `$6000`.
+pub const FIELD_BG1_MAP: u16 = 0x4800;
+pub const FIELD_BG2_MAP: u16 = 0x5000;
+pub const FIELD_BG3_MAP: u16 = 0x5800;
+pub const FIELD_OBJ_CHR: u16 = 0x6000;
 
 /// Mode 7 Magitek March cutscene state.
 /// Exact port of `OpeningLoop` (`reference/ff6disasm/src/cutscene/opening.asm`).
@@ -255,9 +248,9 @@ pub struct FieldState {
     pub fade_target: u8,
     pub fade_speed: u8,
     pub mosaic_reg: u8, // $2106
-    pub dialog: Option<DialogWindow>,
+    /// Dialog text and window state (`field/text.asm`, `field/window.asm`).
     #[serde(default)]
-    pub msg_speed: u8,
+    pub dlg: Dialog,
     pub mode7_march: Mode7MarchState,
     pub world_map: WorldMapState,
     pub map_palette_id: u8,
@@ -304,9 +297,6 @@ pub struct FieldState {
     pub bg12_anim_counters: [u16; 8],
     #[serde(skip)]
     pub bg12_anim_set: Option<MapBgAnimSet>,
-    /// Live character names (indexed by `char_id 0..14`) synced from ROM `CharName` (`$C4/78C0`) + `$7F` renames.
-    #[serde(default)]
-    pub char_names: Vec<String>,
 }
 
 impl Default for FieldState {
@@ -336,8 +326,7 @@ impl Default for FieldState {
             fade_target: 15,
             fade_speed: 1,
             mosaic_reg: 0,
-            dialog: None,
-            msg_speed: 3,
+            dlg: Dialog::default(),
             mode7_march: Mode7MarchState::default(),
             world_map: WorldMapState::default(),
             map_palette_id: 0,
@@ -372,7 +361,6 @@ impl Default for FieldState {
             bg12_anim_id: 0,
             bg12_anim_counters: [0; 8],
             bg12_anim_set: None,
-            char_names: Vec::new(),
         }
     }
 }
@@ -663,7 +651,7 @@ impl FieldState {
             let oy1 = vofs.div_euclid(16).rem_euclid(self.bg1_height_tiles.max(1) as i32) as usize;
             Self::upload_bg_layer_from_rom(
                 ppu,
-                VRAM_BG1_MAP,
+                FIELD_BG1_MAP,
                 &self.bg1_layout,
                 &self.bg1_tileset,
                 self.bg1_width_tiles,
@@ -678,7 +666,7 @@ impl FieldState {
             let oy2 = (ppu.bg[1].vofs).div_euclid(16).rem_euclid(self.bg2_height_tiles.max(1) as i32) as usize;
             Self::upload_bg_layer_from_rom(
                 ppu,
-                VRAM_BG2_MAP,
+                FIELD_BG2_MAP,
                 &self.bg2_layout,
                 &self.bg2_tileset,
                 self.bg2_width_tiles,
@@ -756,7 +744,7 @@ impl FieldState {
             // 3. Upload REAL ROM 4bpp MapGfx (`$DF/DB00`, 4 banks = 0x5000 bytes) into VRAM_BG12_CHR
             ppu.upload_vram_bytes(VRAM_BG12_CHR, &assets.vram_gfx);
 
-            // 4. Expand REAL ROM BG1 SubTilemap + MapTileset into 32x32 VRAM_BG1_MAP with real per-tile priority
+            // 4. Expand REAL ROM BG1 SubTilemap + MapTileset into 32x32 FIELD_BG1_MAP with real per-tile priority
             let bg1_w = 16usize << (prop.bg1_size[0] & 3);
             let bg1_h = 16usize << (prop.bg1_size[1] & 3);
             let bg2_w = 16usize << (prop.bg2_size[0] & 3);
@@ -768,7 +756,7 @@ impl FieldState {
             let bg1_oy = bg1_vofs.div_euclid(16).rem_euclid(bg1_h as i32) as usize;
             let (n1, p1) = Self::upload_bg_layer_from_rom(
                 ppu,
-                VRAM_BG1_MAP,
+                FIELD_BG1_MAP,
                 &assets.bg1_layout,
                 &assets.bg1_tileset,
                 bg1_w,
@@ -779,13 +767,13 @@ impl FieldState {
             self.rom_bg1_tiles = n1;
             self.bg1_high_priority_tiles = p1;
 
-            // 5. Expand REAL ROM BG2 SubTilemap + MapTileset into 32x32 VRAM_BG2_MAP at the BG2 scroll origin
+            // 5. Expand REAL ROM BG2 SubTilemap + MapTileset into 32x32 FIELD_BG2_MAP at the BG2 scroll origin
             let (bg2_hofs, bg2_vofs) = self.bg2_registers();
             let bg2_ox = bg2_hofs.div_euclid(16).rem_euclid(bg2_w as i32) as usize;
             let bg2_oy = bg2_vofs.div_euclid(16).rem_euclid(bg2_h as i32) as usize;
             let (n2, p2) = Self::upload_bg_layer_from_rom(
                 ppu,
-                VRAM_BG2_MAP,
+                FIELD_BG2_MAP,
                 &assets.bg2_layout,
                 &assets.bg2_tileset,
                 bg2_w,
@@ -810,24 +798,45 @@ impl FieldState {
             ppu.upload_vram_bytes(VRAM_BG3_CHR, font_bytes);
         }
 
-        // 7. Upload REAL ROM `vehicle.4bpp` (`$D8/3000`, Magitek Armor!) to VRAM_OBJ_CHR tiles 0..64,
+        // 7. Upload REAL ROM `vehicle.4bpp` (`$D8/3000`, Magitek Armor!) to FIELD_OBJ_CHR tiles 0..64,
         //    and REAL ROM `MapSpriteGfx` (`$C0/D0F2` + `$C0/D23C`, character/NPC sprites) to tiles 64..256!
         if let Ok(veh_bytes) = read_vehicle_gfx(rom) {
             let len = veh_bytes.len().min(0x0800); // 64 tiles = 0x0800 bytes
-            ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh_bytes[..len]);
+            ppu.upload_vram_bytes(FIELD_OBJ_CHR, &veh_bytes[..len]);
         }
         // Preload real ROM field character sprite sheets (Terra=0, Locke=1, Cyan=2, Shadow=3, Edgar=4, Sabin=5,
         // Celes=6, Strago=7, Relm=8, Setzer=9, Mog=10, Gau=11, Gogo=12, Umaro=13, Vicks=14, Wedge=15, Guards=16..23)
-        // Each slot gets 8 tiles (256 bytes = 128 VRAM words) starting at VRAM_OBJ_CHR + 0x0400 (tile 64)
+        // Each slot gets 8 tiles (256 bytes = 128 VRAM words) starting at FIELD_OBJ_CHR + 0x0400 (tile 64)
         for char_idx in 0..24u8 {
             if let Ok(tiles) = read_map_sprite_gfx(rom, char_idx, 8) {
-                let word_addr = VRAM_OBJ_CHR + 0x0400 + (char_idx as u16) * 128;
+                let word_addr = FIELD_OBJ_CHR + 0x0400 + (char_idx as u16) * 128;
                 ppu.upload_vram_bytes(word_addr, &tiles);
             }
         }
 
         // 8. Upload initial frame of real ROM animated BG1/BG2 tile banks (`MapBGAnimProp` / `MapAnimGfx`) to VRAM `$2800`
         self.upload_bg_anim_tiles(rom, ppu);
+
+        // The map's own BG3 layer is not ported; its tilemap is filled with a blank font tile.
+        for w in &mut ppu.vram[FIELD_BG3_MAP as usize..FIELD_BG3_MAP as usize + 0x400] {
+            *w = 0x00FF;
+        }
+
+        // 9. Dialog (init.asm:367-394): map name counter and window closed, then `InitDlgText`,
+        //    `InitDlgWindow` and `InitHDMA`.
+        self.dlg.map_title_counter = 0;
+        self.dlg.open_step = 0;
+        self.dlg.window = 0;
+        self.dlg.init_dlg_text(&mut ppu.vram);
+        let window_pal = self.dlg.init_dlg_window(rom, &mut ppu.vram);
+        ppu.cgram[121..128].copy_from_slice(&window_pal);
+        // `InitColorMath` (scroll.asm:62-86): `$50 = $22`, and `$4e`, `$51`, `$52` from
+        // `MapColorMath` (`$C0/FE00`, 3 bytes per mode).
+        let cm = 0xC0_FE00 + (prop.color_math_mode as u32) * 3;
+        let cgadsub = rom.hirom_u8(cm).expect("MapColorMath inside the ROM");
+        let tm = rom.hirom_u8(cm + 1).expect("MapColorMath inside the ROM") | 0x01;
+        let ts = rom.hirom_u8(cm + 2).expect("MapColorMath inside the ROM");
+        self.dlg.init_hdma(rom, 0x22, cgadsub, tm, ts);
     }
 
     /// Upload the current animated BG1/BG2 tile frames (`MapBGAnimProp` `$C0/91FF` + `MapAnimGfx` `$E6/0000`)
@@ -927,13 +936,6 @@ impl FieldState {
             }
         }
 
-        if let Some(dlg) = &mut self.dialog {
-            dlg.frames_shown += 1;
-            if dlg.revealed_chars < dlg.text.len() {
-                dlg.revealed_chars = (dlg.revealed_chars + 2).min(dlg.text.len());
-            }
-        }
-
         let mut mode7_finished = false;
         if self.mode7_march.active {
             self.mode7_march.frame += 1;
@@ -976,16 +978,16 @@ impl FieldState {
 
         ppu.bg_mode = 1;
         ppu.bg3_top_priority = true;
-        ppu.obj_chr_base = VRAM_OBJ_CHR;
+        ppu.obj_chr_base = FIELD_OBJ_CHR;
         // Real SNES field OAM uses 8x8 small sprites (for 16x24 characters/NPCs) and 16x16 large sprites (for 32x32 Magitek Armor).
         ppu.obj_small_size = 8;
         ppu.obj_large_size = 16;
 
-        ppu.bg[0].map_base = VRAM_BG1_MAP;
+        ppu.bg[0].map_base = FIELD_BG1_MAP;
         ppu.bg[0].chr_base = VRAM_BG12_CHR;
         (ppu.bg[0].hofs, ppu.bg[0].vofs) = self.bg1_registers();
 
-        ppu.bg[1].map_base = VRAM_BG2_MAP;
+        ppu.bg[1].map_base = FIELD_BG2_MAP;
         ppu.bg[1].chr_base = VRAM_BG12_CHR;
         (ppu.bg[1].hofs, ppu.bg[1].vofs) = self.bg2_registers();
 
@@ -996,7 +998,7 @@ impl FieldState {
             if self.last_bg1_origin != Some((ox1, oy1)) {
                 Self::upload_bg_layer_from_rom(
                     ppu,
-                    VRAM_BG1_MAP,
+                    FIELD_BG1_MAP,
                     &self.bg1_layout,
                     &self.bg1_tileset,
                     self.bg1_width_tiles,
@@ -1013,7 +1015,7 @@ impl FieldState {
             if self.last_bg2_origin != Some((ox2, oy2)) {
                 Self::upload_bg_layer_from_rom(
                     ppu,
-                    VRAM_BG2_MAP,
+                    FIELD_BG2_MAP,
                     &self.bg2_layout,
                     &self.bg2_tileset,
                     self.bg2_width_tiles,
@@ -1025,7 +1027,7 @@ impl FieldState {
             }
         }
 
-        ppu.bg[2].map_base = VRAM_BG3_MAP;
+        ppu.bg[2].map_base = FIELD_BG3_MAP;
         ppu.bg[2].chr_base = VRAM_BG3_CHR;
         ppu.bg[2].hofs = 0;
         ppu.bg[2].vofs = 0;
@@ -1047,14 +1049,8 @@ impl FieldState {
             ppu.hdma[y].brightness = Some(0);
         }
 
-        // Keep BG3 captions visible over faded-out BG1/BG2 (War of the Magi Prologue!)
-        if self.dialog.is_some() && self.fade_level == 0 {
-            ppu.tm = LAYER_BG3;
-            ppu.brightness = 15;
-        } else {
-            ppu.tm = LAYER_BG1 | LAYER_BG2 | LAYER_BG3 | LAYER_OBJ;
-            ppu.brightness = self.fade_level;
-        }
+        ppu.tm = LAYER_BG1 | LAYER_BG2 | LAYER_BG3 | LAYER_OBJ;
+        ppu.brightness = self.fade_level;
         ppu.mosaic = MosaicState::from_reg(self.mosaic_reg);
         ppu.color_math = ColorMathState::default();
 
@@ -1078,7 +1074,7 @@ impl FieldState {
                         if let Some(veh) = veh_gfx {
                             if !veh_uploaded {
                                 let len = veh.len().min(0x2000);
-                                ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh[..len]);
+                                ppu.upload_vram_bytes(FIELD_OBJ_CHR, &veh[..len]);
                                 veh_uploaded = true;
                             }
                             // DrawMagitek (field/obj.asm:1688-1707): the frame comes from the x position
@@ -1095,7 +1091,7 @@ impl FieldState {
                             {
                                 for (t, bytes) in pose_tiles.iter().enumerate() {
                                     ppu.upload_vram_bytes(
-                                        VRAM_OBJ_CHR + (rider_tile_base + t as u16) * 16,
+                                        FIELD_OBJ_CHR + (rider_tile_base + t as u16) * 16,
                                         bytes,
                                     );
                                 }
@@ -1144,7 +1140,7 @@ impl FieldState {
                     if actor.sprite_id < 24 {
                         if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, actor.sprite_id, pose_id) {
                             for (t, bytes) in pose_tiles.iter().enumerate() {
-                                ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
+                                ppu.upload_vram_bytes(FIELD_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
                             }
                             let layout = if hflip {
                                 [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8), (7, 0, 16), (6, 8, 16)]
@@ -1169,7 +1165,7 @@ impl FieldState {
                         }
                     } else if let Ok(raw) = ff6_rom::field::read_map_sprite_gfx(rom, actor.sprite_id, 6) {
                         if raw.len() >= 6 * 32 {
-                            ppu.upload_vram_bytes(VRAM_OBJ_CHR + tile_base * 16, &raw[..6 * 32]);
+                            ppu.upload_vram_bytes(FIELD_OBJ_CHR + tile_base * 16, &raw[..6 * 32]);
                             let layout = if hflip {
                                 [(1, 0, 0), (0, 8, 0), (3, 0, 8), (2, 8, 8), (5, 0, 16), (4, 8, 16)]
                             } else {
@@ -1202,7 +1198,7 @@ impl FieldState {
                 if let Some(veh) = veh_gfx {
                     if !veh_uploaded {
                         let len = veh.len().min(0x2000);
-                        ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh[..len]);
+                        ppu.upload_vram_bytes(FIELD_OBJ_CHR, &veh[..len]);
                         veh_uploaded = true;
                     }
                     let walk_frame = (((self.party_x.abs() + self.party_y.abs()) as u32 / 8) & 3) as u8;
@@ -1212,7 +1208,7 @@ impl FieldState {
                     if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, 0, rider_pose) {
                         let tile_base = 0x100u16;
                         for (t, bytes) in pose_tiles.iter().enumerate() {
-                            ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
+                            ppu.upload_vram_bytes(FIELD_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
                         }
                         let rider_layout = if rider_hflip {
                             [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8)]
@@ -1260,7 +1256,7 @@ impl FieldState {
                 if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, 0, pose_id) {
                     let tile_base = 0x100u16;
                     for (t, bytes) in pose_tiles.iter().enumerate() {
-                        ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
+                        ppu.upload_vram_bytes(FIELD_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
                     }
                     let bx = sx;
                     let by = sy - 16;
@@ -1308,7 +1304,7 @@ impl FieldState {
                     if npc.sprite_id < 24 {
                         if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, npc.sprite_id, pose_id) {
                             for (t, bytes) in pose_tiles.iter().enumerate() {
-                                ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
+                                ppu.upload_vram_bytes(FIELD_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
                             }
                             let layout = if hflip {
                                 [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8), (7, 0, 16), (6, 8, 16)]
@@ -1332,7 +1328,7 @@ impl FieldState {
                         }
                     } else if let Ok(raw) = ff6_rom::field::read_map_sprite_gfx(rom, npc.sprite_id, 6) {
                         if raw.len() >= 6 * 32 {
-                            ppu.upload_vram_bytes(VRAM_OBJ_CHR + tile_base * 16, &raw[..6 * 32]);
+                            ppu.upload_vram_bytes(FIELD_OBJ_CHR + tile_base * 16, &raw[..6 * 32]);
                             let layout = if hflip {
                                 [(1, 0, 0), (0, 8, 0), (3, 0, 8), (2, 8, 8), (5, 0, 16), (4, 8, 16)]
                             } else {
@@ -1358,95 +1354,10 @@ impl FieldState {
             }
         }
 
-        // Clear and draw BG3 dialog / caption text using real ROM `small_font.en.2bpp`
-        clear_bg3(ppu);
-        let saved_bg3_pal = [ppu.cgram[1], ppu.cgram[2], ppu.cgram[3]];
-        if let Some(dlg) = &self.dialog {
-            let row_start: usize = if dlg.bottom_window { 21 } else { 10 };
-            let wrap_width = if dlg.bottom_window { 28 } else { 30 };
-            let pages = split_dialog_pages(&dlg.text);
-            let page_raw = pages.get(dlg.page_idx).map(|s| s.as_str()).unwrap_or("");
-            let formatted = format_dialog_for_display(page_raw, wrap_width, &self.char_names);
-            let visible: String = formatted.chars().take(dlg.revealed_chars).collect();
-            // Always ensure crisp white text (color 3) with black outline (color 1) for both captions and dialog
-            ppu.cgram[1] = 0x0000;
-            ppu.cgram[3] = 0x7FFF;
-            if dlg.bottom_window && self.fade_level > 0 {
-                ppu.cgram[2] = 0x4800; // FF6 royal blue window backdrop
-                // Upload opaque royal-blue-backed copy of `small_font.en.2bpp` at BG3 tiles 0x80..0xFF
-                // (replaces transparent color 0 with color 2 so ZERO map pixels bleed behind dialog letters)
-                if let Ok(font) = rom.hirom_slice(ff6_rom::codec::text::SMALL_FONT_EN_GFX_ADDR, 0x0800) {
-                    let mut opaque_font = [0u8; 0x0800];
-                    for i in (0..0x0800).step_by(2) {
-                        let p0 = font[i];
-                        let p1 = font[i + 1];
-                        let transparent = !(p0 | p1);
-                        opaque_font[i] = p0;
-                        opaque_font[i + 1] = p1 | transparent; // transparent (0) -> color 2 (plane1=1, plane0=0)
-                    }
-                    ppu.upload_vram_bytes(VRAM_BG3_CHR + 0x80 * 8, &opaque_font);
-                }
-                // Upload real ROM `WindowGfx` (`$ED/0000`, style 0 tiles 0,16,17,19,20,21,24,25,27) converted to 2bpp onto BG3
-                if let Ok(border_tiles) = ff6_rom::field::decode_window_border_2bpp(rom, 0, 2, 1, 3) {
-                    for (i, tile) in border_tiles.iter().enumerate() {
-                        ppu.upload_vram_bytes(VRAM_BG3_CHR + (0xF4 + i as u16) * 8, tile);
-                    }
-                }
-                let map_base = VRAM_BG3_MAP as usize;
-                let y_from = row_start.saturating_sub(1);
-                let y_to = (row_start + 5).min(26);
-                // Derive the dialog window HDMA gradient directly from ROM `WindowPal` (`$ED/1C00`) style 0
-                let wpal0 = ff6_rom::field::read_window_pal(rom, 0).unwrap_or([0; 16]);
-                let base_r = ((wpal0[6] & 0x1F) as i32 + 6).clamp(0, 31);
-                let base_g = (((wpal0[6] >> 5) & 0x1F) as i32 + 6).clamp(0, 31);
-                let base_b = (((wpal0[6] >> 10) & 0x1F) as i32 + 5).clamp(0, 31);
-                let min_b = (((wpal0[7] >> 10) & 0x1F) as i32 - 11).clamp(0, 31);
-                let grad_top = y_from * 8;
-                let grad_bot = ((y_to + 1) * 8).min(SCREEN_HEIGHT);
-                for y in grad_top..grad_bot {
-                    let step = (y.saturating_sub(grad_top + 2) / 3) as i32;
-                    let r = (base_r - step).clamp(0, base_r) as u16;
-                    let g = (base_g - step).clamp(0, base_g) as u16;
-                    let b = (base_b - step).clamp(min_b, base_b) as u16;
-                    ppu.hdma[y].cgram_write = Some((2, r | (g << 5) | (b << 10)));
-                }
-                for y in y_from..=y_to {
-                    for x in 1..31usize {
-                        let tid: u16 = if y == y_from && x == 1 {
-                            0x00F5 // TL
-                        } else if y == y_from && x == 30 {
-                            0x00F7 // TR
-                        } else if y == y_to && x == 1 {
-                            0x00FA // BL
-                        } else if y == y_to && x == 30 {
-                            0x00FC // BR
-                        } else if y == y_from {
-                            0x00F6 // Top
-                        } else if y == y_to {
-                            0x00FB // Bottom
-                        } else if x == 1 {
-                            0x00F8 // Left
-                        } else if x == 30 {
-                            0x00F9 // Right
-                        } else {
-                            0x00F4 // Interior fill
-                        };
-                        ppu.vram[map_base + y * 32 + x] = 0x2000 | tid;
-                    }
-                }
-                // Rasterize proportional 12px VWF dialog text from ROM `LargeFontGfx` ($C4/90C0) + `FontWidthTbl` ($C4/8FC0)
-                // directly into BG3 2bpp tiles 0x00..=0x8B (28x5 tiles = 224x40 px), matching SNES `DrawDlgText`.
-                render_vwf_dialog_to_bg3(rom, ppu, 2, row_start, &visible, 2, 1, 3);
-            } else {
-                // Prologue/caption overlay without window frame: proportional VWF on transparent background
-                render_vwf_dialog_to_bg3(rom, ppu, 2, row_start, &visible, 0, 1, 3);
-            }
-        }
+        // Dialog window and text: the HDMA strips `UpdateDlgWindow` pointed at the window data.
+        self.dlg.apply_hdma(ppu);
 
         ppu.render_frame(fb);
-        ppu.cgram[1] = saved_bg3_pal[0];
-        ppu.cgram[2] = saved_bg3_pal[1];
-        ppu.cgram[3] = saved_bg3_pal[2];
     }
 
     fn render_mode7(&self, rom: &Rom, ppu: &mut SPpu, fb: &mut [u8]) {
@@ -1668,143 +1579,6 @@ impl FieldState {
     }
 }
 
-/// Rasterize proportional 12px VWF text from ROM `LargeFontGfx` ($C4/90C0) + `FontWidthTbl` ($C4/8FC0)
-/// into a 28x5 tile (224x40 px) BG3 2bpp canvas at tiles `0x00..=0x8B`.
-fn render_vwf_dialog_to_bg3(
-    rom: &Rom,
-    ppu: &mut SPpu,
-    col_start: usize,
-    row_start: usize,
-    text: &str,
-    bg_idx: u8,
-    shadow_idx: u8,
-    fg_idx: u8,
-) {
-    const COLS: usize = 28;
-    const ROWS: usize = 5;
-    const W: usize = COLS * 8;
-    const H: usize = ROWS * 8;
-    let mut canvas = vec![bg_idx; W * H];
-
-    // Measure & wrap lines by exact ROM pixel width (<= 220px per line, up to 3 lines at 13px pitch)
-    let mut lines: Vec<String> = Vec::new();
-    for raw_line in text.split('\n') {
-        let mut cur = String::new();
-        let mut cur_w = 0usize;
-        for word in raw_line.split(' ') {
-            let word_w: usize = word
-                .chars()
-                .map(|ch| {
-                    ff6_rom::codec::text::large_font_code(ch)
-                        .and_then(|c| ff6_rom::codec::text::decode_large_font_glyph(rom, c).ok())
-                        .map(|g| g.width.max(3) as usize)
-                        .unwrap_or(5)
-                })
-                .sum();
-            let space_w = if cur.is_empty() { 0 } else { 4 };
-            if !cur.is_empty() && cur_w + space_w + word_w > W - 4 {
-                lines.push(cur);
-                cur = word.to_string();
-                cur_w = word_w;
-            } else {
-                if !cur.is_empty() {
-                    cur.push(' ');
-                    cur_w += 4;
-                }
-                cur.push_str(word);
-                cur_w += word_w;
-            }
-        }
-        lines.push(cur);
-    }
-
-    for (li, line) in lines.iter().take(3).enumerate() {
-        let mut pen_x = 2usize;
-        let base_y = 2 + li * 12;
-        for ch in line.chars() {
-            if ch == ' ' {
-                pen_x += 4;
-                continue;
-            }
-            let Some(code) = ff6_rom::codec::text::large_font_code(ch) else {
-                pen_x += 4;
-                continue;
-            };
-            let Ok(glyph) = ff6_rom::codec::text::decode_large_font_glyph(rom, code) else {
-                continue;
-            };
-            let adv = glyph.width.max(3) as usize;
-            if pen_x + adv > W {
-                break;
-            }
-            // Drop shadow (+1, +1)
-            for gy in 0..11usize {
-                let row_bits = glyph.rows[gy];
-                let sy = base_y + gy + 1;
-                if sy >= H {
-                    continue;
-                }
-                for gx in 0..16usize {
-                    if (row_bits & (0x8000 >> gx)) != 0 {
-                        let sx = pen_x + gx + 1;
-                        if sx < W {
-                            canvas[sy * W + sx] = shadow_idx;
-                        }
-                    }
-                }
-            }
-            // Foreground
-            for gy in 0..11usize {
-                let row_bits = glyph.rows[gy];
-                let py = base_y + gy;
-                if py >= H {
-                    continue;
-                }
-                for gx in 0..16usize {
-                    if (row_bits & (0x8000 >> gx)) != 0 {
-                        let px = pen_x + gx;
-                        if px < W {
-                            canvas[py * W + px] = fg_idx;
-                        }
-                    }
-                }
-            }
-            pen_x += adv;
-        }
-    }
-
-    // Pack 224x40 canvas into 140 SNES 2bpp tiles and upload to VRAM_BG3_CHR tiles 0x00..=0x8B
-    let map_base = VRAM_BG3_MAP as usize;
-    for tr in 0..ROWS {
-        for tc in 0..COLS {
-            let tid = (tr * COLS + tc) as u16;
-            let mut tile = [0u8; 16];
-            for py in 0..8usize {
-                let mut p0 = 0u8;
-                let mut p1 = 0u8;
-                for px in 0..8usize {
-                    let v = canvas[(tr * 8 + py) * W + (tc * 8 + px)];
-                    let bit = 7 - px;
-                    if (v & 1) != 0 {
-                        p0 |= 1 << bit;
-                    }
-                    if (v & 2) != 0 {
-                        p1 |= 1 << bit;
-                    }
-                }
-                tile[py * 2] = p0;
-                tile[py * 2 + 1] = p1;
-            }
-            ppu.upload_vram_bytes(VRAM_BG3_CHR + tid * 8, &tile);
-            let dst_y = row_start + tr;
-            let dst_x = col_start + tc;
-            if dst_y < 28 && dst_x < 32 {
-                ppu.vram[map_base + dst_y * 32 + dst_x] = 0x2000 | tid;
-            }
-        }
-    }
-}
-
 /// Composite centered ROM `LargeFontGfx` text with alpha fade directly onto RGBA8888 framebuffer.
 fn composite_vwf_centered(
     rom: &Rom,
@@ -1899,132 +1673,6 @@ pub fn clear_bg3(ppu: &mut SPpu) {
     for i in 0..1024 {
         ppu.vram[base + i] = 0x00FF; // blank tile
     }
-}
-
-/// Strip FF6 dialog control tags (`{n}`, `{tab:N}`, `{wait:N}`, `{page}`, `{pause}`, `{terra}`, etc.)
-/// into clean display lines wrapped on word boundaries at `max_width` columns.
-/// Split a decoded FF6 dialog string on real `{page}` opcodes into individual pages.
-pub fn split_dialog_pages(raw: &str) -> Vec<String> {
-    let pages: Vec<String> = raw
-        .split("{page}")
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-    if pages.is_empty() {
-        vec![String::new()]
-    } else {
-        pages
-    }
-}
-
-pub fn format_dialog_for_display(raw: &str, max_width: usize, char_names: &[String]) -> String {
-    let mut cleaned = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    let resolve_char = |cid: usize, default: &str| -> String {
-        char_names
-            .get(cid)
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| default.to_string())
-    };
-    while let Some(ch) = chars.next() {
-        if ch == '{' {
-            let mut tag = String::new();
-            for tc in chars.by_ref() {
-                if tc == '}' {
-                    break;
-                }
-                tag.push(tc);
-            }
-            match tag.as_str() {
-                "n" => cleaned.push('\n'),
-                "terra" => cleaned.push_str(&resolve_char(0, "TERRA")),
-                "locke" => cleaned.push_str(&resolve_char(1, "LOCKE")),
-                "cyan" => cleaned.push_str(&resolve_char(2, "CYAN")),
-                "shadow" => cleaned.push_str(&resolve_char(3, "SHADOW")),
-                "edgar" => cleaned.push_str(&resolve_char(4, "EDGAR")),
-                "sabin" => cleaned.push_str(&resolve_char(5, "SABIN")),
-                "celes" => cleaned.push_str(&resolve_char(6, "CELES")),
-                "strago" => cleaned.push_str(&resolve_char(7, "STRAGO")),
-                "relm" => cleaned.push_str(&resolve_char(8, "RELM")),
-                "setzer" => cleaned.push_str(&resolve_char(9, "SETZER")),
-                "mog" => cleaned.push_str(&resolve_char(10, "MOG")),
-                "gau" => cleaned.push_str(&resolve_char(11, "GAU")),
-                "gogo" => cleaned.push_str(&resolve_char(12, "GOGO")),
-                "umaro" => cleaned.push_str(&resolve_char(13, "UMARO")),
-                _ => {
-                    // Strip {wait:...}, {tab:...}, {page}, {pause}, {choice}, {ctrl:...}, etc.
-                }
-            }
-        } else {
-            cleaned.push(ch);
-        }
-    }
-
-    let cleaned = cleaned
-        .trim()
-        .trim_end_matches('"')
-        .trim_end()
-        .replace("  ", " ")
-        .replace("  ", " ");
-    // Reflow soft single `{n}` line breaks (authored for FF6's proportional VWF width) into continuous
-    // paragraphs before word-wrapping to `max_width`, while preserving speaker headers (`NAME:`) and blank lines.
-    let mut paragraphs: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for raw_line in cleaned.split('\n') {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            if !current.is_empty() {
-                paragraphs.push(std::mem::take(&mut current));
-            }
-            continue;
-        }
-        let is_speaker_header = trimmed.ends_with(':') && trimmed.len() <= 14;
-        let starts_with_speaker = trimmed
-            .find(':')
-            .map(|idx| idx >= 2 && idx <= 12 && trimmed[..idx].chars().all(|c| c.is_ascii_uppercase() || c == ' '))
-            .unwrap_or(false);
-        if is_speaker_header {
-            if !current.is_empty() {
-                paragraphs.push(std::mem::take(&mut current));
-            }
-            paragraphs.push(trimmed.to_string());
-        } else if starts_with_speaker {
-            if !current.is_empty() {
-                paragraphs.push(std::mem::take(&mut current));
-            }
-            current.push_str(trimmed);
-        } else {
-            if !current.is_empty() {
-                current.push(' ');
-            }
-            current.push_str(trimmed);
-        }
-    }
-    if !current.is_empty() {
-        paragraphs.push(current);
-    }
-
-    let mut out = String::with_capacity(cleaned.len());
-    for (pi, para) in paragraphs.iter().enumerate() {
-        if pi > 0 {
-            out.push('\n');
-        }
-        let mut col = 0usize;
-        for word in para.split_whitespace() {
-            let wlen = word.chars().count();
-            if col > 0 && col + 1 + wlen > max_width {
-                out.push('\n');
-                col = 0;
-            } else if col > 0 {
-                out.push(' ');
-                col += 1;
-            }
-            out.push_str(word);
-            col += wlen;
-        }
-    }
-    out
 }
 
 /// Draw text onto BG3 tilemap using real ROM `small_font.en.2bpp` tiles (`$C4/87C0`).

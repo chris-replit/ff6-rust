@@ -253,7 +253,7 @@ fn setup_engine(cli: &Cli, overlay: &mut DevOverlayState) -> Result<Ff6Engine, S
                         } else if f % 6 == 0 {
                             pad.a = true;
                         }
-                    } else if engine.field.dialog.is_some() && f % 60 == 59 {
+                    } else if engine.field.dlg.window != 0 && f % 60 == 59 {
                         pad.a = true;
                     } else if engine.field.map_id == 19 && (!engine.event_vm.active || engine.event_vm.user_controlled) {
                         // Walk north in Narshe through both ambushes (first Guards, then Guards + Lobo dogs)
@@ -285,19 +285,21 @@ fn setup_engine(cli: &Cli, overlay: &mut DevOverlayState) -> Result<Ff6Engine, S
                             let _ = write_png(&out_dir.join("15_mode7_march.png"), &engine.framebuffer);
                             println!("shot 15_mode7_march.png: f={f}");
                         }
-                        if let Some(d) = &engine.field.dialog {
-                            if !d.bottom_window && d.dialog_id != last_caption_id && d.revealed_chars >= 45 {
-                                last_caption_id = d.dialog_id;
+                        let d = &engine.field.dlg;
+                        // A page is fully shown when the text waits for a key or has ended.
+                        if d.window != 0 && (d.key_state == 1 || d.flags & 0x80 != 0) {
+                            if d.text_only != 0 && d.index != last_caption_id {
+                                last_caption_id = d.index;
                                 shot_idx += 1;
-                                let name = format!("0{shot_idx}_caption_{:03X}_map{:02X}.png", d.dialog_id, engine.field.map_id);
+                                let name = format!("0{shot_idx}_caption_{:03X}_map{:02X}.png", d.index, engine.field.map_id);
                                 let _ = write_png(&out_dir.join(&name), &engine.framebuffer);
-                                println!("shot {name}: text={:?}", &d.text[..d.text.len().min(60)]);
-                            } else if d.bottom_window && d.dialog_id != last_dlg_id && d.revealed_chars >= 20 {
-                                last_dlg_id = d.dialog_id;
+                                println!("shot {name}");
+                            } else if d.text_only == 0 && d.index != last_dlg_id {
+                                last_dlg_id = d.index;
                                 shot_idx += 1;
-                                let name = format!("{shot_idx:02}_dlg_{:03X}_map{:02X}.png", d.dialog_id, engine.field.map_id);
+                                let name = format!("{shot_idx:02}_dlg_{:03X}_map{:02X}.png", d.index, engine.field.map_id);
                                 let _ = write_png(&out_dir.join(&name), &engine.framebuffer);
-                                println!("shot {name}: text={:?}", &d.text[..d.text.len().min(60)]);
+                                println!("shot {name}");
                                 if won_first_battle && engine.field.map_id == 19 {
                                     // Captured second Narshe ambush (Guards + Lobo dogs)!
                                     break;

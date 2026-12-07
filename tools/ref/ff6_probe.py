@@ -128,6 +128,28 @@ def field_state(core):
         "bg2_scroll": [u16(zp, 0x64), u16(zp, 0x68)],           # $64/$68 BG2 h/v scroll
         "player_px": [u16(core.peek(0x086A + obj, 2), 0), u16(core.peek(0x086D + obj, 2), 0)],  # object x/y
         "player_tile": [zp[0xAF], zp[0xB0]],                    # $AF party xy position (in tiles)
+        "dialog": dialog_state(core, zp),
+    }
+
+
+def dialog_state(core, zp):
+    """Dialog window + text state (notes/field-ram.txt; field/text.asm, field/window.asm)."""
+    d = core.peek(0x0564, 0x0E)                                 # $0564-$0571
+    return {
+        "window": zp[0xBA],                                     # $BA window state (0 closed, 1 open(ing), $80 closing)
+        "open_step": zp[0xBB],                                  # $BB window open/close step (0-5)
+        "window_y": zp[0xBC],                                   # $BC window y position (1 top, 18 bottom)
+        "text_only": d[0x00],                                   # $0564 text only (no window)
+        "flags": d[0x04],                                       # $0568 dialog flags (1 text active, $80 text done)
+        "pause": u16(d, 0x05),                                  # $0569 pause counter
+        "key_timer": u16(d, 0x07),                              # $056B keypress counter
+        "text_x": zp[0xBF],                                     # $BF current x position
+        "tile_ptr": u16(zp, 0xC1),                              # $C1 text tile pointer (line * $200 + tile * $20)
+        "text_ptr": zp[0xC9] | (zp[0xCA] << 8) | (zp[0xCB] << 16),  # $C9 pointer to the current dialog byte
+        "buf_pos": zp[0xCF],                                    # $CF text buffer position ($80 = empty)
+        "clear_region": zp[0xCC],                               # $CC region left to clear before the next page
+        "key_state": zp[0xD3],                                  # $D3 keypress state
+        "choice": d[0x0A], "num_choices": d[0x0B],              # $056E current / $056F max multiple choice
     }
 
 

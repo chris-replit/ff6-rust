@@ -159,6 +159,30 @@
      "dialog_id",
      "==",
      2
+    ]
+   ],
+   "timeout": 2000
+  },
+  {
+   "run": 2
+  },
+  {
+   "capture": "cliff_dlg_0002_open",
+   "kind": "moving"
+  },
+  {
+   "run": 20
+  },
+  {
+   "capture": "cliff_dlg_0002_reveal",
+   "kind": "moving"
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     2
     ],
     [
      "dialog_wait",
@@ -277,6 +301,13 @@
   {
    "tap": "A",
    "frames": 6
+  },
+  {
+   "run": 10
+  },
+  {
+   "capture": "cliff_dlg_0005_close",
+   "kind": "moving"
   },
   {
    "until": [

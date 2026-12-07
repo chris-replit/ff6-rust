@@ -110,7 +110,7 @@ def side_by_side(path, ref_px, our_px):
 
 
 # Side-specific bookkeeping that only exists to drive the script; never compared.
-PROBE_SKIP = {"dialog_progress"}
+PROBE_SKIP = set()
 
 
 def compare_scene(name, step, ref_dir, our_dir, out_dir):

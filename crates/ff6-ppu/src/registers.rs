@@ -128,4 +128,12 @@ pub struct ScanlineHdma {
     pub window_clip: Option<(u8, u8)>, // optional (left, right) inclusive clip
     pub cgram_write: Option<(u8, u16)>, // HDMA $2121/$2122 per-scanline CGRAM override (index, bgr555)
     pub bg_mode: Option<u8>,            // HDMA $2105 BGMODE mid-frame switch (e.g. Mode 1 sky -> Mode 7 snow)
+    /// HDMA `$2107..$210A`: tilemap word address of each BG on this scanline.
+    pub bg_map_base: [Option<u16>; 4],
+    /// HDMA `$212C/$212D`: main and sub screen layers on this scanline.
+    pub layers: Option<(u8, u8)>,
+    /// HDMA `$2130/$2131`: CGWSEL and CGADSUB on this scanline.
+    pub color_math: Option<(u8, u8)>,
+    /// HDMA `$2106`: mosaic on this scanline.
+    pub mosaic: Option<MosaicState>,
 }

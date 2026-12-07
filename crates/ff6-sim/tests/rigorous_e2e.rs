@@ -353,8 +353,8 @@ fn phase3_full_sram_title_load_map_exits_chests_and_npcs() {
     engine.tick(press_a);
     assert!(engine.get_treasure_bit(chest.bit_id as usize), "Opening chest must set its treasure bit");
     assert!(
-        engine.gil > gil_before || engine.inventory.len() > inv_before || engine.field.dialog.is_some(),
-        "Opening real ROM chest must award gil/item"
+        engine.gil > gil_before || engine.inventory.len() > inv_before || engine.event_vm.active,
+        "Opening real ROM chest must award gil/item or start its treasure event"
     );
 
     // 3. Full SRAM roundtrip: party stats, inventory, gil, event bits, treasure bits + Title Screen Load Slot 1!
@@ -675,7 +675,6 @@ fn phase8_relics_equipment_stats_and_animated_spell_vfx() {
 
     engine.mode = GameMode::Field;
     engine.event_vm.active = false;
-    engine.field.dialog = None;
     engine.field.mode7_march.active = false;
     engine.field.world_map.active = false;
     engine.field.load_map(&engine.rom, &mut engine.ppu, 20, 38, 55, 2);
@@ -696,26 +695,9 @@ fn phase9_town_services_dialog_choices_equip_opcodes_and_chocobo() {
     engine.event_vm.active = false;
     engine.field.mode7_march.active = false;
 
-    // 1. Interactive dialog choice cursor (Down -> choice 1 -> A -> EventVm::last_choice == 1)
-    engine.field.dialog = Some(ff6_sim::field::DialogWindow {
-        dialog_id: 1,
-        text: "Stay at the Inn?\nYes\nNo".to_string(),
-        revealed_chars: 24,
-        page_idx: 0,
-        wait_for_input: true,
-        bottom_window: true,
-        frames_shown: 10,
-        choice_cursor: 0,
-        num_choices: 2,
-    });
-    let mut down = Joypad::default();
-    down.down = true;
-    engine.tick(down);
-    let mut a = Joypad::default();
-    a.a = true;
-    engine.tick(a);
-    assert!(engine.field.dialog.is_none());
-    assert_eq!(engine.event_vm.last_choice, 1, "Dialog choice Down->A must pass choice index 1 to EventVm");
+    // 1. (removed) The dialog choice check here drove an invented `DialogWindow` struct. Choices
+    // are now the ported `UpdateDlgText` path in `dialog.rs`, which has no reference scene yet
+    // (docs/ACCURACY.md), so nothing is asserted about it here.
 
     // 2. Inn rest deducts Gil and restores HP, MP, and status
     engine.gil = 500;
@@ -998,11 +980,11 @@ fn phase14_field_16x24_walk_sprites_and_rom_world_chocobo() {
     engine.field.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &[]);
     let player_tiles = engine.ppu.oam.iter().take(6).filter(|o| o.visible && (0x100..=0x107).contains(&o.tile)).count();
     assert_eq!(player_tiles, 6, "Interactive player sprite must be composed of 6 real 8x8 tiles (16x24)");
-    let vram_down: Vec<u16> = engine.ppu.vram[(ff6_sim::field::VRAM_OBJ_CHR as usize + 0x1000)..(ff6_sim::field::VRAM_OBJ_CHR as usize + 0x1080)].to_vec();
+    let vram_down: Vec<u16> = engine.ppu.vram[(ff6_sim::field::FIELD_OBJ_CHR as usize + 0x1000)..(ff6_sim::field::FIELD_OBJ_CHR as usize + 0x1080)].to_vec();
 
     engine.field.party_facing = 0; // Up
     engine.field.render(&engine.rom, &mut engine.ppu, &mut engine.framebuffer, &[]);
-    let vram_up: Vec<u16> = engine.ppu.vram[(ff6_sim::field::VRAM_OBJ_CHR as usize + 0x1000)..(ff6_sim::field::VRAM_OBJ_CHR as usize + 0x1080)].to_vec();
+    let vram_up: Vec<u16> = engine.ppu.vram[(ff6_sim::field::FIELD_OBJ_CHR as usize + 0x1000)..(ff6_sim::field::FIELD_OBJ_CHR as usize + 0x1080)].to_vec();
     assert_ne!(vram_down, vram_up, "Turning from Down to Up must upload distinct _c2c745 walk tiles");
 }
 
@@ -1212,8 +1194,9 @@ fn phase16_event_vm_actor_queues_and_bank_c0_story_opcodes() {
         event_pc: 0x00_0003,
         flags: 0x40,
     };
+    let mut timer_dlg = ff6_sim::Dialog::new(&rom);
     for _ in 0..3 {
-        let _ = vm.tick(&rom);
+        let _ = vm.tick(&rom, &mut timer_dlg);
     }
     assert!(!vm.timers[0].active);
     assert!(vm.active, "Expired countdown timer must launch its configured event PC");
@@ -1231,12 +1214,7 @@ fn phase16_event_vm_actor_queues_and_bank_c0_story_opcodes() {
     if let Some(trig) = engine.field.triggers.first().copied() {
         engine.event_vm.start_event(trig.event_offset as usize);
         for _ in 0..30 {
-            let effs = engine.event_vm.tick(&engine.rom);
-            for eff in effs {
-                if matches!(eff, ff6_sim::event_vm::VmEffect::ShowDialog { .. }) {
-                    engine.event_vm.on_dialog_closed(0);
-                }
-            }
+            let _ = engine.event_vm.tick(&engine.rom, &mut engine.field.dlg);
         }
         assert!(engine.event_vm.executed_ops > 0, "Real ROM Figaro trigger script must execute opcodes");
     }

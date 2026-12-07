@@ -3,11 +3,20 @@
 //! object movement queues (`$00–$34`), DTE dialog decoding, map loads (`$6A`/`$6B`),
 //! fades (`$59–$5C`), audio (`$F0–$F9`), Mode 7 intro (`$A9`), and battles (`$4D`).
 
+use crate::dialog::Dialog;
 use ff6_rom::Rom;
 use serde::{Deserialize, Serialize};
 
 pub const EVENT_BASE: usize = 0xCA_0000;
 pub const NEW_GAME_EVENT_OFFSET: usize = 0x00_0003; // $CA/0003
+/// `EventScript::WaitDlg` (`$CA/0001`: `49 FE`), the subroutine `EventCmd_4b` calls.
+pub const WAIT_DLG_EVENT_OFFSET: usize = 0x00_0001;
+/// Treasure events started by `CheckTreasure` (field/player.asm:823-853).
+pub const TREASURE_ITEM_EVENT_OFFSET: usize = 0x00_0008;
+pub const TREASURE_MAGIC_EVENT_OFFSET: usize = 0x00_000C;
+pub const TREASURE_GIL_EVENT_OFFSET: usize = 0x00_0010;
+pub const TREASURE_EMPTY_EVENT_OFFSET: usize = 0x00_0014;
+pub const TREASURE_MONSTER_EVENT_OFFSET: usize = 0x00_0040;
 
 /// Action emitted by the Event VM for `Ff6Engine` to execute on Field / Battle / APU / PPU.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,12 +27,6 @@ pub enum VmEffect {
         y: u8,
         facing: u8,
         with_fade: bool,
-    },
-    ShowDialog {
-        dialog_id: u16,
-        text: String,
-        wait_for_input: bool,
-        bottom_window: bool,
     },
     PlaySong {
         song_id: u8,
@@ -412,12 +415,10 @@ pub struct EventVm {
     /// Event bits `$1E80..$1F5F` (224 bytes = 1792 bits, including NPC switches).
     pub event_bits: Vec<u8>,
     pub wait_frames: u16,
-    pub waiting_for_dialog: bool,
     pub waiting_for_fade: bool,
     pub waiting_for_object: Option<u8>,
     pub waiting_for_battle: bool,
     pub waiting_for_mode7: bool,
-    pub last_choice: u8,
     pub actors: Vec<EventActor>,
     pub rng_state: u32,
     pub executed_ops: u64,
@@ -468,12 +469,10 @@ impl EventVm {
             loop_stack: Vec::new(),
             event_bits: vec![0u8; 0xE0],
             wait_frames: 0,
-            waiting_for_dialog: false,
             waiting_for_fade: false,
             waiting_for_object: None,
             waiting_for_battle: false,
             waiting_for_mode7: false,
-            last_choice: 0,
             actors,
             rng_state: 0x1337_BEEF,
             executed_ops: 0,
@@ -497,7 +496,6 @@ impl EventVm {
         self.call_stack.clear();
         self.loop_stack.clear();
         self.wait_frames = 0;
-        self.waiting_for_dialog = false;
         self.waiting_for_fade = false;
         self.waiting_for_object = None;
         self.waiting_for_battle = false;
@@ -558,12 +556,6 @@ impl EventVm {
         }
     }
 
-    /// Notify VM that the current dialog box has been dismissed.
-    pub fn on_dialog_closed(&mut self, choice: u8) {
-        self.waiting_for_dialog = false;
-        self.last_choice = choice;
-    }
-
     pub fn on_fade_complete(&mut self) {
         self.waiting_for_fade = false;
     }
@@ -598,7 +590,7 @@ impl EventVm {
     }
 
     /// Tick actors and advance the Event VM for one 60 FPS frame, returning all emitted effects.
-    pub fn tick(&mut self, rom: &Rom) -> Vec<VmEffect> {
+    pub fn tick(&mut self, rom: &Rom, dialog: &mut Dialog) -> Vec<VmEffect> {
         let mut effects = Vec::new();
 
         // Always tick active actor movement queues (`ExecObjScript`)
@@ -647,7 +639,7 @@ impl EventVm {
             self.waiting_for_object = None;
         }
 
-        if self.waiting_for_dialog || self.waiting_for_fade || self.waiting_for_battle || self.waiting_for_mode7 {
+        if self.waiting_for_fade || self.waiting_for_battle || self.waiting_for_mode7 {
             return effects;
         }
 
@@ -660,7 +652,6 @@ impl EventVm {
         for _ in 0..64 {
             if !self.active
                 || self.wait_frames > 0
-                || self.waiting_for_dialog
                 || self.waiting_for_fade
                 || self.waiting_for_object.is_some()
                 || self.waiting_for_battle
@@ -831,25 +822,25 @@ impl EventVm {
                     self.pc += 2;
                     effects.push(VmEffect::SwitchParty(self.active_party_id));
                 }
-                // $48: Display dialog message (continues immediately while window opens)
+                // $48: display dialog message (EventCmd_48, event.asm:1580)
                 0x48 => {
                     let word = self.read_u16(rom, self.pc + 1);
+                    dialog.event_show(rom, word);
                     self.pc += 3;
-                    let dialog_id = word & 0x0FFF;
-                    let bottom_window = (word & 0x4000) == 0;
-                    let text = decode_dialog(rom, dialog_id);
-                    effects.push(VmEffect::ShowDialog {
-                        dialog_id,
-                        text,
-                        wait_for_input: false,
-                        bottom_window,
-                    });
                 }
-                // $49 / $4A: Wait for dialog window / text
-                0x49 | 0x4A => {
+                // $49: wait for dialog window to close (EventCmd_49, event.asm:1606)
+                0x49 => {
+                    if dialog.window != 0 {
+                        break;
+                    }
                     self.pc += 1;
-                    self.waiting_for_dialog = true;
-                    break;
+                }
+                // $4A: wait for dialog text to display (EventCmd_4a, event.asm:1617)
+                0x4A => {
+                    if dialog.key_state != 1 {
+                        break;
+                    }
+                    self.pc += 1;
                 }
                 // $58: Shake screen
                 0x58 => {
@@ -976,39 +967,13 @@ impl EventVm {
                     self.timers[timer_idx] = EventTimer::default();
                     self.pc += 2;
                 }
-                // $4B: Display dialog (wait for keypress unless bit 15 set)
+                // $4B: display dialog message, then call `WaitDlg` (EventCmd_4b, event.asm:1634).
+                // `WaitDlg` is the event script at `$CA/0001`; the return address is pc+3.
                 0x4B => {
                     let word = self.read_u16(rom, self.pc + 1);
-                    self.pc += 3;
-                    let dialog_id = word & 0x0FFF;
-                    let bottom_window = (word & 0x4000) == 0;
-                    let no_wait = (word & 0x8000) != 0;
-                    let text = decode_dialog(rom, dialog_id);
-                    effects.push(VmEffect::ShowDialog {
-                        dialog_id,
-                        text,
-                        wait_for_input: !no_wait,
-                        bottom_window,
-                    });
-                    if !no_wait {
-                        self.waiting_for_dialog = true;
-                        break;
-                    }
-                }
-                // $4C: Center/caption dialog (used in War of the Magi Prologue over fades!)
-                0x4C => {
-                    let word = self.read_u16(rom, self.pc + 1);
-                    self.pc += 3;
-                    let dialog_id = word & 0x0FFF;
-                    let text = decode_dialog(rom, dialog_id);
-                    effects.push(VmEffect::ShowDialog {
-                        dialog_id,
-                        text,
-                        wait_for_input: true,
-                        bottom_window: false,
-                    });
-                    self.waiting_for_dialog = true;
-                    break;
+                    dialog.event_show(rom, word);
+                    self.call_stack.push(self.pc + 3);
+                    self.pc = WAIT_DLG_EVENT_OFFSET;
                 }
                 // $4D: Invoke battle
                 0x4D => {
@@ -1162,7 +1127,11 @@ impl EventVm {
                     effects.push(VmEffect::OpenSaveMenu);
                     break;
                 }
-                // $91..$96: Timed pauses (15, 30, 45, 60, 120 frames)
+                // $91..$95: pause 15, 30, 45, 60, 120 frames (EventCmd_91..95, event.asm:3851-3897).
+                // KNOWN WRONG, one frame too long: the real command jumps to `ContinueEvent`
+                // (event.asm:68-73), which already decrements $e3 in the same frame. Not changed
+                // here because `sort_obj` ($45, event.asm:474-480) is not ported either and the
+                // two errors partly cancel; see docs/ACCURACY.md, "event timing".
                 0x91 => { self.pc += 1; self.wait_frames = 15; break; }
                 0x92 => { self.pc += 1; self.wait_frames = 30; break; }
                 0x93 => { self.pc += 1; self.wait_frames = 45; break; }
@@ -1218,26 +1187,25 @@ impl EventVm {
                     }
                     self.pc = target;
                 }
-                // $B4: Pause N frames
+                // $B4: pause N frames (EventCmd_b4, event.asm:3821-3830). One frame too long, as $91.
                 0xB4 => {
                     let n = self.read_u8(rom, self.pc + 1);
                     self.pc += 2;
                     self.wait_frames = n as u16;
                     break;
                 }
-                // $B5: Pause N * 15 frames
+                // $B5: pause N * 15 frames (EventCmd_b5, event.asm:3834-3847). One frame too long, as $91.
                 0xB5 => {
                     let n = self.read_u8(rom, self.pc + 1);
                     self.pc += 2;
                     self.wait_frames = (n as u16) * 15;
                     break;
                 }
-                // $B6: Branch on dialog choice (1 byte count + N * 3-byte targets)
+                // $B6: jump based on dialog selection (EventCmd_b6, event.asm:4663)
                 0xB6 => {
-                    let count = self.read_u8(rom, self.pc + 1) as usize;
-                    let idx = (self.last_choice as usize).min(count.saturating_sub(1));
-                    let target = self.read_u24(rom, self.pc + 2 + idx * 3);
-                    self.pc = target;
+                    let y = (dialog.choice as usize) * 3 + 1;
+                    self.pc = self.read_u24(rom, self.pc + y);
+                    dialog.choice = 0;
                 }
                 // $B7: Jump if battle flag is clear (`EventCmd_b7`, 5 bytes)
                 0xB7 => {

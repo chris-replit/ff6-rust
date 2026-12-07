@@ -161,7 +161,7 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     let mut map19_fb_walk_end: Option<Vec<u8>> = None;
     let mut map19_walk_ys: Vec<i32> = Vec::new();
 
-    for f in 0..8000u32 {
+    for f in 0..16000u32 {
         let mut joy = Joypad::default();
         if engine.mode == GameMode::Battle {
             saw_first_battle_from_trigger = true;
@@ -174,7 +174,7 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         } else if !engine.event_vm.active
             && engine.field.map_id == 19
             && !engine.field.mode7_march.active
-            && engine.field.dialog.is_none()
+            && engine.field.dlg.window == 0
             && !saw_first_battle_from_trigger
         {
             // Walk north up Narshe street onto real ROM MapEventTrigger (38, 49) -> $CC/9B71!
@@ -192,7 +192,7 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
         if song_order.last().copied() != Some(engine.current_song) {
             song_order.push(engine.current_song);
         }
-        if matches!(engine.field.map_id, 23 | 20 | 244 | 18) && engine.field.dialog.is_some() {
+        if matches!(engine.field.map_id, 23 | 20 | 244 | 18) && engine.field.dlg.window != 0 {
             captions_over_prologue += 1;
             if non_black_ratio(engine.framebuffer()) > 0.005 {
                 saw_caption_glyphs = true;

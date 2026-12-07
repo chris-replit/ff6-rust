@@ -136,25 +136,40 @@ impl SPpu {
         }
 
         let backdrop_rgb = bgr555_to_rgba(self.cgram[0]);
-        let fixed_rgb = if let Some((r, g, b)) = hdma.fixed_color {
-            [
-                ((r as u16) * 255 / 31) as u8,
-                ((g as u16) * 255 / 31) as u8,
-                ((b as u16) * 255 / 31) as u8,
-            ]
-        } else {
-            [
-                ((self.color_math.fixed_r as u16) * 255 / 31) as u8,
-                ((self.color_math.fixed_g as u16) * 255 / 31) as u8,
-                ((self.color_math.fixed_b as u16) * 255 / 31) as u8,
-            ]
+        // Colours are 5 bits per channel until the very end, as on the hardware.
+        let fixed5 = match hdma.fixed_color {
+            Some((r, g, b)) => [r as i32 & 31, g as i32 & 31, b as i32 & 31],
+            None => [
+                self.color_math.fixed_r as i32 & 31,
+                self.color_math.fixed_g as i32 & 31,
+                self.color_math.fixed_b as i32 & 31,
+            ],
         };
+        let expand = |c: i32| ((c << 3) | (c >> 2)) as u8;
+        let fixed_rgb = [expand(fixed5[0]), expand(fixed5[1]), expand(fixed5[2])];
 
         // Sample OAM sprites for this scanline once (color_idx, priority)
         let mut obj_line = [(0u8, 0u8); SCREEN_WIDTH];
         self.sample_oam_scanline(y, &mut obj_line);
 
         let m7 = hdma.mode7.unwrap_or(self.mode7);
+
+        let (tm, ts) = hdma.layers.unwrap_or((self.tm, self.ts));
+        // CGWSEL/CGADSUB from HDMA. CGWSEL bits 4-5 say where colour math applies: 0 everywhere,
+        // 2 outside the colour window, 1 inside it, 3 nowhere. The colour window itself is not
+        // modelled; the field sets it to "outside columns 8..247" (WOBJSEL `$F3`, WH0/WH1 `$08/$F7`,
+        // field/reset.asm:836-870), and those columns are already blanked by `window_clip`, so
+        // "inside" is treated as nowhere and "outside" as everywhere.
+        let mut cm = self.color_math;
+        if let Some((cgwsel, cgadsub)) = hdma.color_math {
+            cm.add_subscreen = cgwsel & 0x02 != 0;
+            cm.subtract = cgadsub & 0x80 != 0;
+            cm.half = cgadsub & 0x40 != 0;
+            cm.enable_mask = match (cgwsel >> 4) & 3 {
+                0 | 2 => cgadsub & 0x3F,
+                _ => 0,
+            };
+        }
 
         for x in 0..SCREEN_WIDTH {
             if let Some((wl, wr)) = hdma.window_clip {
@@ -168,21 +183,21 @@ impl SPpu {
                 }
             }
 
-            let (main_rgb, main_layer) = self.resolve_pixel(x, y, self.tm, hdma, &m7, &obj_line, backdrop_rgb);
-            let mut r = main_rgb[0] as i32;
-            let mut g = main_rgb[1] as i32;
-            let mut b = main_rgb[2] as i32;
+            let (main_rgb, main_layer) = self.resolve_pixel(x, y, tm, hdma, &m7, &obj_line, backdrop_rgb);
+            let mut r = (main_rgb[0] >> 3) as i32;
+            let mut g = (main_rgb[1] >> 3) as i32;
+            let mut b = (main_rgb[2] >> 3) as i32;
 
             // Color Math ($2130 / $2131 / $2132)
-            if (self.color_math.enable_mask & main_layer) != 0 {
-                let sub = if self.color_math.add_subscreen && self.ts != 0 {
-                    let (sub_rgb, _) = self.resolve_pixel(x, y, self.ts, hdma, &m7, &obj_line, [fixed_rgb[0], fixed_rgb[1], fixed_rgb[2], 255]);
-                    [sub_rgb[0] as i32, sub_rgb[1] as i32, sub_rgb[2] as i32]
+            if (cm.enable_mask & main_layer) != 0 {
+                let sub = if cm.add_subscreen && ts != 0 {
+                    let (sub_rgb, _) = self.resolve_pixel(x, y, ts, hdma, &m7, &obj_line, [fixed_rgb[0], fixed_rgb[1], fixed_rgb[2], 255]);
+                    [(sub_rgb[0] >> 3) as i32, (sub_rgb[1] >> 3) as i32, (sub_rgb[2] >> 3) as i32]
                 } else {
-                    [fixed_rgb[0] as i32, fixed_rgb[1] as i32, fixed_rgb[2] as i32]
+                    fixed5
                 };
 
-                if self.color_math.subtract {
+                if cm.subtract {
                     r -= sub[0];
                     g -= sub[1];
                     b -= sub[2];
@@ -191,27 +206,30 @@ impl SPpu {
                     g += sub[1];
                     b += sub[2];
                 }
-                if self.color_math.half {
+                if cm.half {
                     r >>= 1;
                     g >>= 1;
                     b >>= 1;
                 }
-                r = r.clamp(0, 255);
-                g = g.clamp(0, 255);
-                b = b.clamp(0, 255);
+                r = r.clamp(0, 31);
+                g = g.clamp(0, 31);
+                b = b.clamp(0, 31);
             }
 
-            // Master Brightness ($2100)
+            // Master Brightness ($2100). The reference frames round to nearest: in
+            // `prologue_caption_3` and `prologue_caption_4` (brightness 5) every channel value
+            // `c` of this renderer's full-brightness frame is `(c * 5 + 7) / 15` in the capture.
             if bright < 15 {
-                r = (r * bright as i32) / 15;
-                g = (g * bright as i32) / 15;
-                b = (b * bright as i32) / 15;
+                let scale = |c: i32| (c * bright as i32 * 2 + 15) / 30;
+                r = scale(r);
+                g = scale(g);
+                b = scale(b);
             }
 
             let off = x * 4;
-            row[off] = r as u8;
-            row[off + 1] = g as u8;
-            row[off + 2] = b as u8;
+            row[off] = expand(r);
+            row[off + 1] = expand(g);
+            row[off + 2] = expand(b);
             row[off + 3] = 255;
         }
     }
@@ -346,8 +364,9 @@ impl SPpu {
         let layer_bit = 1u8 << layer;
 
         // Hardware Mosaic ($2106)
-        let (sx, sy) = if self.mosaic.size > 0 && (self.mosaic.enable_mask & layer_bit) != 0 {
-            let blk = self.mosaic.block_size();
+        let mosaic = hdma.mosaic.unwrap_or(self.mosaic);
+        let (sx, sy) = if mosaic.size > 0 && (mosaic.enable_mask & layer_bit) != 0 {
+            let blk = mosaic.block_size();
             (x - (x % blk), y - (y % blk))
         } else {
             (x, y)
@@ -380,7 +399,8 @@ impl SPpu {
         } else {
             screen_y
         };
-        let entry_addr = (cfg.map_base as usize + screen_idx * 1024 + local_y * 32 + local_x) & 0x7FFF;
+        let map_base = hdma.bg_map_base[layer].unwrap_or(cfg.map_base);
+        let entry_addr = (map_base as usize + screen_idx * 1024 + local_y * 32 + local_x) & 0x7FFF;
         let entry = self.vram[entry_addr];
 
         let mut tile_num = entry & 0x03FF;
