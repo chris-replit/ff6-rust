@@ -799,10 +799,8 @@ dependencies = [
 name = "ff6-web"
 version = "0.1.0"
 dependencies = [
- "ff6-apu",
- "ff6-ppu",
  "ff6-rom",
- "ff6-sim",
+ "ff6-snes",
  "wasm-bindgen",
 ]
 
