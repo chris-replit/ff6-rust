@@ -61,6 +61,11 @@ pub struct Cli {
     /// Output directory for `--ref-script` captures.
     #[arg(long, default_value = "target/ref-ours")]
     pub ref_out: PathBuf,
+
+    /// With `--ref-script`: write the field state of every frame to this file, one JSON object
+    /// per line, to diff against `tools/ref/capture_ref.py --trace`.
+    #[arg(long)]
+    pub ref_trace: Option<PathBuf>,
 }
 
 /// Interactive dev-overlay state (`egui`) shared with the desktop window loop.
@@ -868,7 +873,7 @@ fn main() {
         .unwrap_or_else(|| cli.rom.with_extension("srm"));
 
     if let Some(script) = &cli.ref_script {
-        if let Err(e) = refscript::run(&mut engine, script, &cli.ref_out) {
+        if let Err(e) = refscript::run(&mut engine, script, &cli.ref_out, cli.ref_trace.as_deref()) {
             eprintln!("Ref-script error: {e}");
             std::process::exit(1);
         }
@@ -946,6 +951,7 @@ mod tests {
                 frame_step: false,
                 ref_script: None,
                 ref_out: PathBuf::from("target/ref-ours"),
+                ref_trace: None,
             };
             let mut overlay = DevOverlayState::new(cli.mod_dir.clone(), false);
             overlay.save_state_path = tmp_dir.join(format!("{scenario}_quicksave.json"));

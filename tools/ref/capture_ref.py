@@ -19,13 +19,20 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 
 class RefDriver:
-    def __init__(self, core, ckpt_dir):
+    def __init__(self, core, ckpt_dir, trace=None):
         self.core = core
         self.ckpt_dir = ckpt_dir
+        self.trace = trace
 
     def step(self, hold):
         self.core.run(1, hold)
-        return ff6_probe.probe(self.core)
+        p = ff6_probe.probe(self.core)
+        if self.trace:
+            rec = {"frame": self.core.frame, "module": p["module"], "map": p["map"], "dialog_id": p["dialog_id"]}
+            if p["module"] == "field":
+                rec["field"] = ff6_probe.field_state(self.core)
+            self.trace.write(json.dumps(rec) + "\n")
+        return p
 
     def save_checkpoint(self, name):
         os.makedirs(self.ckpt_dir, exist_ok=True)
@@ -49,11 +56,14 @@ def main():
     ap.add_argument("--script", default=os.path.join(ROOT, "tools", "ref", "scenes.json"))
     ap.add_argument("--out", default=os.path.join(ROOT, "goldens", "raw", "ref"))
     ap.add_argument("--from", dest="start_at", default=None, help="resume from a named checkpoint")
+    ap.add_argument("--trace", default=None,
+                    help="write the field state of every frame to this file, one JSON object per line "
+                         "(a diagnostic; `ff6-host --ref-trace` writes the same record)")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
     core = Core(args.rom, args.core)
-    driver = RefDriver(core, os.path.join(args.out, "_checkpoints"))
+    driver = RefDriver(core, os.path.join(args.out, "_checkpoints"), open(args.trace, "w") if args.trace else None)
 
     def on_capture(step, probe):
         name = step["capture"]

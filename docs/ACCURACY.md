@@ -48,8 +48,8 @@ standard; the flag only explains what kind of work a difference needs.
 | Scene | Result | Pixels differ | Offset (dx,dy → still differ) | State fields differ | Sprites real/ours (same place) | Palette entries differ |
 |---|---|---|---|---|---|---|
 | title | DIFF | 2532 (4.4%) | – | 0 | 0/0 (0) | 180 |
-| prologue_caption_1 | DIFF | 2229 (3.9%) | – | 15 | 1/0 (0) | 0 |
-| prologue_caption_2 | DIFF | 29248 (51.0%) | (0,-1) → 4984/57088 | 16 | 6/0 (0) | 1 |
+| prologue_caption_1 | DIFF | 1746 (3.0%) | – | 14 | 1/0 (0) | 0 |
+| prologue_caption_2 | DIFF | 1659 (2.9%) | – | 14 | 6/18 (2) | 1 |
 | prologue_caption_3 | DIFF | 0 (0.0%) | – | 14 | 0/0 (0) | 0 |
 | prologue_caption_4 | DIFF | 0 (0.0%) | – | 14 | 0/0 (0) | 0 |
 | cliff_dlg_0001_p1 | DIFF | 725 (1.3%) | – | 35 | 15/24 (3) | 0 |
@@ -64,8 +64,8 @@ standard; the flag only explains what kind of work a difference needs.
 | cliff_dlg_0005_close | DIFF | 845 (1.5%) | – | 35 | 15/24 (3) | 0 |
 | mode7_march_0600 | DIFF | 54083 (94.3%) | – | 35 | 127/3 (0) | 180 |
 | mode7_march_2400 | DIFF | 54799 (95.6%) | – | 35 | 122/3 (0) | 180 |
-| narshe_dlg_000B | DIFF | 1691 (2.9%) | – | 14 | 15/24 (3) | 1 |
-| narshe_control | DIFF | 1732 (3.0%) | – | 14 | 5/8 (1) | 1 |
+| narshe_dlg_000B | DIFF | 1466 (2.6%) | – | 14 | 15/24 (3) | 1 |
+| narshe_control | DIFF | 1269 (2.2%) | – | 14 | 5/8 (1) | 1 |
 | menu_main | DIFF | 53314 (93.0%) | – | 16 | 49/76 (0) | 195 |
 | menu_item | DIFF | 53972 (94.1%) | – | 16 | 3/1 (0) | 195 |
 | menu_char_select | NOT REACHED | 53944 (94.1%) | – | 17 | 50/26 (0) | 195 |
@@ -74,13 +74,13 @@ standard; the flag only explains what kind of work a difference needs.
 | menu_relic | DIFF | 52544 (91.6%) | – | 17 | 14/26 (0) | 195 |
 | menu_status | DIFF | 52728 (92.0%) | – | 17 | 13/25 (2) | 195 |
 | menu_config | DIFF | 52431 (91.4%) | – | 17 | 1/1 (0) | 195 |
-| narshe_dlg_000D | DIFF | 23946 (41.8%) | (0,-6) → 20654/55808 | 20 | 9/12 (0) | 1 |
+| narshe_dlg_000D | DIFF | 23954 (41.8%) | (0,-6) → 20763/55808 | 24 | 9/12 (0) | 1 |
 | battle_command_1 | DIFF | 13333 (23.3%) | – | 29 | 24/26 (0) | 186 |
 | battle_magitek_list | NOT REACHED | 21819 (38.0%) | – | 30 | 24/26 (0) | 186 |
 | battle_target_select | NOT REACHED | 21773 (38.0%) | – | 31 | 24/26 (0) | 188 |
 | battle_command_2 | NOT REACHED | 13463 (23.5%) | – | 30 | 24/26 (0) | 188 |
 | battle_victory | DIFF | 16843 (29.4%) | – | 31 | 18/24 (0) | 187 |
-| narshe_after_battle | DIFF | 36332 (63.4%) | (0,-6) → 4869/55808 | 25 | 5/8 (1) | 1 |
+| narshe_after_battle | DIFF | 36332 (63.4%) | (0,-6) → 4869/55808 | 29 | 5/8 (1) | 1 |
 
 ### Script steps this engine could not follow
 
@@ -110,9 +110,6 @@ standard; the flag only explains what kind of work a difference needs.
 | `state.party[2].helmet` | `105` | `255` | prologue_caption_1 +32 more |
 | `state.party[2].armor` | `132` | `255` | prologue_caption_1 +32 more |
 | `state.items` | `[]` | `[[232, 2]]` | prologue_caption_1 +31 more |
-| `field.bg1_scroll[1]` | `46` | `47` | prologue_caption_1 |
-| `field.bg1_scroll[1]` | `718` | `719` | prologue_caption_2 |
-| `field.bg2_scroll[1]` | `718` | `719` | prologue_caption_2 |
 | `state.party[0].slot` | `0` | `14` | cliff_dlg_0001_p1 +11 more |
 | `state.party[0].name` | `"?????"` | `"WEDGE"` | cliff_dlg_0001_p1 +11 more |
 | `state.party[0].level` | `3` | `1` | cliff_dlg_0001_p1 +11 more |
@@ -135,21 +132,25 @@ standard; the flag only explains what kind of work a difference needs.
 | `state.party[1].stamina` | `46` | `45` | cliff_dlg_0001_p1 +11 more |
 | `state.party[1].mag_pwr` | `29` | `28` | cliff_dlg_0001_p1 +11 more |
 | `state.game_time[1]` | `2` | `3` | menu_main +4 more |
-| `state.game_time[2]` | `4` | `32` | menu_main |
-| `state.game_time[2]` | `4` | `33` | menu_item |
+| `state.game_time[2]` | `4` | `33` | menu_main |
+| `state.game_time[2]` | `4` | `34` | menu_item |
 | `probe.menu_state` | `"main_char_select"` | `"skills"` | menu_char_select |
-| `state.game_time[2]` | `8` | `43` | menu_char_select +1 more |
+| `state.game_time[2]` | `8` | `44` | menu_char_select +1 more |
 | `probe.menu_cursor` | `1` | `0` | menu_skills |
 | `state.party[0].mp` | `24` | `20` | menu_skills +11 more |
 | `state.game_time[2]` | `10` | `55` | menu_equip |
 | `state.game_time[1]` | `2` | `4` | menu_relic +9 more |
-| `state.game_time[2]` | `13` | `6` | menu_relic |
+| `state.game_time[2]` | `13` | `7` | menu_relic |
 | `state.game_time[2]` | `16` | `18` | menu_status |
-| `state.game_time[2]` | `19` | `20` | menu_config |
+| `state.game_time[2]` | `19` | `21` | menu_config |
 | `state.steps` | `11` | `85` | narshe_dlg_000D +6 more |
 | `field.bg1_scroll[1]` | `496` | `502` | narshe_dlg_000D +1 more |
 | `field.bg2_scroll[1]` | `496` | `502` | narshe_dlg_000D +1 more |
 | `field.player_px[1]` | `608` | `614` | narshe_dlg_000D +1 more |
+| `field.event.counter` | `86` | `2` | narshe_dlg_000D |
+| `field.objects[0].y` | `608` | `784` | narshe_dlg_000D +1 more |
+| `field.objects[1].y` | `784` | `800` | narshe_dlg_000D +1 more |
+| `field.objects[2].y` | `784` | `800` | narshe_dlg_000D +1 more |
 | `battle.slots[0].commands[0]` | `29` | `0` | battle_command_1 +4 more |
 | `battle.slots[0].commands[1]` | `255` | `29` | battle_command_1 +4 more |
 | `battle.slots[0].commands[2]` | `2` | `1` | battle_command_1 +4 more |
@@ -175,6 +176,7 @@ standard; the flag only explains what kind of work a difference needs.
 | `state.party[2].hp` | `70` | `81` | narshe_after_battle |
 | `state.party[2].mp` | `0` | `4` | narshe_after_battle |
 | `state.items[0][1]` | `1` | `2` | narshe_after_battle |
+| `field.event.counter` | `53` | `93` | narshe_after_battle |
 
 ### Not checked (engine does not expose these fields)
 
@@ -206,18 +208,24 @@ in `target/ref-compare/`; none of it has been traced to a routine yet):
 
 | Scenes | `field.*` state | Pixels still differing | What the remaining pixels are |
 |---|---|---|---|
-| narshe_control | identical | 1,732 | animated map tiles (wheel, steam) and sprite animation frames |
+| prologue_caption_3, prologue_caption_4 | identical | 0 | – (the scenes are still DIFF: 14 `state.*` fields of the party record differ: equipment, experience, status, actor, inventory) |
+| prologue_caption_1 | identical | 1,746 | all in the lower left corner (rows 128–223, columns 0–63), where the capture shows snow and this engine shows different map tiles; not traced |
+| prologue_caption_2 | identical | 1,659 | the steam (rows 128–159, columns 160–255: 1,227), and three patches at the NPCs' positions (rows 48–79 and 160–191) |
 | cliff_dlg_0001 … 0005 (10 scenes) | identical | 629 to 845 | sprite frames, and columns 244–247 of the map layer; none inside the dialogue window |
-| narshe_dlg_000B | identical | 1,691 | animated map tiles and sprite frames; none inside the dialogue window |
-| prologue_caption_3, prologue_caption_4 | identical | 0 | – (the scenes are still DIFF: 14 `state.*` fields of the party record differ) |
-| prologue_caption_1 | BG1 vertical scroll 46 vs 47 | 2,229 | the map, one pixel off; see "Event timing" |
-| prologue_caption_2 | vertical scroll 718 vs 719 | 29,248 | the map, one pixel off; see "Event timing" |
-| narshe_dlg_000D, narshe_after_battle | scroll and player y differ by 6 | 23,946 and 36,332 | see below |
+| narshe_dlg_000B | identical | 1,466 | animated map tiles and sprite frames; none inside the dialogue window |
+| narshe_control | identical | 1,269 | animated map tiles (wheel, steam) and sprite animation frames |
+| narshe_dlg_000D, narshe_after_battle | scroll and player y differ by 6; the party objects are 16 and 176 pixels away | 23,954 and 36,332 | see below |
+
+"Identical" covers the scroll, the player position, the dialogue fields, the event interpreter
+fields (`field.event`), the fade (`field.fade`) and the active object list with each object's
+position and script flag (`field.objects`). Palette entry 93 differs in caption 2 and the Narshe
+scenes (a palette animation that is not ported).
 
 Known causes of the state that still differs:
 
 - **narshe_dlg_000D, narshe_after_battle.** The party is 6 pixels into a tile when the event
-  starts; the real party moves one whole tile per step. Player movement is still free-pixel here.
+  starts; the real party moves one whole tile per step. Player movement is still free-pixel here
+  and does not move the party object, so the objects that follow it are in the wrong place too.
 
 Not ported yet in this area (none of it is exercised by a scene that could verify it):
 
@@ -267,33 +275,85 @@ Not ported, or ported without a scene that can verify it:
 - BG3 graphics (`TfrBG3Gfx`) and the map's colour math (`MapColorMath`) beyond the dialogue strips.
 - The monster-in-a-box treasure event still starts the battle directly.
 
-### Event timing (diagnosed, not ported)
+### Event timing (ported; no scene is MATCH yet)
 
-The fade level in the four caption scenes is one step away from the real `$4C`, and the scroll in
-captions 1 and 2 is one pixel away:
+The frame-by-frame order of the field loop is now the game's (field/reset.asm:60-135):
+`ExecEvent`, then either the pending map load (when no fade is running) or the object updates
+`UpdateObjActions` and `MoveObjs`. Ported in `crates/ff6-sim/src/event_vm.rs` and the map-load
+handler in `engine.rs`:
 
-| Scene | real `$4C` | ours | real BG1 v-scroll | ours |
+- `ExecEvent` (field/event.asm:60-185): the frame counter `$47` and the object sort every fourth
+  frame, the `sort_obj` wait `$0798`, pauses that count in the frame they start (`$E3`), the wait
+  for a fade (`$E1` bit 6) and for an object (`$E2`), and the game's own event stack (`$E8`,
+  `$0594`), so subroutine calls and repeats nest as in the game.
+- Fades (`UpdateBrightness`, field/screen.asm), the object scripts (`ExecObjScript`, `ObjCmdTbl`,
+  field/obj.asm:4400-5098), `UpdateObjActions` (obj.asm:4239, six objects per frame from the
+  sorted list), `MoveObjs` (obj.asm:858-960) and the object sort `_c0714a` (obj.asm:3932).
+- Map load: `InitNPCs` (obj.asm:241-407) from the map's NPC data and the live event bits, with
+  the NPC event bits set up by `$C0/E0A0` on a new game; `InitPlayerPos`, `InitPlayerObj`;
+  `PushPartyMap` / `PopPartyPos` (obj.asm:3338-3418); and the map's startup event
+  (field/init.asm:421-516, pointer table `MapInitEvent` at `$D1/FA00`), run inside the load
+  until event bit `$1CF` clears.
+- A new game loads the starting map from `$C0/0004-0007`, so the camera object starts where the
+  game puts it.
+- `decode_map_npcs` read the NPC speed as the facing direction; fixed (facing is byte 8 & 3,
+  speed is byte 5 >> 6).
+
+What the harness and the frame traces show:
+
+| Scene | pixels before | pixels now | `field.*` fields differing before | now |
 |---|---|---|---|---|
-| prologue_caption_1 | `$CC` | `$CE` | 46 | 47 |
-| prologue_caption_2 | `$98` | `$96` | 718 | 719 |
-| prologue_caption_3 | `$54` | `$52` | 304 | 304 |
-| prologue_caption_4 | `$5E` | `$5C` | 0 | 0 |
+| prologue_caption_1 | 2,229 | 1,746 | 1 (scroll 47 vs 46) | 0 |
+| prologue_caption_2 | 29,248 | 1,659 | 2 (scroll 719 vs 718) | 0 |
+| prologue_caption_3 | 0 | 0 | 0 | 0 |
+| prologue_caption_4 | 0 | 0 | 0 | 0 |
+| narshe_dlg_000B | 1,691 | 1,466 | 0 | 0 |
+| narshe_control | 1,732 | 1,269 | 0 | 0 |
+| narshe_dlg_000D | 23,946 | 23,954 | 4 | 8 (4 of them object positions, a field added in this step) |
 
-Two causes found in the disassembly:
+The "before" columns compare fewer fields: `field.event`, `field.fade` and `field.objects` were
+added to the probe on both sides in this step, and all three are identical in the four captions,
+the ten cliff scenes, `narshe_dlg_000B` and `narshe_control`.
 
-- **Pauses are one frame too long.** `EventCmd_91..95`, `$B4`, `$B5` (field/event.asm:3821-3897)
-  store the count in `$e3` and jump to `ContinueEvent` (event.asm:68-73), which decrements it in
-  the same frame. This engine starts counting on the next frame. With that changed (tried, then
-  reverted), captions 2, 3 and 4 have the real `$4C` and caption 2 has no `field.*` difference
-  left (2,233 pixels), but caption 1 moves to `$D2` and caption 3 to scroll 303 (23,641 pixels),
-  because of the next two points.
-- **`sort_obj` does not wait.** `EventCmd_45` (event.asm:474-480) sets `$0798`, and `ExecEvent`
-  returns until the sort that runs when `$47 & 3 == 0` clears it (event.asm:60-66, 75-76). Caption
-  1 has a `sort_obj` between its `dlg` and its pauses (event_main.asm:100398-100406); this engine
-  continues immediately.
-- **Caption 3's camera** reaches scroll 303 one frame early once pauses are right; not traced.
+A per-frame trace of both sides (event pc, pause counter, fade, object list) from power on to the
+last scene, cut into segments at each change of event pc: 103 segments have the same length on
+both sides and 40 do not. The 40 are:
 
-These belong to the event interpreter and are left for a step of their own.
+- **Lag frames.** The real game takes more than one frame for some commands (loading a song,
+  `$F0`; loading a map), and the pause that follows is shorter by that much in real frames. This
+  engine has no lag frames, so the same number of interpreter ticks takes fewer frames.
+- **Start-up**: the frames before the first event command.
+- **The player's walk in Narshe** (206 ticks in the capture, 114 here) and everything after the
+  battle, where the map is reloaded outside the interpreter.
+
+One value comes from the reference emulator, not from the ROM: `$1FD3-$1FF2` (the saved tile of
+each character object) is never written by `InitNewGame`, and `ClearRAM` stops at `$11FF`
+(field/reset.asm:759-770), so on a new game `PopPartyPos` reads power-on memory. The emulator
+core fills work RAM with `$55` (the unused ranges `$1440-$147F` and `$7E/E33F-$7E/E7BE` of
+`goldens/raw/ref/battle_command_1.wram.bin` hold nothing else), which puts the characters that
+have not been placed yet at (1360, 1360). This engine uses the same `$55` (`POWER_ON_WRAM`).
+
+Not ported, or ported without a scene that verifies it:
+
+- Lag frames (above).
+- `GetTopChar` / `PopCharFlags` (the party order behind event command `$47` and `$3F`).
+- In `InitNPCs`: the BG2 scroll flag, special graphics, sprite and layer priority, animation
+  flags and the object map. NPC random movement (`NPCMoveRand`); the ROM's maps use movement
+  types 0 and 3 only.
+- The object collision test in `ExecObjScript` (obj.asm:4430-4449) and the object map.
+- `Rand`: branches `$FA`/`$FB` in object scripts use this engine's own generator.
+- Object command `$F9` (start an event) is ported from the listing but no scene runs one.
+- The game load menu (`$AB`): the command clears its event bit and goes on.
+- Map loads that do not go through the interpreter (doors and exits, the reload after a battle)
+  skip the object setup and the startup event. `PopPartyPos` also runs when the same map is
+  reloaded; the game skips it then (`$58`, init.asm:316-317).
+- The startup event's save of the party object's movement type (`$087D`), and a startup event
+  that changes the brightness.
+- `PopPartyMap`, and the two flag bits `PopPartyPos` sets (`$0880`, `$0881` bit 5).
+- The scroll wait (`$E1` bit 5), entrance fades, and the pose commands `$CC-$CF`.
+- Drawing: objects are still not drawn by a port of `DrawObjSprites`, and the animated map tiles
+  and the palette animation are not ported. The remaining pixels of caption 2 and the Narshe
+  scenes are at the sprites and the steam; caption 1's are not traced.
 
 ## Not covered yet
 

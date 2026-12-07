@@ -166,6 +166,23 @@ pub fn field_state(e: &Ff6Engine) -> Value {
             "choice": f.dlg.choice,
             "num_choices": f.dlg.num_choices,
         },
+        // `$E5`, `$E3`, `$E1`, `$E8`, `$0798`, `$47`
+        "event": {
+            "pc": e.event_vm.pc_address(),
+            "pause": e.event_vm.wait_frames,
+            "wait": e.event_vm.wait,
+            "stack": e.event_vm.sp * 3,
+            "sort_wait": e.event_vm.sort_wait as u8,
+            "counter": e.event_vm.counter,
+        },
+        // `$4A`, `$4C`
+        "fade": {"ctrl": e.event_vm.fade_ctrl, "level": e.event_vm.brightness},
+        // The active object list `$0803` in update order, with `$086A` / `$086D` and whether
+        // the movement type `$087C & $0F` is 1 (object script).
+        "objects": e.event_vm.obj_list.iter().map(|&id| {
+            let a = &e.event_vm.actors[id as usize];
+            json!({"id": id, "x": (a.x.floor() as i32 & 0xFFFF), "y": (a.y.floor() as i32 & 0xFFFF), "script": a.scripted})
+        }).collect::<Vec<_>>(),
     })
 }
 
@@ -257,7 +274,14 @@ fn strings(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn run(engine: &mut Ff6Engine, script: &Path, out: &Path) -> Result<(), String> {
+/// `trace`: write the field state of every frame to this file, one JSON object per line (a
+/// diagnostic; `capture_ref.py --trace` writes the same record).
+pub fn run(engine: &mut Ff6Engine, script: &Path, out: &Path, trace: Option<&Path>) -> Result<(), String> {
+    use std::io::Write;
+    let mut trace = match trace {
+        Some(t) => Some(std::io::BufWriter::new(std::fs::File::create(t).map_err(|e| format!("{}: {e}", t.display()))?)),
+        None => None,
+    };
     let text = std::fs::read_to_string(script).map_err(|e| format!("{}: {e}", script.display()))?;
     let doc: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let steps = doc["steps"].as_array().ok_or("script has no steps")?;
@@ -271,10 +295,18 @@ pub fn run(engine: &mut Ff6Engine, script: &Path, out: &Path) -> Result<(), Stri
     let mut diverged: Vec<Value> = Vec::new();
     let mut captured: Vec<String> = Vec::new();
 
-    let step = |engine: &mut Ff6Engine, tracker: &mut Tracker, hold: &[String], frame: &mut u64| -> Value {
+    let mut step = |engine: &mut Ff6Engine, tracker: &mut Tracker, hold: &[String], frame: &mut u64| -> Value {
         engine.tick(joypad(hold));
         *frame += 1;
-        tracker.update(probe(engine))
+        let p = tracker.update(probe(engine));
+        if let Some(t) = trace.as_mut() {
+            let mut rec = json!({"frame": *frame, "module": p["module"], "map": p["map"], "dialog_id": p["dialog_id"]});
+            if p["module"] == "field" {
+                rec["field"] = field_state(engine);
+            }
+            writeln!(t, "{rec}").expect("write trace");
+        }
+        p
     };
 
     for (idx, s) in steps.iter().enumerate() {

@@ -129,6 +129,40 @@ def field_state(core):
         "player_px": [u16(core.peek(0x086A + obj, 2), 0), u16(core.peek(0x086D + obj, 2), 0)],  # object x/y
         "player_tile": [zp[0xAF], zp[0xB0]],                    # $AF party xy position (in tiles)
         "dialog": dialog_state(core, zp),
+        "event": event_state(core, zp),
+        "fade": {"ctrl": zp[0x4A], "level": zp[0x4C]},         # $4A fade speed (bit 7 = out), $4C brightness * 16
+        "objects": object_state(core, zp),
+    }
+
+
+def object_state(core, zp):
+    """The active object list in update order (`$0803`, built by `_c0714a`, field/obj.asm:3932).
+
+    `UpdateObjActions` (field/obj.asm:4239) updates six list entries per frame, so an object's
+    place in this list decides which frames its script runs on.
+    """
+    ptrs = core.peek(0x0803, zp[0xDD])                          # $DD = number of active objects * 2
+    out = []
+    for i in range(0, zp[0xDD], 2):
+        o = u16(ptrs, i)                                        # pointer to the object data, $29 bytes each
+        d = core.peek(0x0867 + o, 0x29)
+        out.append({
+            "id": o // 0x29,                                    # $30 = camera
+            "x": u16(d, 0x03), "y": u16(d, 0x06),               # $086A / $086D position in pixels
+            "script": (d[0x15] & 0x0F) == 1,                    # $087C movement type 1: object script
+        })
+    return out
+
+
+def event_state(core, zp):
+    """Event interpreter state (field/event.asm `ExecEvent`)."""
+    return {
+        "pc": zp[0xE5] | (zp[0xE6] << 8) | (zp[0xE7] << 16),    # $E5 event script pointer
+        "pause": u16(zp, 0xE3),                                 # $E3 pause counter
+        "wait": zp[0xE1],                                       # $E1 waiting for: $80 object, $40 fade, $20 scroll
+        "stack": u16(zp, 0xE8),                                 # $E8 event stack pointer (3 per call)
+        "sort_wait": core.peek(0x0798, 1)[0],                   # $0798 waiting for the object sort
+        "counter": zp[0x47],                                    # $47 event frame counter
     }
 
 

@@ -243,10 +243,8 @@ pub struct FieldState {
     pub parallax_id: u8,
     pub event_cutscene_active: bool,
     pub party_in_magitek: bool,
+    /// Screen brightness 0-15 as last written to `INIDISP` (`UpdateBrightness`, field/screen.asm:1251-1253).
     pub fade_level: u8,
-    pub fade_accum: u8,
-    pub fade_target: u8,
-    pub fade_speed: u8,
     pub mosaic_reg: u8, // $2106
     /// Dialog text and window state (`field/text.asm`, `field/window.asm`).
     #[serde(default)]
@@ -322,9 +320,6 @@ impl Default for FieldState {
             event_cutscene_active: false,
             party_in_magitek: false,
             fade_level: 15,
-            fade_accum: 0xF0,
-            fade_target: 15,
-            fade_speed: 1,
             mosaic_reg: 0,
             dlg: Dialog::default(),
             mode7_march: Mode7MarchState::default(),
@@ -908,7 +903,8 @@ impl FieldState {
         (tiles_written, high_prio)
     }
 
-    pub fn tick(&mut self) -> (bool, bool) {
+    /// Returns whether the Mode 7 march finished this frame.
+    pub fn tick(&mut self) -> bool {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         // Advance real ROM BG1/BG2 animated tile bank counters on even frames (`TfrBGAnimGfx` in `reset.asm:332`)
         if (self.frame_counter & 1) == 0 {
@@ -921,21 +917,6 @@ impl FieldState {
         // `CalcScrollPos` (field/map.asm:2155) adds the event scroll speed to the BG2 position every frame.
         self.bg2_event_scroll[0] += self.bg2_event_speed[0];
         self.bg2_event_scroll[1] += self.bg2_event_speed[1];
-        let mut fade_finished = false;
-        let target_accum = self.fade_target.min(15) << 4;
-        if self.fade_accum != target_accum {
-            let step = self.fade_speed.max(1);
-            if self.fade_accum < target_accum {
-                self.fade_accum = self.fade_accum.saturating_add(step).min(target_accum);
-            } else {
-                self.fade_accum = self.fade_accum.saturating_sub(step).max(target_accum);
-            }
-            self.fade_level = self.fade_accum >> 4;
-            if self.fade_accum == target_accum {
-                fade_finished = true;
-            }
-        }
-
         let mut mode7_finished = false;
         if self.mode7_march.active {
             self.mode7_march.frame += 1;
@@ -964,7 +945,7 @@ impl FieldState {
             }
         }
 
-        (fade_finished, mode7_finished)
+        mode7_finished
     }
 
     pub fn render(&mut self, rom: &Rom, ppu: &mut SPpu, fb: &mut [u8], actors: &[EventActor]) {
@@ -1060,7 +1041,12 @@ impl FieldState {
         let mut veh_uploaded = false;
         let mut actor_slot = 0u16;
         let mut party_actor_drawn = false;
-        for actor in actors.iter().filter(|a| a.visible && a.id < 0x30).take(16) {
+        // The map's NPCs are objects `$10-$2F` (`InitNPCs`, field/obj.asm:241-407). Each drawn
+        // object takes 8 tiles from `$170`, which leaves room for 18.
+        for actor in actors.iter().filter(|a| a.visible && a.id < 0x30) {
+            if actor_slot >= 18 {
+                break;
+            }
             let (sx, sy) = self.obj_screen_pos(actor.x, actor.y);
             if sx > -24 && sx < SCREEN_WIDTH as i16 + 24 && sy > -24 && sy < SCREEN_HEIGHT as i16 + 24 {
                 if actor.id == 0 {
@@ -1282,77 +1268,7 @@ impl FieldState {
                 }
             }
         }
-        // Render real ROM map NPCs (`MapNpcPtrs`, $C4/1A10) filtered by real ROM `InitNPCSwitch` ($C0/E0A0).
-        // Suppress map NPCs during the Map 20 opening narration pan so no townsperson peeks behind the prologue text.
-        if self.fade_level > 0 && !(self.map_id == 20 && self.event_cutscene_active) {
-            let _ = veh_uploaded;
-            let init_npc_switches = rom.hirom_slice(0xC0_E0A0, 128).ok();
-            for (npc_i, npc) in self.npcs.iter().take(12).enumerate() {
-                if oam_idx + 6 > 128 || (npc.x == 0 && npc.y == 0) {
-                    continue;
-                }
-                if let Some(sw) = init_npc_switches {
-                    let bit = npc.switch_bit as usize;
-                    if bit < 1024 && (sw[bit >> 3] & (1u8 << (bit & 7))) == 0 {
-                        continue;
-                    }
-                }
-                let (sx, sy) = self.obj_screen_pos(npc.x as f32 * 16.0, npc.y as f32 * 16.0);
-                if sx > -16 && sx < SCREEN_WIDTH as i16 + 16 && sy > -16 && sy < SCREEN_HEIGHT as i16 + 16 {
-                    let (pose_id, hflip) = field_walk_pose_id(npc.facing & 3, 0);
-                    let tile_base = 0x108u16 + (npc_i as u16) * 8;
-                    if npc.sprite_id < 24 {
-                        if let Ok(pose_tiles) = ff6_rom::battle::decode_battle_char_pose(rom, npc.sprite_id, pose_id) {
-                            for (t, bytes) in pose_tiles.iter().enumerate() {
-                                ppu.upload_vram_bytes(FIELD_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
-                            }
-                            let layout = if hflip {
-                                [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8), (7, 0, 16), (6, 8, 16)]
-                            } else {
-                                [(2, 0, 0), (3, 8, 0), (4, 0, 8), (5, 8, 8), (6, 0, 16), (7, 8, 16)]
-                            };
-                            for (t, ox, oy) in layout {
-                                ppu.oam[oam_idx] = OamEntry {
-                                    x: sx + ox,
-                                    y: (sy - 16) + oy,
-                                    tile: tile_base + t,
-                                    palette: npc.palette & 7,
-                                    priority: 2,
-                                    hflip,
-                                    vflip: false,
-                                    large: false,
-                                    visible: true,
-                                };
-                                oam_idx += 1;
-                            }
-                        }
-                    } else if let Ok(raw) = ff6_rom::field::read_map_sprite_gfx(rom, npc.sprite_id, 6) {
-                        if raw.len() >= 6 * 32 {
-                            ppu.upload_vram_bytes(FIELD_OBJ_CHR + tile_base * 16, &raw[..6 * 32]);
-                            let layout = if hflip {
-                                [(1, 0, 0), (0, 8, 0), (3, 0, 8), (2, 8, 8), (5, 0, 16), (4, 8, 16)]
-                            } else {
-                                [(0, 0, 0), (1, 8, 0), (2, 0, 8), (3, 8, 8), (4, 0, 16), (5, 8, 16)]
-                            };
-                            for (t, ox, oy) in layout {
-                                ppu.oam[oam_idx] = OamEntry {
-                                    x: sx + ox,
-                                    y: (sy - 16) + oy,
-                                    tile: tile_base + t,
-                                    palette: npc.palette & 7,
-                                    priority: 2,
-                                    hflip,
-                                    vflip: false,
-                                    large: false,
-                                    visible: true,
-                                };
-                                oam_idx += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let _ = veh_uploaded;
 
         // Dialog window and text: the HDMA strips `UpdateDlgWindow` pointed at the window data.
         self.dlg.apply_hdma(ppu);

@@ -913,6 +913,10 @@ pub struct MapNpc {
     pub y: u8,
     pub facing: u8,
     pub sprite_id: u8,
+    /// `NPCProp::Speed` (byte 5, top two bits): index into `ObjMoveMult`.
+    pub speed: u8,
+    /// `NPCProp::Movement` (byte 7, low four bits): 0 none, 3 random.
+    pub movement: u8,
 }
 
 pub fn decode_short_exits(rom: &Rom, map_id: u16) -> Result<Vec<ShortExit>> {
@@ -1012,8 +1016,12 @@ pub fn decode_map_npcs(rom: &Rom, map_id: u16) -> Result<Vec<MapNpc>> {
             switch_bit,
             x: c[4] & 0x7F,
             y: c[5] & 0x3F,
-            facing: (c[5] >> 6) & 0x03,
+            // field/obj.asm:323-332 and event/npc_prop.inc:84-103: the direction is byte 8,
+            // the top bits of byte 5 are the speed
+            facing: c[8] & 0x03,
             sprite_id: c[6],
+            speed: c[5] >> 6,
+            movement: c[7] & 0x0F,
         });
     }
     Ok(out)

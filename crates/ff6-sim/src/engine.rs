@@ -216,6 +216,15 @@ impl Ff6Engine {
         self.mode = GameMode::Field;
         self.party = build_opening_party(&self.rom);
         self.event_vm = EventVm::new();
+        self.event_vm.init_npc_switches(&self.rom);
+        // The reset code loads the starting map (`StartingMapIndex`, `StartingMapX`,
+        // `StartingMapY`, `$C0/0004-0007`) with `$11FA` = `$40`, no fade in
+        // (field/reset.asm:40-51, 60-78). The facing direction is left as it is.
+        let map_id = self.rom.hirom_u16(0xC0_0004).expect("StartingMapIndex is inside the ROM");
+        let x = self.rom.hirom_u8(0xC0_0006).expect("StartingMapX is inside the ROM");
+        let y = self.rom.hirom_u8(0xC0_0007).expect("StartingMapY is inside the ROM");
+        let facing = self.field.party_facing;
+        self.apply_vm_effect(VmEffect::LoadMap { map_id, x, y, facing, with_fade: false, startup_event: false });
         self.event_vm.start_event(NEW_GAME_EVENT_OFFSET);
         self.log("new_game", "Started cold New Game at $CA/0003");
     }
@@ -741,10 +750,9 @@ impl Ff6Engine {
         if self.field.mode7_march.active && self.input.just_pressed_start() {
             self.field.request_skip_mode7_march();
         }
-        let (fade_done, mode7_done) = self.field.tick();
-        if fade_done || (self.event_vm.waiting_for_fade && self.field.fade_accum == (self.field.fade_target.min(15) << 4)) {
-            self.event_vm.on_fade_complete();
-        }
+        let mode7_done = self.field.tick();
+        // `UpdateBrightness` in the NMI (field/reset.asm:205)
+        self.field.fade_level = self.event_vm.update_brightness();
         if mode7_done {
             self.event_vm.on_mode7_complete();
             self.log("mode7_end", "Mode 7 Magitek March completed");
@@ -1198,45 +1206,79 @@ impl Ff6Engine {
 
     pub fn apply_vm_effect(&mut self, eff: VmEffect) {
         match eff {
-            VmEffect::LoadMap { map_id, x, y, facing, with_fade } => {
+            VmEffect::LoadMap { map_id, x, y, facing, with_fade, startup_event } => {
                 self.field.load_map(&self.rom, &mut self.ppu, map_id, x, y, facing);
-                // Sync Map NPC sprite IDs & palettes (`MapNpcPtrs`, $C4/1A10) into Event VM slots 0x10..0x2F
-                // so cutscene actors (e.g. Narshe Guards spr=52 and Lobo dogs spr=25) use their real ROM sprites.
-                for (i, npc) in self.field.npcs.iter().enumerate() {
-                    let slot = 0x10 + i;
-                    if let Some(actor) = self.event_vm.actors.get_mut(slot) {
-                        actor.sprite_id = npc.sprite_id;
-                        actor.palette = npc.palette;
-                        actor.facing = npc.facing;
+                // The objects are sorted and the party object, the first of the list, is put on
+                // the entry tile (`_c0714a` and `InitPlayerPos`, field/init.asm:339-340,
+                // field/player.asm:24-42). On the first load of a new game no character exists
+                // yet, so that object is the camera.
+                // Before that the character objects go back to their saved tiles (`PopPartyPos`,
+                // init.asm:336). The game skips this when it reloads the same map (`$58`,
+                // init.asm:316-317), which this handler does not tell apart.
+                self.event_vm.map_id = map_id;
+                self.event_vm.pop_party_pos();
+                self.event_vm.sort_objects();
+                let party_obj = self.event_vm.party_obj as usize;
+                self.event_vm.actors[party_obj].x = x as f32 * 16.0;
+                self.event_vm.actors[party_obj].y = y as f32 * 16.0;
+                // `InitNPCs` (field/obj.asm:241-407): clear the NPC objects, fill them from the
+                // map's NPC data, enable and show the ones whose event bit is set, then sort the
+                // active objects. Not ported from it: the BG2 scroll flag, special graphics,
+                // sprite and layer priority, animation flags and the object map.
+                for slot in 0x10..0x30u8 {
+                    self.event_vm.actors[slot as usize] = crate::event_vm::EventActor::new(slot);
+                }
+                for (i, npc) in self.field.npcs.iter().enumerate().take(0x20) {
+                    let on = self.event_vm.get_bit(crate::event_vm::NPC_SWITCH_BIT + npc.switch_bit);
+                    let actor = &mut self.event_vm.actors[0x10 + i];
+                    actor.sprite_id = npc.sprite_id;
+                    actor.palette = npc.palette;
+                    actor.facing = npc.facing;
+                    actor.enabled = on;
+                    actor.visible = on;
+                    actor.x = npc.x as f32 * 16.0;
+                    actor.y = npc.y as f32 * 16.0;
+                    actor.speed_idx = npc.speed;
+                }
+                self.event_vm.sort_objects();
+                // `InitPlayerObj` (field/init.asm:413, field/player.asm:49-67): the party object
+                // stops and its speed becomes 2. Its facing direction (`$0743`) is not set here.
+                let party_obj = self.event_vm.party_obj as usize;
+                let p = &mut self.event_vm.actors[party_obj];
+                p.dir = 0;
+                p.steps = 0;
+                p.vel_x = 0.0;
+                p.vel_y = 0.0;
+                p.speed_idx = 2;
+                // The map's startup event (field/init.asm:421-516): the interpreter and the
+                // objects run in a loop, with no frames in between, until the event gives the
+                // user control (event bit `$1CF` clear).
+                if startup_event && self.event_vm.begin_startup_event(&self.rom, map_id) {
+                    let mut budget = 100_000u32;
+                    loop {
+                        budget -= 1;
+                        assert!(budget > 0, "startup event of map {map_id} never gives control back");
+                        for eff in self.event_vm.exec_event(&self.rom, &mut self.field.dlg) {
+                            assert!(!matches!(eff, VmEffect::LoadMap { .. }), "startup event of map {map_id} loads a map");
+                            self.apply_vm_effect(eff);
+                        }
+                        if !self.event_vm.get_bit(crate::event_vm::NO_USER_CONTROL_BIT) {
+                            break;
+                        }
+                        self.event_vm.update_obj_actions(&self.rom);
+                        self.event_vm.move_objs(&self.rom);
+                    }
+                    if self.event_vm.startup_event_returns_to_idle(&self.rom) {
+                        for eff in self.event_vm.exec_event(&self.rom, &mut self.field.dlg) {
+                            self.apply_vm_effect(eff);
+                        }
                     }
                 }
-                if let Some(p0) = self.event_vm.actors.first_mut() {
-                    p0.x = x as f32 * 16.0;
-                    p0.y = y as f32 * 16.0;
-                }
-                // The map load puts the party object (`$0803`) on the entry tile and
-                // `InitPlayerObj` sets its speed to 2 (field/init.asm:413, field/player.asm:49-67).
-                let party_speed = crate::event_vm::obj_speed_px(&self.rom, 2);
-                let party_obj = self.event_vm.party_obj as usize;
-                if let Some(p) = self.event_vm.actors.get_mut(party_obj) {
-                    p.x = x as f32 * 16.0;
-                    p.y = y as f32 * 16.0;
-                    p.speed = party_speed;
-                }
-                if let Some(cam) = self.event_vm.actors.get_mut(0x30) {
-                    cam.x = x as f32 * 16.0;
-                    cam.y = y as f32 * 16.0;
-                }
+                self.event_vm.map_loaded(with_fade);
+                // `InitPPU` turns the screen off for the load (field/reset.asm:819-821, called
+                // from `LoadMap`, field/init.asm:377). The brightness `$4C` and the fade in are
+                // `EventVm::map_loaded`.
                 self.field.fade_level = 0;
-                self.field.fade_accum = 0;
-                if with_fade {
-                    self.field.fade_target = 15;
-                    self.field.fade_speed = 1;
-                } else {
-                    // `flags & 0x40`: disable auto fade-in — screen stays dark until EventCmd_59
-                    self.field.fade_target = 0;
-                    self.field.fade_speed = 1;
-                }
                 self.log("map", format!("map_id={map_id} xy=({x},{y})"));
             }
             VmEffect::PlaySong { song_id, .. } => self.play_song(song_id),
@@ -1279,18 +1321,6 @@ impl Ff6Engine {
                 self.menu.open_shop(&self.rom, shop_id);
                 self.mode = GameMode::Menu;
                 self.log("shop", format!("shop_id={shop_id}"));
-            }
-            VmEffect::SetFade { target, speed } => {
-                // Exact `event.asm:2249` (`EventCmd_59`: `$4c = $10`) and `event.asm:2264` (`EventCmd_5a`: `$4c = $f0`)
-                if target >= 15 {
-                    self.field.fade_accum = self.field.fade_accum.max(0x10);
-                    self.field.fade_level = self.field.fade_accum >> 4;
-                } else if target == 0 && self.field.fade_accum == 0 {
-                    self.field.fade_accum = 0xF0;
-                    self.field.fade_level = 15;
-                }
-                self.field.fade_target = target.min(15);
-                self.field.fade_speed = speed.max(1);
             }
             VmEffect::ScreenFlash { .. } => {}
             VmEffect::GiveItem(item_id) => {
@@ -1415,11 +1445,8 @@ impl Ff6Engine {
             VmEffect::OpenNameMenu(char_id) => {
                 self.log("name_menu", format!("Name menu for char {char_id}"));
             }
-            VmEffect::OpenSaveMenu => {
-                self.menu.open_main();
-                self.menu.screen = crate::menu::MenuScreen::Save;
-                self.mode = GameMode::Menu;
-                self.log("save_menu", "Opened Save menu from Event VM");
+            VmEffect::GameLoadMenu => {
+                self.log("game_load_menu", "Event asked for the game load menu (not ported): no game loaded");
             }
             VmEffect::MonsterInBox => {
                 self.sync_party_equipment();

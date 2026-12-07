@@ -1143,36 +1143,54 @@ fn phase16_event_vm_actor_queues_and_bank_c0_story_opcodes() {
     let mut actor = ff6_sim::event_vm::EventActor::new(0);
     let mut event_bits = vec![0u8; 0xE0];
     let mut rng = 0x1234_5678u32;
-    actor.queue = vec![
+    actor.start_script(vec![
         0xC7,             // disable walk anim
         0xC8, 0x03,       // layer priority = 3
         0xC9, 0x01,       // vehicle = Chocobo
-        0xD5, 0x05, 0x07, // teleport to (5*16, 7*16) = (80, 112)
-        0xD7,             // move to the party object's position (`ObjCmd_d7`)
+        0xD5, 0x05, 0x07, // teleport to (5*16, 7*16) = (80, 112); ends the update
+        0xD7,             // move to the party object's position (`ObjCmd_d7`); ends the update
         0xE1, 0x0A,       // set event bit 0x000A
         0xE2, 0x03,       // set event bit 0x0103
         0xE4, 0x0A,       // clear event bit 0x000A
-        0xE0, 0x02,       // pause 2 * 4 = 8 frames
-        0xDC,             // jump low (16 frames, height 8)
+        0xE0, 0x02,       // stop and wait 2 updates; ends the update
+        0xDC,             // jump low
         0xFF,             // end
-    ];
+    ]);
     let party_pos = (48.0, 64.0);
-    let jumped = actor.tick(&rom, &mut event_bits, &mut rng, party_pos);
-    assert!(jumped.is_none());
+    let mut update = |actor: &mut ff6_sim::event_vm::EventActor| {
+        let mut ctx = ff6_sim::event_vm::ObjScriptCtx { event_bits: &mut event_bits, rng_state: &mut rng, party_pos };
+        actor.exec_script(&rom, &mut ctx)
+    };
+    // `ObjCmd_d5` ends the update (field/obj.asm:4890-4910)
+    assert!(update(&mut actor).is_none());
     assert!(!actor.walk_anim);
     assert_eq!(actor.layer_prio, 3);
     assert_eq!(actor.vehicle, 1);
+    assert_eq!((actor.x, actor.y), (80.0, 112.0), "$D5 must put the object on tile (5, 7)");
+    // `ObjCmd_d7` ends the update too (obj.asm:4916-4932)
+    update(&mut actor);
     assert_eq!((actor.x, actor.y), party_pos, "$D7 must move the object to the party object's position");
-    assert_eq!((actor.step_dx, actor.step_dy), (0.0, 0.0), "$D5 / $D7 are not movement");
+    assert_eq!((actor.vel_x, actor.vel_y), (0.0, 0.0), "$D5 / $D7 are not movement");
+    // `ObjCmd_e0` sets the wait counter `$0882` and ends the update (obj.asm:4959-4977)
+    update(&mut actor);
+    drop(update);
     assert_eq!((event_bits[0x0A >> 3] & (1 << (0x0A & 7))), 0, "$E4 must clear bit 0x000A");
     assert_ne!((event_bits[0x103 >> 3] & (1 << (0x103 & 7))), 0, "$E2 must set bit 0x0103");
-    assert_eq!(actor.move_frames_left, 8, "$E0 0x02 must pause 8 frames");
-    for _ in 0..8 {
-        actor.tick(&rom, &mut event_bits, &mut rng, party_pos);
-    }
-    actor.tick(&rom, &mut event_bits, &mut rng, party_pos);
-    assert_eq!(actor.jump_height, 8, "$DC must trigger low jump");
-    assert!(actor.jump_frames > 0);
+    assert_eq!(actor.script_wait, 2, "$E0 0x02 must wait 2 updates");
+    assert!(actor.is_busy());
+    let mut update = |actor: &mut ff6_sim::event_vm::EventActor| {
+        let mut ctx = ff6_sim::event_vm::ObjScriptCtx { event_bits: &mut event_bits, rng_state: &mut rng, party_pos };
+        actor.exec_script(&rom, &mut ctx)
+    };
+    // the counter runs down over two updates (obj.asm:4413-4418) ...
+    update(&mut actor);
+    update(&mut actor);
+    assert_eq!(actor.script_wait, 0);
+    assert_eq!(actor.jump, 0);
+    // ... and the next one starts the jump (`ObjCmd_dc`, obj.asm:4938-4950) and ends the script
+    update(&mut actor);
+    assert_eq!(actor.jump, 0x0F, "$DC must start a low jump");
+    assert!(!actor.is_busy(), "$FF must end the script");
 
     // 3. Event VM caseword (`+$1EB4`), event variables (`$E8..$EB`), battle flags (`$B7..$B9`), and countdown timer (`$A0`)
     let mut vm = ff6_sim::event_vm::EventVm::new();

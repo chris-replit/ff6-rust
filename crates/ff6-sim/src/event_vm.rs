@@ -27,6 +27,8 @@ pub enum VmEffect {
         y: u8,
         facing: u8,
         with_fade: bool,
+        /// `$11FA & $80`: run the map's startup event during the load.
+        startup_event: bool,
     },
     PlaySong {
         song_id: u8,
@@ -45,10 +47,6 @@ pub enum VmEffect {
     StartMode7March,
     OpenShop {
         shop_id: u8,
-    },
-    SetFade {
-        target: u8,
-        speed: u8,
     },
     ScreenFlash {
         color_rgb: [u8; 3],
@@ -70,7 +68,8 @@ pub enum VmEffect {
     UnequipAll(u8),
     OptimizeEquip(u8),
     OpenNameMenu(u8),
-    OpenSaveMenu,
+    /// `$AB`: the game load menu was requested (not ported).
+    GameLoadMenu,
     MonsterInBox,
     SetParty([u8; 4]),
     InitCharProp {
@@ -120,36 +119,66 @@ pub struct EventTimer {
     pub flags: u8,
 }
 
-/// Active actor / NPC / camera object controlled by Event VM queues (`$00..$34`).
+/// Field object controlled by the event interpreter (`$00..$34`; `$30` is the camera). The real
+/// object data is `$29` bytes at `$0867 + object * $29`; the fields here name the bytes they stand for.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventActor {
     pub id: u8,
     pub sprite_id: u8,
     pub palette: u8,
+    /// `$0867 & $80`
     pub visible: bool,
+    /// `$0867 & $40`: the object exists. Only enabled objects are in the active object list.
+    #[serde(default)]
+    pub enabled: bool,
+    /// `$0867 & $07`: the party a character object belongs to (0 = none).
+    #[serde(default)]
+    pub party: u8,
+    /// Position in pixels (`$0869-$086E`, 24 bits each with 8 fraction bits). Every speed is a
+    /// multiple of 1/8 pixel, so the `f32` holds the same value exactly.
     pub x: f32,
     pub y: f32,
-    pub facing: u8, // 0=up, 1=right, 2=down, 3=left
-    pub speed: f32, // pixels per frame (0.5, 1.0, 2.0, 4.0)
+    pub facing: u8, // `$087F`: 0=up, 1=right, 2=down, 3=left
+    /// `$0875` object speed (index into `ObjMoveMult`).
+    #[serde(default = "default_obj_speed")]
+    pub speed_idx: u8,
     pub pose: u8,
+    /// The object script (the bytes after the event command that started it) and the position
+    /// of its next command (`$0883`).
     pub queue: Vec<u8>,
     pub queue_idx: usize,
-    pub move_dx: f32,
-    pub move_dy: f32,
-    pub move_frames_left: u16,
-    pub waiting: bool,
+    /// `$087C & $0F == 1`: the object is running its script. An event waiting for the object
+    /// (`$E1 & $80`) waits for this to clear (field/event.asm:95-110).
+    #[serde(default)]
+    pub scripted: bool,
+    /// `$0886` tiles left to move in the current movement command.
+    #[serde(default)]
+    pub steps: u8,
+    /// `$087E` movement direction (1-16, 0 = none).
+    #[serde(default)]
+    pub dir: u8,
+    /// `$0882` script wait counter, in object updates (one every 4 frames).
+    #[serde(default)]
+    pub script_wait: u8,
+    /// `$0871` / `$0873` movement speed in pixels per frame.
+    #[serde(default)]
+    pub vel_x: f32,
+    #[serde(default)]
+    pub vel_y: f32,
     #[serde(default)]
     pub walk_anim: bool,
     #[serde(default)]
     pub layer_prio: u8,
     #[serde(default)]
     pub vehicle: u8,
+    /// `$0887` jump counter.
     #[serde(default)]
-    pub jump_frames: u8,
+    pub jump: u8,
+    /// `$086F` y-offset of a jumping object.
     #[serde(default)]
-    pub jump_height: u8,
-    /// Movement applied by the last `tick` (pixels). Position changes made by `$D5` / `$D7` or a
-    /// map load are not movement and leave it at zero, as they leave the object's speed
+    pub jump_offset: u8,
+    /// Movement applied by the last `move_obj` (pixels). Position changes made by `$D5` / `$D7`
+    /// or a map load are not movement and leave it at zero, as they leave the object's speed
     /// (`$0871` / `$0873`) at zero.
     #[serde(default)]
     pub step_dx: f32,
@@ -157,15 +186,37 @@ pub struct EventActor {
     pub step_dy: f32,
 }
 
+fn default_obj_speed() -> u8 {
+    2
+}
+
 /// `ObjMoveMult` (`$C0/7ECA`, field/obj.asm:5523): speed multiplier for each object speed.
 const OBJ_MOVE_MULT_ADDR: u32 = 0xC0_7ECA;
+/// `ObjMoveRateH` / `ObjMoveMaskH` / `ObjMoveRateV` / `ObjMoveMaskV` (`$C0/7ED4`, `$7EF4`,
+/// `$7F14`, `$7F34`, field/obj.asm:5527-5544): 16 words each, one per movement direction.
+const OBJ_MOVE_RATE_H_ADDR: u32 = 0xC0_7ED4;
+const OBJ_MOVE_MASK_H_ADDR: u32 = 0xC0_7EF4;
+const OBJ_MOVE_RATE_V_ADDR: u32 = 0xC0_7F14;
+const OBJ_MOVE_MASK_V_ADDR: u32 = 0xC0_7F34;
+/// `ObjMoveDirTbl` (`$C0/7F54`, field/obj.asm:5547): facing direction for each movement direction.
+const OBJ_MOVE_DIR_TBL_ADDR: u32 = 0xC0_7F54;
+/// `ObjJumpLowTbl` followed by `ObjJumpHighTbl` (`$C0/59AD`, field/obj.asm:1232-1243).
+const OBJ_JUMP_TBL_ADDR: u32 = 0xC0_59AD;
 
-/// Pixels per frame for an object speed. `CalcObjMoveDir` (field/obj.asm:5486-5521) multiplies
-/// the direction's rate, `$40` for a straight move (`ObjMoveRateH` / `ObjMoveRateV`), by
-/// `ObjMoveMult[speed]`; the result is in 1/256 pixel.
+/// Pixels per frame for an object speed moving straight. `CalcObjMoveDir`
+/// (field/obj.asm:5486-5521) multiplies the direction's rate, `$40` for a straight move
+/// (`ObjMoveRateH` / `ObjMoveRateV`), by `ObjMoveMult[speed]`; the result is in 1/256 pixel.
 pub fn obj_speed_px(rom: &Rom, speed: u8) -> f32 {
     let mult = rom.hirom_u8(OBJ_MOVE_MULT_ADDR + speed as u32).expect("ObjMoveMult is inside the ROM");
     mult as f32 * 64.0 / 256.0
+}
+
+/// What the event interpreter is doing, for the object commands that depend on it.
+pub struct ObjScriptCtx<'a> {
+    pub event_bits: &'a mut [u8],
+    pub rng_state: &'a mut u32,
+    /// Position of the party object (`$0803`).
+    pub party_pos: (f32, f32),
 }
 
 impl EventActor {
@@ -175,232 +226,318 @@ impl EventActor {
             sprite_id: id,
             palette: 0,
             visible: false,
+            enabled: false,
+            party: 0,
             x: 0.0,
             y: 0.0,
             facing: 2,
-            speed: 1.0,
+            speed_idx: default_obj_speed(),
             pose: 0,
             queue: Vec::new(),
             queue_idx: 0,
-            move_dx: 0.0,
-            move_dy: 0.0,
-            move_frames_left: 0,
-            waiting: false,
+            scripted: false,
+            steps: 0,
+            dir: 0,
+            script_wait: 0,
+            vel_x: 0.0,
+            vel_y: 0.0,
             walk_anim: true,
             layer_prio: 2,
             vehicle: 0,
-            jump_frames: 0,
-            jump_height: 0,
+            jump: 0,
+            jump_offset: 0,
             step_dx: 0.0,
             step_dy: 0.0,
         }
     }
 
+    /// `$087C & $0F != 0`, for the one movement type modelled here (1: object script).
     pub fn is_busy(&self) -> bool {
-        self.move_frames_left > 0 || self.jump_frames > 0 || self.queue_idx < self.queue.len()
+        self.scripted
     }
 
-    /// Advance this actor's movement queue by 1 frame (60 FPS), matching `ExecObjScript` (`field/obj.asm:4413`).
-    /// Returns `Some(event_pc)` if `$F9` jumps to an event script.
-    /// `party_pos` is the position of the party object (`$0803`) before this frame's updates.
-    pub fn tick(&mut self, rom: &Rom, event_bits: &mut [u8], rng_state: &mut u32, party_pos: (f32, f32)) -> Option<usize> {
-        self.step_dx = 0.0;
-        self.step_dy = 0.0;
-        if self.jump_frames > 0 {
-            self.jump_frames -= 1;
-        }
-        if self.move_frames_left > 0 {
-            self.x += self.move_dx;
-            self.y += self.move_dy;
-            self.step_dx = self.move_dx;
-            self.step_dy = self.move_dy;
-            self.move_frames_left -= 1;
-            return None;
-        }
-        // Parse next queue command(s) until a timed move/wait is queued or queue ends
-        let mut guard = 0;
-        while self.queue_idx < self.queue.len() && guard < 16 {
-            guard += 1;
-            let cmd = self.queue[self.queue_idx];
-            self.queue_idx += 1;
+    /// Start an object script (`InitObjScript`, field/event.asm:274-292).
+    pub fn start_script(&mut self, script: Vec<u8>) {
+        self.scripted = true;
+        self.steps = 0;
+        self.queue = script;
+        self.queue_idx = 0;
+    }
+
+    /// The object is on a tile boundary: the fraction and the low 4 bits of both pixel
+    /// positions are clear (field/obj.asm:4253-4263, 945-954).
+    pub fn on_tile(&self) -> bool {
+        self.x.rem_euclid(16.0) == 0.0 && self.y.rem_euclid(16.0) == 0.0
+    }
+
+    fn script_u8(&self, at: usize) -> u8 {
+        *self.queue.get(at).unwrap_or_else(|| {
+            panic!("object ${:02X}: script {:02X?} read at {at}, past its end without $FF", self.id, self.queue)
+        })
+    }
+
+    /// `CalcObjMoveDir` (field/obj.asm:5486-5521): speed for the movement direction `$087E`.
+    fn calc_move_dir(&mut self, rom: &Rom) {
+        let word = |addr: u32, i: u32| rom.hirom_u16(addr + i * 2).expect("object movement tables are inside the ROM");
+        let mult = rom.hirom_u8(OBJ_MOVE_MULT_ADDR + self.speed_idx as u32).expect("ObjMoveMult is inside the ROM") as u16;
+        let i = (self.dir - 1) as u32;
+        let vel = |rate: u16, mask: u16| {
+            // 8-bit multiply, then `eor mask / bpl / inc`: negate when the mask is `$FFFF`
+            let mut v = ((rate & 0xFF) * mult) ^ mask;
+            if v & 0x8000 != 0 {
+                v = v.wrapping_add(1);
+            }
+            v as i16 as f32 / 256.0
+        };
+        self.vel_x = vel(word(OBJ_MOVE_RATE_H_ADDR, i), word(OBJ_MOVE_MASK_H_ADDR, i));
+        self.vel_y = vel(word(OBJ_MOVE_RATE_V_ADDR, i), word(OBJ_MOVE_MASK_V_ADDR, i));
+    }
+
+    /// `ExecObjScript` (field/obj.asm:4413-4560 and the `ObjCmd_xx` routines to 5098): one
+    /// update of a script-controlled object. `UpdateObjActions` calls it at most once every
+    /// 4 frames, and only while the object is on a tile boundary.
+    /// Returns `Some(event_pc)` if `$F9` asks for an event script.
+    ///
+    /// Not ported: the test that stops a move into a tile another object occupies
+    /// (obj.asm:4430-4449), the object map and layer priority updates, and `Rand`.
+    pub fn exec_script(&mut self, rom: &Rom, ctx: &mut ObjScriptCtx) -> Option<usize> {
+        loop {
+            // obj.asm:4413-4418: script wait counter
+            if self.script_wait > 0 {
+                self.script_wait -= 1;
+                return None;
+            }
+            // obj.asm:4420-4477: take the next step of a movement command
+            if self.steps != 0 && self.dir != 0 {
+                self.calc_move_dir(rom);
+                self.steps -= 1;
+                return None;
+            }
+            // obj.asm:4479-4541: next script command
+            let at = self.queue_idx;
+            let cmd = self.script_u8(at);
             match cmd {
-                // Exact SNES `field/obj.asm:4490`: $00..$7F = set graphical pose
+                // $00-$7F: set graphical position
                 0x00..=0x7F => {
                     self.pose = cmd;
+                    self.queue_idx += 1;
                 }
-                // $80..$9F: cardinal 1..8 tile steps
+                // $80-$9F: move 1-8 tiles up / right / down / left
                 0x80..=0x9F => {
-                    let dir = cmd & 3;
-                    let tiles = ((cmd >> 2) & 7) + 1;
-                    self.facing = dir;
-                    let (dx, dy) = match dir {
-                        0 => (0.0, -1.0),
-                        1 => (1.0, 0.0),
-                        2 => (0.0, 1.0),
-                        _ => (-1.0, 0.0),
-                    };
-                    let frames = ((tiles as f32 * 16.0) / self.speed.max(0.25)).round() as u16;
-                    self.move_dx = dx * self.speed;
-                    self.move_dy = dy * self.speed;
-                    self.move_frames_left = frames.max(1);
-                    return None;
+                    let v = cmd - 0x80;
+                    self.facing = v & 3;
+                    self.dir = (v & 3) + 1;
+                    self.steps = (v >> 2) + 1;
+                    self.queue_idx += 1;
                 }
-                // $A0..$AF: diagonal 1-tile movement (NE/SE/SW/NW + facing)
-                0xA0..=0xAF => {
-                    let dir = cmd & 3;
-                    let tiles = ((cmd >> 2) & 3) + 1;
-                    let (dx, dy, face) = match dir {
-                        0 => (1.0, -1.0, 1),  // NE
-                        1 => (1.0, 1.0, 1),   // SE
-                        2 => (-1.0, 1.0, 3),  // SW
-                        _ => (-1.0, -1.0, 3), // NW
-                    };
-                    self.facing = face;
-                    let frames = ((tiles as f32 * 16.0) / self.speed.max(0.25)).round() as u16;
-                    self.move_dx = dx * self.speed;
-                    self.move_dy = dy * self.speed;
-                    self.move_frames_left = frames.max(1);
-                    return None;
+                // $A0-$AB: one diagonal step (directions 5-16)
+                0xA0..=0xAB => {
+                    let v = cmd - 0x9C;
+                    self.dir = v + 1;
+                    self.facing = rom.hirom_u8(OBJ_MOVE_DIR_TBL_ADDR + v as u32).expect("ObjMoveDirTbl is inside the ROM");
+                    self.steps = 1;
+                    self.queue_idx += 1;
                 }
-                // $C0..$C5: object speed 0..5 (field/obj.asm:4527-4533)
-                0xC0..=0xC5 => self.speed = obj_speed_px(rom, cmd - 0xC0),
+                // $C0-$C5: set object speed
+                0xC0..=0xC5 => {
+                    self.speed_idx = cmd - 0xC0;
+                    self.queue_idx += 1;
+                }
                 // $C6 / $C7: enable / disable walking animation
-                0xC6 => self.walk_anim = true,
-                0xC7 => self.walk_anim = false,
-                // $C8 <prio>: set sprite layer priority (2 bytes)
+                0xC6 | 0xC7 => {
+                    self.walk_anim = cmd == 0xC6;
+                    self.queue_idx += 1;
+                }
+                // $C8 n: sprite layer priority
                 0xC8 => {
-                    if self.queue_idx < self.queue.len() {
-                        self.layer_prio = self.queue[self.queue_idx] & 3;
-                        self.queue_idx += 1;
-                    }
+                    self.layer_prio = self.script_u8(at + 1) & 3;
+                    self.queue_idx += 2;
                 }
-                // $C9 <vehicle>: set object vehicle (2 bytes: 0=none, 1=Chocobo, 2=Magitek, 3=Raft)
+                // $C9 n: vehicle
                 0xC9 => {
-                    if self.queue_idx < self.queue.len() {
-                        self.vehicle = self.queue[self.queue_idx];
-                        self.queue_idx += 1;
-                    }
+                    self.vehicle = self.script_u8(at + 1);
+                    self.queue_idx += 2;
                 }
-                // Facing ($CC..$CF)
-                0xCC => self.facing = 0,
-                0xCD => self.facing = 1,
-                0xCE => self.facing = 2,
-                0xCF => self.facing = 3,
-                // Show / hide ($D0..$D1)
-                0xD0 => self.visible = true,
-                0xD1 => self.visible = false,
-                // $D5 <x> <y>: set position (3 bytes)
+                // $CC-$CF: turn up / right / down / left
+                0xCC..=0xCF => {
+                    self.facing = cmd - 0xCC;
+                    self.queue_idx += 1;
+                }
+                // $D0: show object
+                0xD0 => {
+                    self.visible = true;
+                    self.queue_idx += 1;
+                }
+                // $D1: hide object. It also clears the movement type (obj.asm:4744-4746), so
+                // the script goes on to the end of this update and is never run again.
+                0xD1 => {
+                    self.visible = false;
+                    self.scripted = false;
+                    self.queue_idx += 1;
+                }
+                // $D5 x y: set position; ends the update (obj.asm:4883-4910)
                 0xD5 => {
-                    if self.queue_idx + 1 < self.queue.len() {
-                        self.x = self.queue[self.queue_idx] as f32 * 16.0;
-                        self.y = self.queue[self.queue_idx + 1] as f32 * 16.0;
-                        self.queue_idx += 2;
-                    }
+                    self.x = self.script_u8(at + 1) as f32 * 16.0;
+                    self.y = self.script_u8(at + 2) as f32 * 16.0;
+                    self.queue_idx += 3;
+                    return None;
                 }
-                // $D7: move the object to the party object's position (`ObjCmd_d7`, field/obj.asm:4916-4932)
+                // $D7: move to the party object's position; ends the update (obj.asm:4916-4932)
                 0xD7 => {
-                    self.x = party_pos.0;
-                    self.y = party_pos.1;
-                }
-                // $DC / $DD: jump low / jump high (1 byte)
-                0xDC => {
-                    self.jump_frames = 16;
-                    self.jump_height = 8;
+                    self.x = ctx.party_pos.0;
+                    self.y = ctx.party_pos.1;
+                    self.queue_idx += 1;
                     return None;
                 }
-                0xDD => {
-                    self.jump_frames = 24;
-                    self.jump_height = 16;
-                    return None;
+                // $DC / $DD: jump low / high (obj.asm:4938-4950)
+                0xDC | 0xDD => {
+                    self.jump = if cmd == 0xDC { 0x0F } else { 0x5F };
+                    self.queue_idx += 1;
                 }
-                // $E0 <n>: pause n * 4 frames (2 bytes, `ObjCmd_e0`)
+                // $E0 n: stop and wait n updates; ends the update (obj.asm:4959-4977)
                 0xE0 => {
-                    let n = if self.queue_idx < self.queue.len() {
-                        let v = self.queue[self.queue_idx];
-                        self.queue_idx += 1;
-                        v
+                    self.vel_x = 0.0;
+                    self.vel_y = 0.0;
+                    self.script_wait = self.script_u8(at + 1);
+                    self.queue_idx += 2;
+                    return None;
+                }
+                // $E1-$E3 n: set event bit; $E4-$E6 n: clear event bit
+                0xE1..=0xE6 => {
+                    let set = cmd < 0xE4;
+                    let page = (cmd - if set { 0xE1 } else { 0xE4 }) as usize;
+                    let bit = page * 256 + self.script_u8(at + 1) as usize;
+                    let mask = 1u8 << (bit & 7);
+                    if set {
+                        ctx.event_bits[bit >> 3] |= mask;
                     } else {
-                        1
-                    };
-                    self.move_dx = 0.0;
-                    self.move_dy = 0.0;
-                    self.move_frames_left = (n as u16).saturating_mul(4).max(1);
-                    return None;
-                }
-                // $E1..$E3 <bit>: set event bit ($0000..$02FF) directly from actor queue (2 bytes)
-                0xE1..=0xE3 => {
-                    if self.queue_idx < self.queue.len() {
-                        let bit = ((cmd - 0xE1) as u16) * 256 + self.queue[self.queue_idx] as u16;
-                        self.queue_idx += 1;
-                        let byte_idx = (bit >> 3) as usize;
-                        if byte_idx < event_bits.len() {
-                            event_bits[byte_idx] |= 1u8 << (bit & 7);
-                        }
+                        ctx.event_bits[bit >> 3] &= !mask;
                     }
+                    self.queue_idx += 2;
                 }
-                // $E4..$E6 <bit>: clear event bit ($0000..$02FF) directly from actor queue (2 bytes)
-                0xE4..=0xE6 => {
-                    if self.queue_idx < self.queue.len() {
-                        let bit = ((cmd - 0xE4) as u16) * 256 + self.queue[self.queue_idx] as u16;
-                        self.queue_idx += 1;
-                        let byte_idx = (bit >> 3) as usize;
-                        if byte_idx < event_bits.len() {
-                            event_bits[byte_idx] &= !(1u8 << (bit & 7));
-                        }
-                    }
-                }
-                // $F9 <addr24>: jump to event script (4 bytes)
+                // $F9 addr: start an event script; ends the update (obj.asm:4983-5011). The
+                // caller starts it only if no event is running, and the script moves on only then.
                 0xF9 => {
-                    if self.queue_idx + 2 < self.queue.len() {
-                        let b0 = self.queue[self.queue_idx] as usize;
-                        let b1 = self.queue[self.queue_idx + 1] as usize;
-                        let b2 = self.queue[self.queue_idx + 2] as usize;
-                        self.queue_idx += 3;
-                        return Some(b0 | (b1 << 8) | (b2 << 16));
-                    }
+                    let b = |i| self.script_u8(at + i) as usize;
+                    return Some(b(1) | (b(2) << 8) | (b(3) << 16));
                 }
-                // $FA <n> / $FC <n>: branch backward (50% / always) (2 bytes)
-                0xFA | 0xFC => {
-                    if self.queue_idx < self.queue.len() {
-                        let off = self.queue[self.queue_idx] as usize;
-                        self.queue_idx += 1;
-                        let take = if cmd == 0xFC {
-                            true
-                        } else {
-                            *rng_state = rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                            (*rng_state & 0x100) != 0
-                        };
-                        if take {
-                            self.queue_idx = self.queue_idx.saturating_sub(off + 2);
-                        }
-                    }
+                // $FA n / $FC n: branch backward (50% chance / always); $FB n / $FD n: forward.
+                // The offset counts from the command itself (obj.asm:5039-5079).
+                0xFA..=0xFD => {
+                    let take = cmd >= 0xFC || {
+                        *ctx.rng_state = ctx.rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (*ctx.rng_state & 0x100) != 0
+                    };
+                    let off = self.script_u8(at + 1) as usize;
+                    self.queue_idx = if !take {
+                        at + 2
+                    } else if cmd & 1 == 0 {
+                        at.checked_sub(off).unwrap_or_else(|| panic!("object ${:02X}: script branches back out of the script", self.id))
+                    } else {
+                        at + off
+                    };
                 }
-                // $FB <n> / $FD <n>: branch forward (50% / always) (2 bytes)
-                0xFB | 0xFD => {
-                    if self.queue_idx < self.queue.len() {
-                        let off = self.queue[self.queue_idx] as usize;
-                        self.queue_idx += 1;
-                        let take = if cmd == 0xFD {
-                            true
-                        } else {
-                            *rng_state = rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                            (*rng_state & 0x100) != 0
-                        };
-                        if take {
-                            self.queue_idx = (self.queue_idx + off).min(self.queue.len());
-                        }
-                    }
-                }
-                // End of queue ($FF)
+                // $FF: end of script (obj.asm:5081-5098)
                 0xFF => {
-                    self.queue_idx = self.queue.len();
+                    self.scripted = false;
+                    self.vel_x = 0.0;
+                    self.vel_y = 0.0;
+                    self.queue.clear();
+                    self.queue_idx = 0;
                     return None;
                 }
-                _ => {}
+                // The other entries of `ObjCmdTbl` are null (obj.asm:4563-4620).
+                _ => panic!("object ${:02X}: script command ${cmd:02X} is not an object command", self.id),
             }
         }
-        None
     }
+
+    /// One object's share of `MoveObjs` (field/obj.asm:858-960): add the speed to the position,
+    /// advance a jump, and stop on reaching a tile boundary.
+    pub fn move_obj(&mut self, rom: &Rom) {
+        self.x += self.vel_x;
+        self.y += self.vel_y;
+        self.step_dx = self.vel_x;
+        self.step_dy = self.vel_y;
+        self.jump_offset = 0;
+        if self.jump & 0x3F != 0 {
+            self.jump_offset = rom.hirom_u8(OBJ_JUMP_TBL_ADDR + self.jump as u32).expect("ObjJumpLowTbl is inside the ROM");
+            self.jump -= 1;
+        }
+        if self.on_tile() {
+            self.vel_x = 0.0;
+            self.vel_y = 0.0;
+        }
+    }
+}
+
+/// One entry of the event stack. The game keeps three parallel arrays indexed by the event stack
+/// pointer `$E8`: the return address (`$0594,x`), the address a loop or repeated subroutine
+/// starts at (`$05F4,x`) and its repeat count (`$05C4,x+3`) (field/event.asm:241-262, 3677-3812).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct EventFrame {
+    pub ret: usize,
+    pub start: usize,
+    pub count: u8,
+}
+
+/// `$0594-$05C3` holds 16 three-byte return addresses.
+pub const EVENT_STACK_DEPTH: usize = 16;
+
+fn new_event_stack() -> Vec<EventFrame> {
+    vec![EventFrame::default(); EVENT_STACK_DEPTH]
+}
+
+fn screen_on() -> u8 {
+    0xF0
+}
+
+/// Object `$31` (`$07D9`) stands for an empty party character slot.
+const NO_PARTY_SLOT: u8 = 0x31;
+
+fn new_obj_maps() -> Vec<u16> {
+    vec![0; 0x10]
+}
+
+/// What the reference emulator core leaves in work RAM at power on. `ClearRAM` clears only
+/// `$0000-$11FF` (field/reset.asm:759-770), so anything above that the game reads before
+/// writing has this value in the captures; on a console it is indeterminate. Seen in the
+/// capture's work RAM dump (`goldens/raw/ref/battle_command_1.wram.bin`): the unused ranges
+/// `$1440-$147F`, `$14C0-$14FF`, `$7E/E33F-$7E/E7BE` hold nothing but `$55`.
+const POWER_ON_WRAM: u8 = 0x55;
+
+fn new_saved_obj_pos() -> Vec<[u8; 2]> {
+    vec![[POWER_ON_WRAM; 2]; 0x10]
+}
+
+fn empty_party_slots() -> [u8; 4] {
+    [NO_PARTY_SLOT; 4]
+}
+
+/// `FirstObjTbl2` (`$C0/730A`, field/obj.asm:3939-3940): for each value of `$47 & 3`, the
+/// active list entry `UpdateObjActions` starts at, times 2.
+const FIRST_OBJ_TBL2_ADDR: u32 = 0xC0_730A;
+/// `InitNPCSwitch` (`$C0/E0A0`, field/init_npc_switch.asm:17): the NPC event bits of a new game.
+const INIT_NPC_SWITCH_ADDR: u32 = 0xC0_E0A0;
+/// `MapInitEvent` (`$D1/FA00`): a 3-byte event pointer for each map (field/init.asm:438-447).
+const MAP_INIT_EVENT_ADDR: u32 = 0xD1_FA00;
+/// Event bit `$1CF` (`$1EB9` bit 7): the user has no control of the character.
+pub const NO_USER_CONTROL_BIT: u16 = 0x01CF;
+/// Stand-in event pc for the startup script the game keeps in RAM at `$00/0624`.
+const STARTUP_STUB_PC: usize = 0x1000_0000;
+/// Index of the first NPC event bit (`$1EE0`) in `event_bits` (`$1E80`).
+pub const NPC_SWITCH_BIT: u16 = 0x300;
+
+/// Map load requested by event command `$6A` / `$6B` (`$84`, `$1F64`, `$1FC0`, `$0743`, `$11FA`).
+/// The main loop carries it out once no fade is running (field/reset.asm:60-78, 100-103).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MapLoadRequest {
+    pub map_id: u16,
+    pub x: u8,
+    pub y: u8,
+    pub facing: u8,
+    /// `$11FA` map startup flags: `$40` disables the fade in (field/init.asm:519-522).
+    pub flags: u8,
 }
 
 /// Complete Bank `$C0` Event VM state (fully serializable for F1/F2 save states).
@@ -410,13 +547,59 @@ pub struct EventVm {
     pub pc: usize,
     pub active: bool,
     pub party_in_magitek: bool,
-    pub call_stack: Vec<usize>,
-    pub loop_stack: Vec<(usize, u8)>,
+    /// Event stack (`$0594` / `$05C4` / `$05F4`) and the number of entries in use (`$E8` / 3).
+    #[serde(default = "new_event_stack")]
+    pub stack: Vec<EventFrame>,
+    #[serde(default)]
+    pub sp: usize,
     /// Event bits `$1E80..$1F5F` (224 bytes = 1792 bits, including NPC switches).
     pub event_bits: Vec<u8>,
+    /// `$E3` event pause counter.
     pub wait_frames: u16,
-    pub waiting_for_fade: bool,
-    pub waiting_for_object: Option<u8>,
+    /// `$E1` what the event waits for: `$80` an object script, `$40` the fade, `$20` the scroll.
+    #[serde(default)]
+    pub wait: u8,
+    /// `$E2` object the event waits for.
+    #[serde(default)]
+    pub wait_obj: u8,
+    /// `$47` event frame counter. The objects are sorted when its low two bits are clear.
+    #[serde(default)]
+    pub counter: u8,
+    /// `$0798` waiting for the object sort.
+    #[serde(default)]
+    pub sort_wait: bool,
+    /// `$4A` fade speed (bit 7 set: fading out; 0: no fade running).
+    #[serde(default)]
+    pub fade_ctrl: u8,
+    /// `$4C` screen brightness * 16.
+    #[serde(default = "screen_on")]
+    pub brightness: u8,
+    /// `$84` map load pending.
+    #[serde(default)]
+    pub map_load: Option<MapLoadRequest>,
+    /// `$0803` the active objects in update order, as object numbers (`sort_objects`).
+    #[serde(default)]
+    pub obj_list: Vec<u8>,
+    /// `$07FB-$0801` party character slots, as object numbers (`$31` = empty).
+    #[serde(default = "empty_party_slots")]
+    pub party_slots: [u8; 4],
+    /// `$82` current map, for the object sort.
+    #[serde(default)]
+    pub map_id: u16,
+    /// The map startup script at `$0624-$062B` (`begin_startup_event`).
+    #[serde(default)]
+    pub startup_stub: [u8; 8],
+    /// `$1FD3`/`$1FD4` of each character object: the tile it was on at the last map change
+    /// (`PushPartyMap`). `InitNewGame` (field/init.asm:78-233) does not write these, so a new
+    /// game starts with the power-on contents.
+    #[serde(default = "new_saved_obj_pos")]
+    pub saved_obj_pos: Vec<[u8; 2]>,
+    /// `$1F81` of each character object: `$088D` saved by `PushPartyMap`.
+    #[serde(default = "new_obj_maps")]
+    pub saved_obj_map: Vec<u16>,
+    /// `$088D` of each character object: the map it was last in the active party on.
+    #[serde(default = "new_obj_maps")]
+    pub obj_map: Vec<u16>,
     pub waiting_for_battle: bool,
     pub waiting_for_mode7: bool,
     pub actors: Vec<EventActor>,
@@ -434,8 +617,8 @@ pub struct EventVm {
     /// Camera lock (`$38` lock / `$39` unlock) and user-control flag (`$3A`/`$3B`).
     #[serde(default)]
     pub screen_locked: bool,
-    /// Object in party slot 0 (`$07FB`), which `sort_obj_work` makes the party object `$0803`
-    /// (field/obj.asm:3723-3763). Set by event command `$3C` (field/event.asm:596-622).
+    /// The party object `$0803`: the first entry of the active object list, set by
+    /// `sort_objects` (field/obj.asm:3725-3933).
     #[serde(default)]
     pub party_obj: u8,
     #[serde(default)]
@@ -465,12 +648,24 @@ impl EventVm {
             pc: 0,
             active: false,
             party_in_magitek: false,
-            call_stack: Vec::new(),
-            loop_stack: Vec::new(),
+            stack: new_event_stack(),
+            sp: 0,
             event_bits: vec![0u8; 0xE0],
             wait_frames: 0,
-            waiting_for_fade: false,
-            waiting_for_object: None,
+            wait: 0,
+            wait_obj: 0,
+            counter: 0,
+            sort_wait: false,
+            fade_ctrl: 0,
+            brightness: screen_on(),
+            map_load: None,
+            obj_list: Vec::new(),
+            party_slots: empty_party_slots(),
+            map_id: 0,
+            startup_stub: [0; 8],
+            saved_obj_pos: new_saved_obj_pos(),
+            saved_obj_map: new_obj_maps(),
+            obj_map: new_obj_maps(),
             waiting_for_battle: false,
             waiting_for_mode7: false,
             actors,
@@ -493,11 +688,11 @@ impl EventVm {
     pub fn start_event(&mut self, rel_offset: usize) {
         self.pc = rel_offset;
         self.active = true;
-        self.call_stack.clear();
-        self.loop_stack.clear();
+        // One entry that returns to `NoEvent` and runs once (field/obj.asm:4212-4218).
+        self.stack[0] = EventFrame { ret: 0, start: rel_offset, count: 1 };
+        self.sp = 1;
         self.wait_frames = 0;
-        self.waiting_for_fade = false;
-        self.waiting_for_object = None;
+        self.wait = 0;
         self.waiting_for_battle = false;
         self.waiting_for_mode7 = false;
     }
@@ -556,8 +751,154 @@ impl EventVm {
         }
     }
 
-    pub fn on_fade_complete(&mut self) {
-        self.waiting_for_fade = false;
+    /// `UpdateBrightness` (field/screen.asm:1223-1255), which the NMI runs every frame
+    /// (field/reset.asm:205). Returns the value it writes to `INIDISP`.
+    pub fn update_brightness(&mut self) -> u8 {
+        if self.fade_ctrl & 0x80 == 0 {
+            if self.brightness & 0xF0 == 0xF0 {
+                self.fade_ctrl = 0;
+            } else {
+                self.brightness = (self.fade_ctrl & 0x1F).wrapping_add(self.brightness);
+            }
+        } else if self.brightness == 0 {
+            self.fade_ctrl = 0;
+        } else {
+            self.brightness = self.brightness.wrapping_sub(self.fade_ctrl & 0x1F);
+        }
+        self.brightness >> 4
+    }
+
+    /// The end of `LoadMap`: a fade in unless `$11FA & $40` (field/init.asm:519-522; `FadeIn`,
+    /// screen.asm:1199-1205) and the event counter at 3 (545-548). The brightness was cleared
+    /// at the start of the load (365); that is done here too, so a startup event that changes
+    /// the brightness is not reproduced.
+    pub fn map_loaded(&mut self, fade_in: bool) {
+        self.counter = 3;
+        self.brightness = 0;
+        if fade_in {
+            self.fade_ctrl = 0x10;
+            self.brightness = 0x10;
+        }
+    }
+
+    /// `InitNPCSwitches` (field/obj.asm:176-184), which a new game runs (field/init.asm:212).
+    pub fn init_npc_switches(&mut self, rom: &Rom) {
+        let init = rom.hirom_slice(INIT_NPC_SWITCH_ADDR, 0x80).expect("InitNPCSwitch is inside the ROM");
+        let at = (NPC_SWITCH_BIT >> 3) as usize;
+        self.event_bits[at..at + 0x80].copy_from_slice(init);
+    }
+
+    /// `_c0714a` (field/obj.asm:3725-3933): build the active object list `$0803` and end the
+    /// wait for it (`$0798`). The list holds the party characters in slot order, the other
+    /// enabled characters of the active party, the camera, the enabled characters outside the
+    /// active party (party 0, or last seen on this map), and the enabled NPCs.
+    ///
+    /// The party slots are only what `$3C` and `$46` leave in them: `GetTopChar`
+    /// (obj.asm:3460-3587) and `PopCharFlags` (init.asm:44-66) are not ported, so the order of
+    /// the party characters can differ from the game's. The map a character was last active
+    /// on (`$088D`) is kept in `obj_map`.
+    pub fn sort_objects(&mut self) {
+        let cur = self.active_party_id;
+        let mut list: Vec<u8> = Vec::new();
+        for i in 0..4 {
+            let obj = self.party_slots[i];
+            if obj == NO_PARTY_SLOT {
+                continue;
+            }
+            let a = &self.actors[obj as usize];
+            if !a.enabled {
+                // a slot whose character is gone empties itself and the slots after it
+                for s in &mut self.party_slots[i..] {
+                    *s = NO_PARTY_SLOT;
+                }
+                break;
+            }
+            if a.party == cur {
+                list.push(obj);
+            }
+        }
+        for obj in 0..0x10u8 {
+            let a = &self.actors[obj as usize];
+            if !self.party_slots.contains(&obj) && a.enabled && a.party == cur {
+                list.push(obj);
+            }
+        }
+        for &obj in &list {
+            self.obj_map[obj as usize] = self.map_id;
+        }
+        list.push(0x30);
+        for obj in 0..0x10u8 {
+            let a = &self.actors[obj as usize];
+            if a.enabled && (a.party == 0 || (a.party != cur && self.obj_map[obj as usize] == self.map_id)) {
+                list.push(obj);
+            }
+        }
+        for obj in 0x10..0x30u8 {
+            if self.actors[obj as usize].enabled {
+                list.push(obj);
+            }
+        }
+        // `$0803`, the first entry, is the party object
+        self.party_obj = list[0];
+        self.obj_list = list;
+        self.sort_wait = false;
+    }
+
+    /// `UpdateObjActions` (field/obj.asm:4239-4267, 4334-4344, 4353-4360) for script-controlled
+    /// objects: six entries of the active list each frame, chosen by `$47 & 3`, and only
+    /// objects that are on a tile boundary.
+    pub fn update_obj_actions(&mut self, rom: &Rom) {
+        let first = rom.hirom_u8(FIRST_OBJ_TBL2_ADDR + (self.counter & 3) as u32).expect("FirstObjTbl2 is inside the ROM") as usize / 2;
+        for slot in first..(first + 6).min(self.obj_list.len()) {
+            let obj = self.obj_list[slot] as usize;
+            if !self.actors[obj].on_tile() || !self.actors[obj].scripted {
+                continue;
+            }
+            let party_pos = match self.obj_list.first() {
+                Some(&p) => (self.actors[p as usize].x, self.actors[p as usize].y),
+                None => (0.0, 0.0),
+            };
+            let mut ctx = ObjScriptCtx { event_bits: &mut self.event_bits, rng_state: &mut self.rng_state, party_pos };
+            if let Some(target) = self.actors[obj].exec_script(rom, &mut ctx) {
+                // `ObjCmd_f9` (obj.asm:4983-5011): only if no event is running
+                if self.pc == 0 {
+                    self.actors[obj].queue_idx += 4;
+                    self.start_event(target);
+                }
+            }
+        }
+    }
+
+    /// `MoveObjs` (field/obj.asm:858-960): the first 24 objects of the active list.
+    pub fn move_objs(&mut self, rom: &Rom) {
+        for a in &mut self.actors {
+            a.step_dx = 0.0;
+            a.step_dy = 0.0;
+        }
+        for slot in 0..self.obj_list.len().min(24) {
+            let obj = self.obj_list[slot] as usize;
+            self.actors[obj].move_obj(rom);
+        }
+    }
+
+    /// Push an event stack entry (`PushEventPtr`, field/event.asm:241-262, and the subroutine
+    /// commands, 3754-3812). Only the subroutine commands write the return address; `$B0` leaves
+    /// whatever the entry held.
+    fn push_frame(&mut self, ret: Option<usize>, start: usize, count: u8) {
+        assert!(self.sp < self.stack.len(), "event stack overflow at ${:06X}", EVENT_BASE + self.pc);
+        let f = &mut self.stack[self.sp];
+        if let Some(ret) = ret {
+            f.ret = ret;
+        }
+        f.start = start;
+        f.count = count;
+        self.sp += 1;
+    }
+
+    /// The entry the event stack pointer refers to (`$05C4,x` / `$05F1,x`).
+    fn top_frame(&mut self) -> &mut EventFrame {
+        assert!(self.sp > 0, "event stack underflow at ${:06X}", EVENT_BASE + self.pc);
+        &mut self.stack[self.sp - 1]
     }
 
     pub fn on_battle_complete(&mut self) {
@@ -573,7 +914,68 @@ impl EventVm {
     }
 
     fn read_u8(&self, rom: &Rom, offset: usize) -> u8 {
+        if offset >= STARTUP_STUB_PC {
+            return self.startup_stub[offset - STARTUP_STUB_PC];
+        }
         rom.hirom_u8((EVENT_BASE + offset) as u32).unwrap_or(0xFE)
+    }
+
+    /// `PushPartyMap` (field/obj.asm:3338-3362): save the map and the tile of the 16 character
+    /// objects.
+    pub fn push_party_map(&mut self) {
+        for i in 0..0x10 {
+            self.saved_obj_map[i] = self.obj_map[i];
+            let a = &self.actors[i];
+            self.saved_obj_pos[i] = [((a.x as i32 as u16) >> 4) as u8, ((a.y as i32 as u16) >> 4) as u8];
+        }
+    }
+
+    /// `PopPartyPos` (field/obj.asm:3388-3418): put the 16 character objects back on their
+    /// saved tiles. Not ported: the two flag bits it sets (`$0880`, `$0881` bit 5).
+    pub fn pop_party_pos(&mut self) {
+        for i in 0..0x10 {
+            let [x, y] = self.saved_obj_pos[i];
+            self.actors[i].x = (x as u16 * 16) as f32;
+            self.actors[i].y = (y as u16 * 16) as f32;
+        }
+    }
+
+    /// The event pc as the address the game holds in `$E5`.
+    pub fn pc_address(&self) -> usize {
+        if self.pc >= STARTUP_STUB_PC {
+            0x00_0624 + (self.pc - STARTUP_STUB_PC)
+        } else {
+            EVENT_BASE + self.pc
+        }
+    }
+
+    /// The start of a map's startup event in `LoadMap` (field/init.asm:421-484). The game
+    /// writes a short script to RAM at `$00/0624` (call the map's event from `MapInitEvent`,
+    /// clear event bit `$1CF`, `$FD`, return), sets event bit `$1CF` (`$1EB9` bit 7, no user
+    /// control) and calls that script as a subroutine of whatever is running. Returns false
+    /// when the map's event is just a return, in which case nothing is set up.
+    /// Not ported: saving the party object's movement type (`$087D`).
+    pub fn begin_startup_event(&mut self, rom: &Rom, map_id: u16) -> bool {
+        let ptr = rom
+            .hirom_slice(MAP_INIT_EVENT_ADDR + (map_id & 0x01FF) as u32 * 3, 3)
+            .expect("MapInitEvent is inside the ROM");
+        let target = ptr[0] as usize | (ptr[1] as usize) << 8 | (ptr[2] as usize) << 16;
+        if self.read_u8(rom, target) == 0xFE {
+            return false;
+        }
+        self.startup_stub = [0xB2, ptr[0], ptr[1], ptr[2], 0xD3, 0xCF, 0xFD, 0xFE];
+        self.set_bit(NO_USER_CONTROL_BIT, true);
+        self.push_frame(Some(self.pc), STARTUP_STUB_PC, 1);
+        self.pc = STARTUP_STUB_PC;
+        self.active = true;
+        true
+    }
+
+    /// What `LoadMap` does once the startup event has given control back (field/init.asm:
+    /// 500-516): if the event pc is at a return and the entry it returns to is `NoEvent`, the
+    /// interpreter runs once more, which ends the event.
+    pub fn startup_event_returns_to_idle(&self, rom: &Rom) -> bool {
+        self.read_u8(rom, self.pc) == 0xFE && self.sp > 0 && self.stack[self.sp - 1].ret == 0
     }
 
     fn read_u16(&self, rom: &Rom, offset: usize) -> u16 {
@@ -591,19 +993,6 @@ impl EventVm {
 
     /// Tick actors and advance the Event VM for one 60 FPS frame, returning all emitted effects.
     pub fn tick(&mut self, rom: &Rom, dialog: &mut Dialog) -> Vec<VmEffect> {
-        let mut effects = Vec::new();
-
-        // Always tick active actor movement queues (`ExecObjScript`)
-        let mut queue_jump: Option<usize> = None;
-        let party_pos = self.actors.get(self.party_obj as usize).map(|a| (a.x, a.y)).unwrap_or((0.0, 0.0));
-        for actor in &mut self.actors {
-            if let Some(target_pc) = actor.tick(rom, &mut self.event_bits, &mut self.rng_state, party_pos) {
-                queue_jump = Some(target_pc);
-            }
-        }
-        if let Some(target_pc) = queue_jump {
-            self.start_event(target_pc);
-        }
 
         // Tick hardware countdown timers (`EventCmd_a0`)
         let mut fired_timer_pc: Option<usize> = None;
@@ -626,37 +1015,75 @@ impl EventVm {
             }
         }
 
-        if !self.active {
-            return effects;
+        // The field main loop does not run while a battle or the Mode 7 scene does.
+        if self.waiting_for_battle || self.waiting_for_mode7 {
+            return Vec::new();
         }
 
-        // Check wait conditions
-        if let Some(obj_id) = self.waiting_for_object {
-            let idx = (obj_id as usize).min(self.actors.len() - 1);
-            if self.actors[idx].is_busy() {
-                return effects;
+        let mut effects = self.exec_event(rom, dialog);
+
+        // The main loop loads the requested map as soon as no fade is running, straight after
+        // `ExecEvent`: the rest of that frame, the object updates included, does not happen
+        // (field/reset.asm:60-78, 100-103). Otherwise the frame goes on to `UpdateObjActions`
+        // and `MoveObjs` (reset.asm:133-135).
+        if self.fade_ctrl == 0 && self.map_load.is_some() {
+            let l = self.map_load.take().expect("checked above");
+            effects.push(VmEffect::LoadMap {
+                map_id: l.map_id,
+                x: l.x,
+                y: l.y,
+                facing: l.facing,
+                with_fade: l.flags & 0x40 == 0,
+                startup_event: l.flags & 0x80 != 0,
+            });
+        } else {
+            self.update_obj_actions(rom);
+            self.move_objs(rom);
+        }
+
+        effects
+    }
+
+    /// `ExecEvent` (field/event.asm:60-185): one call of the event interpreter.
+    pub fn exec_event(&mut self, rom: &Rom, dialog: &mut Dialog) -> Vec<VmEffect> {
+        let mut effects = Vec::new();
+
+        // event.asm:60-69: count the frame and sort the objects every fourth one, unless a map
+        // load is pending (`$84`). The sort (`_c0714a`) ends the wait `$0798`
+        // (field/obj.asm:3932).
+        self.counter = self.counter.wrapping_add(1);
+        if self.map_load.is_none() && self.counter & 3 == 0 {
+            self.sort_objects();
+        }
+
+        // `ContinueEvent` (field/event.asm:71-185). A command that ends in `IncEventPtrContinue`
+        // or `jmp ContinueEvent` comes back here in the same frame (falling out of the `match`
+        // below); one that ends in `IncEventPtrReturn` or `rts` ends the frame (`break`).
+        let mut budget = 100_000u32;
+        loop {
+            budget -= 1;
+            assert!(budget > 0, "event script at ${:06X} never yields", EVENT_BASE + self.pc);
+            // event.asm:72-76: the pause counter `$E3`
+            if self.wait_frames > 0 {
+                self.wait_frames -= 1;
+                break;
             }
-            self.waiting_for_object = None;
-        }
-
-        if self.waiting_for_fade || self.waiting_for_battle || self.waiting_for_mode7 {
-            return effects;
-        }
-
-        if self.wait_frames > 0 {
-            self.wait_frames -= 1;
-            return effects;
-        }
-
-        // Execute opcodes until a blocking/yield opcode or max budget per frame
-        for _ in 0..64 {
-            if !self.active
-                || self.wait_frames > 0
-                || self.waiting_for_fade
-                || self.waiting_for_object.is_some()
-                || self.waiting_for_battle
-                || self.waiting_for_mode7
-            {
+            // event.asm:77-79: waiting for the object sort
+            if self.sort_wait {
+                break;
+            }
+            if self.wait & 0x80 != 0 {
+                // event.asm:95-110: waiting for an object script to end
+                let idx = (self.wait_obj as usize).min(self.actors.len() - 1);
+                if self.actors[idx].is_busy() {
+                    break;
+                }
+                self.wait &= 0x7F;
+            } else if self.wait & 0x40 != 0 {
+                // event.asm:113-123: waiting for the fade; the frame it ends on runs no command
+                if self.fade_ctrl == 0 {
+                    self.wait &= 0xBF;
+                }
                 break;
             }
 
@@ -674,25 +1101,22 @@ impl EventVm {
                 }
                 self.pc += 2 + len;
                 let obj_idx = (op as usize).min(self.actors.len() - 1);
-                self.actors[obj_idx].queue = q;
-                self.actors[obj_idx].queue_idx = 0;
+                self.actors[obj_idx].start_script(q);
                 // Per Bank $C0, queuing movement does NOT force visibility — only $41 (ShowObject) or queue $D0 does.
+                // `InitObjScript` (event.asm:294-313): `$E2` = object, `$E1` = `$80` (not OR-ed).
                 if wait {
-                    self.waiting_for_object = Some(op);
-                    break;
+                    self.wait_obj = op;
+                    self.wait = 0x80;
                 }
                 continue;
             }
 
             match op {
-                // $35: Wait for object
+                // $35: wait for object (EventCmd_35, event.asm:350-369)
                 0x35 => {
-                    let obj = self.read_u8(rom, self.pc + 1);
+                    self.wait_obj = self.read_u8(rom, self.pc + 1);
+                    self.wait = 0x80;
                     self.pc += 2;
-                    if (obj as usize) < self.actors.len() && self.actors[obj as usize].is_busy() {
-                        self.waiting_for_object = Some(obj);
-                        break;
-                    }
                 }
                 // $36 / $78: Disable / enable object passability
                 0x36 | 0x78 => {
@@ -741,27 +1165,43 @@ impl EventVm {
                     }
                     self.party_char_mask = mask;
                     self.available_char_mask |= mask;
-                    // EventCmd_3c stores the slot 0 character's object in `$07FB` (field/event.asm:601-602)
-                    if c[0] < 16 {
-                        self.party_obj = c[0];
+                    // event.asm:594-617: the slots after the first empty one stay empty
+                    self.party_slots = empty_party_slots();
+                    for (slot, &cid) in c.iter().enumerate() {
+                        if slot > 0 && cid & 0x80 != 0 {
+                            break;
+                        }
+                        self.party_slots[slot] = cid.min(NO_PARTY_SLOT);
                     }
+                    // event.asm:618-619
+                    self.sort_wait = true;
                     self.pc += 5;
                     effects.push(VmEffect::SetParty(c));
                 }
-                // $3D: Create object (per Bank $C0 EventCmd_3d: enables object INVISIBLE; $41 shows it)
+                // $45: sort active objects (EventCmd_45, event.asm:476-480).
+                // $47: update party objects (EventCmd_47, event.asm:502-507); its `GetTopChar`
+                // asks for the same sort (field/obj.asm:3585-3586). Choosing the showing
+                // character is not ported.
+                0x45 | 0x47 => {
+                    self.sort_wait = true;
+                    self.pc += 1;
+                }
+                // $3D: create object: enabled and not visible, unless it already exists
+                // (EventCmd_3d, event.asm:707-728)
                 0x3D => {
                     let obj = self.read_u8(rom, self.pc + 1) as usize;
-                    if obj < self.actors.len() {
+                    if obj < self.actors.len() && !self.actors[obj].enabled {
+                        self.actors[obj].enabled = true;
                         self.actors[obj].visible = false;
                     }
                     self.pc += 2;
                 }
-                // $3E: Delete object
+                // $3E: delete object (EventCmd_3e, event.asm:734-760). `GetTopCharPtr` is not ported.
                 0x3E => {
                     let obj = self.read_u8(rom, self.pc + 1) as usize;
-                    if obj < self.actors.len() {
+                    if obj < self.actors.len() && self.actors[obj].enabled {
+                        self.actors[obj].enabled = false;
                         self.actors[obj].visible = false;
-                        self.actors[obj].queue.clear();
                     }
                     self.pc += 2;
                 }
@@ -819,6 +1259,8 @@ impl EventVm {
                 0x46 => {
                     let party_id = self.read_u8(rom, self.pc + 1) & 0x07;
                     self.active_party_id = party_id.max(1);
+                    // event.asm:488-495
+                    self.party_slots = empty_party_slots();
                     self.pc += 2;
                     effects.push(VmEffect::SwitchParty(self.active_party_id));
                 }
@@ -892,6 +1334,8 @@ impl EventVm {
                 0x75 => {
                     self.pc += 1;
                     effects.push(VmEffect::RefreshMapTiles);
+                    // `IncEventPtrReturn` (event.asm:2880)
+                    break;
                 }
                 // $79: Set party's map (`EventCmd_79`: party, map16)
                 0x79 => {
@@ -904,6 +1348,7 @@ impl EventVm {
                         y: 8,
                         facing: 2,
                         with_fade: false,
+                        startup_event: false,
                     });
                 }
                 // $7E: Move current party to tile (x, y)
@@ -912,6 +1357,8 @@ impl EventVm {
                     let y = self.read_u8(rom, self.pc + 2);
                     self.pc += 3;
                     effects.push(VmEffect::MoveParty { x, y });
+                    // `IncEventPtrReturn` (EventCmd_7e, event.asm:1509)
+                    break;
                 }
                 // $7F: Set character name from ROM `CharName` (`$C4/78C0`)
                 0x7F => {
@@ -972,7 +1419,7 @@ impl EventVm {
                 0x4B => {
                     let word = self.read_u16(rom, self.pc + 1);
                     dialog.event_show(rom, word);
-                    self.call_stack.push(self.pc + 3);
+                    self.push_frame(Some(self.pc + 3), WAIT_DLG_EVENT_OFFSET, 1);
                     self.pc = WAIT_DLG_EVENT_OFFSET;
                 }
                 // $4D: Invoke battle
@@ -987,58 +1434,74 @@ impl EventVm {
                     self.waiting_for_battle = true;
                     break;
                 }
-                // $59: Fade in from black (`EventCmd_59`: $4a = speed, bit 7 clear = fade in)
+                // $59: fade in at speed N (EventCmd_59, event.asm:2248-2254)
                 0x59 => {
-                    let speed = self.read_u8(rom, self.pc + 1).max(1);
+                    self.fade_ctrl = self.read_u8(rom, self.pc + 1);
+                    self.brightness = 0x10;
                     self.pc += 2;
-                    effects.push(VmEffect::SetFade { target: 15, speed });
                 }
-                // $5A: Fade out to black (`EventCmd_5a`: $4a = speed | $80, bit 7 set = fade out)
+                // $5A: fade out at speed N (EventCmd_5a, event.asm:2262-2269)
                 0x5A => {
-                    let speed = self.read_u8(rom, self.pc + 1).max(1);
+                    self.fade_ctrl = self.read_u8(rom, self.pc + 1) | 0x80;
+                    self.brightness = 0xF0;
                     self.pc += 2;
-                    effects.push(VmEffect::SetFade { target: 0, speed });
                 }
-                // $96: Fast fade in (`EventCmd_96`: $4a = $10)
+                // $5B: stop the fade (EventCmd_5b, event.asm:2275-2278)
+                0x5B => {
+                    self.fade_ctrl = 0;
+                    self.pc += 1;
+                }
+                // $96: fade in (EventCmd_96, event.asm:2220-2226)
                 0x96 => {
+                    self.fade_ctrl = 0x10;
+                    self.brightness = 0x10;
                     self.pc += 1;
-                    effects.push(VmEffect::SetFade { target: 15, speed: 16 });
                 }
-                // $97: Fast fade out (`EventCmd_97`: $4a = $90)
+                // $97: fade out (EventCmd_97, event.asm:2232-2238)
                 0x97 => {
+                    self.fade_ctrl = 0x90;
+                    self.brightness = 0xF0;
                     self.pc += 1;
-                    effects.push(VmEffect::SetFade { target: 0, speed: 16 });
                 }
-                // $5C: Wait for fade to complete
+                // $5C: wait for the fade (EventCmd_5c, event.asm:2284-2289)
                 0x5C => {
+                    self.wait |= 0x40;
                     self.pc += 1;
-                    self.waiting_for_fade = true;
-                    break;
                 }
-                // $6A / $6B: Load map (with / without fade)
+                // $6A: fade out, wait for it, then load a map; $6B: load a map now
+                // (EventCmd_6a / EventCmd_6b, event.asm:2739-2832). Both end the frame. The
+                // previous-map / parent-map / world-map cases (event.asm:2784-2830) are not ported.
                 0x6A | 0x6B => {
+                    // event.asm:2740, 2766
+                    self.push_party_map();
                     let map_word = self.read_u16(rom, self.pc + 1);
-                    let x = self.read_u8(rom, self.pc + 3);
-                    let y = self.read_u8(rom, self.pc + 4);
-                    let flags = self.read_u8(rom, self.pc + 5);
-                    self.pc += 6;
-                    let map_id = map_word & 0x01FF;
-                    let facing = (map_word >> 12) & 0x03;
-                    effects.push(VmEffect::LoadMap {
-                        map_id,
-                        x,
-                        y,
-                        facing: facing as u8,
-                        // Exact EventCmd_6B: bit 6 ($40) of flags disables auto fade-in
-                        with_fade: op == 0x6A || (flags & 0x40) == 0,
+                    if op == 0x6A {
+                        // `FadeOut` (field/screen.asm:1211-1217)
+                        self.fade_ctrl = 0x90;
+                        self.brightness = 0xF0;
+                        self.wait |= 0x40;
+                    } else {
+                        self.fade_ctrl = 0;
+                    }
+                    self.map_load = Some(MapLoadRequest {
+                        map_id: map_word & 0x01FF,
+                        x: self.read_u8(rom, self.pc + 3),
+                        y: self.read_u8(rom, self.pc + 4),
+                        facing: ((map_word >> 12) & 0x03) as u8,
+                        flags: self.read_u8(rom, self.pc + 5),
                     });
-                    self.wait_frames = 2;
+                    self.pc += 6;
                     break;
                 }
                 // $3F: Assign character to party (`party_bits & 7`: 0=remove, 1..=3=party)
                 0x3F => {
                     let char_id = self.read_u8(rom, self.pc + 1);
                     let party_bits = self.read_u8(rom, self.pc + 2);
+                    // event.asm:563-573: the party goes into `$0867 & $07`. `PopCharFlags`,
+                    // the battle slot and `GetTopCharPtr` are not ported.
+                    if (char_id as usize) < 0x10 {
+                        self.actors[char_id as usize].party = party_bits & 0x07;
+                    }
                     self.pc += 3;
                     effects.push(VmEffect::AssignParty {
                         char_id,
@@ -1086,6 +1549,8 @@ impl EventVm {
                     let party_id = self.read_u8(rom, self.pc + 1);
                     self.pc += 2;
                     effects.push(VmEffect::SwitchParty(party_id & 0x07));
+                    // `IncEventPtrReturn` (EventCmd_99, event.asm:3525)
+                    break;
                 }
                 // $8B: Restore party HP to max
                 0x8B => {
@@ -1114,6 +1579,8 @@ impl EventVm {
                     let char_id = self.read_u8(rom, self.pc + 1);
                     self.pc += 2;
                     effects.push(VmEffect::OpenNameMenu(char_id));
+                    // `IncEventPtrReturn` (EventCmd_98, event.asm:3495)
+                    break;
                 }
                 // $9C: Optimize character equipment (`EventCmd_9c`)
                 0x9C => {
@@ -1121,22 +1588,24 @@ impl EventVm {
                     self.pc += 2;
                     effects.push(VmEffect::OptimizeEquip(char_id));
                 }
-                // $AB: Open Game Load / Save menu (`EventCmd_ab`)
+                // $AB: game load menu (EventCmd_ab, event.asm:5077-5102). The menu itself is not
+                // ported: saved games are loaded from the title screen. Event bit `$2FF` gets
+                // "a saved game was loaded" (`$0205 & $80`), which is always false here, and the
+                // event continues. With no saved game the real menu also returns without being
+                // shown (reference trace: `$CA/5E23` lasts one frame). Not ported: the random
+                // seed update, `$58` and `UpdateEquip`.
                 0xAB => {
+                    self.set_bit(0x02FF, false);
                     self.pc += 1;
-                    effects.push(VmEffect::OpenSaveMenu);
-                    break;
+                    effects.push(VmEffect::GameLoadMenu);
                 }
-                // $91..$95: pause 15, 30, 45, 60, 120 frames (EventCmd_91..95, event.asm:3851-3897).
-                // KNOWN WRONG, one frame too long: the real command jumps to `ContinueEvent`
-                // (event.asm:68-73), which already decrements $e3 in the same frame. Not changed
-                // here because `sort_obj` ($45, event.asm:474-480) is not ported either and the
-                // two errors partly cancel; see docs/ACCURACY.md, "event timing".
-                0x91 => { self.pc += 1; self.wait_frames = 15; break; }
-                0x92 => { self.pc += 1; self.wait_frames = 30; break; }
-                0x93 => { self.pc += 1; self.wait_frames = 45; break; }
-                0x94 => { self.pc += 1; self.wait_frames = 60; break; }
-                0x95 => { self.pc += 1; self.wait_frames = 120; break; }
+                // $91..$95: pause 15, 30, 45, 60, 120 frames (EventCmd_91..95, event.asm:3853-3899).
+                // They continue, so `ContinueEvent` takes the first frame off straight away.
+                0x91 => { self.pc += 1; self.wait_frames = 15; }
+                0x92 => { self.pc += 1; self.wait_frames = 30; }
+                0x93 => { self.pc += 1; self.wait_frames = 45; }
+                0x94 => { self.pc += 1; self.wait_frames = 60; }
+                0x95 => { self.pc += 1; self.wait_frames = 120; }
                 // $9B: Open shop
                 0x9B => {
                     let shop_id = self.read_u8(rom, self.pc + 1);
@@ -1144,8 +1613,11 @@ impl EventVm {
                     effects.push(VmEffect::OpenShop { shop_id });
                     break;
                 }
-                // $A9: Title / New Game init marker (already past title on cold New Game)
+                // $A9: title screen (EventCmd_a9, event.asm:5117-5133). The title screen runs
+                // before the event starts here, and it only ends on a button press, which is
+                // `$0200 = $FF` (cutscene/title.asm:146-147), so event bit `$2FF` is set.
                 0xA9 => {
+                    self.set_bit(0x02FF, true);
                     self.pc += 1;
                 }
                 // $AA: Opening Magitek March (`field/event.asm:5139`: `PushDP` preserves pc at $CA/5E92 until `PopDP` + `IncEventPtrContinue`)
@@ -1155,51 +1627,47 @@ impl EventVm {
                     self.waiting_for_mode7 = true;
                     break;
                 }
-                // $B0: Loop start (repeat count)
+                // $B0: loop start (EventCmd_b0, event.asm:3677-3682)
                 0xB0 => {
                     let count = self.read_u8(rom, self.pc + 1);
                     self.pc += 2;
-                    self.loop_stack.push((self.pc, count));
+                    self.push_frame(None, self.pc, count);
                 }
-                // $B1: Loop end
+                // $B1: loop end (EventCmd_b1, event.asm:3688-3708)
                 0xB1 => {
-                    self.pc += 1;
-                    if let Some((start_pc, rem)) = self.loop_stack.pop() {
-                        if rem > 1 {
-                            self.loop_stack.push((start_pc, rem - 1));
-                            self.pc = start_pc;
-                        }
+                    let f = self.top_frame();
+                    f.count = f.count.wrapping_sub(1);
+                    if f.count != 0 {
+                        self.pc = f.start;
+                    } else {
+                        self.sp -= 1;
+                        self.pc += 1;
                     }
                 }
-                // $B2: JSR 24-bit relative offset
+                // $B2: jump to subroutine (EventCmd_b2, event.asm:3754-3780)
                 0xB2 => {
                     let target = self.read_u24(rom, self.pc + 1);
-                    self.call_stack.push(self.pc + 4);
+                    self.push_frame(Some(self.pc + 4), target, 1);
                     self.pc = target;
                 }
-                // $B3: JSR N times
+                // $B3: jump to subroutine N times (EventCmd_b3, event.asm:3787-3812)
                 0xB3 => {
                     let count = self.read_u8(rom, self.pc + 1);
                     let target = self.read_u24(rom, self.pc + 2);
-                    let ret = self.pc + 5;
-                    for _ in 0..count.max(1) {
-                        self.call_stack.push(ret);
-                    }
+                    self.push_frame(Some(self.pc + 5), target, count);
                     self.pc = target;
                 }
-                // $B4: pause N frames (EventCmd_b4, event.asm:3821-3830). One frame too long, as $91.
+                // $B4: pause N frames (EventCmd_b4, event.asm:3821-3826)
                 0xB4 => {
                     let n = self.read_u8(rom, self.pc + 1);
                     self.pc += 2;
                     self.wait_frames = n as u16;
-                    break;
                 }
-                // $B5: pause N * 15 frames (EventCmd_b5, event.asm:3834-3847). One frame too long, as $91.
+                // $B5: pause N * 15 frames (EventCmd_b5, event.asm:3832-3841)
                 0xB5 => {
                     let n = self.read_u8(rom, self.pc + 1);
                     self.pc += 2;
                     self.wait_frames = (n as u16) * 15;
-                    break;
                 }
                 // $B6: jump based on dialog selection (EventCmd_b6, event.asm:4663)
                 0xB6 => {
@@ -1228,12 +1696,15 @@ impl EventVm {
                     self.set_battle_flag(flag, false);
                     self.pc += 2;
                 }
-                // $BC: Return if event bit clear
+                // $BC: loop while an event bit is clear (EventCmd_bc, event.asm:3720-3744)
                 0xBC => {
-                    let bit = self.read_u8(rom, self.pc + 1) as u16;
-                    self.pc += 2;
+                    let bit = self.read_u16(rom, self.pc + 1);
                     if !self.get_bit(bit) {
-                        self.do_return();
+                        self.pc = self.top_frame().start;
+                    } else {
+                        self.top_frame();
+                        self.sp -= 1;
+                        self.pc += 3;
                     }
                 }
                 // $BD: Jump if 50% random
@@ -1264,7 +1735,8 @@ impl EventVm {
                         }
                     }
                     if let Some(target) = matched_target {
-                        self.call_stack.push(after_pc);
+                        // event.asm:4731-4759
+                        self.push_frame(Some(after_pc), target, 1);
                         self.pc = target;
                     } else {
                         self.pc = after_pc;
@@ -1415,35 +1887,42 @@ impl EventVm {
                     self.pc += 4;
                     effects.push(VmEffect::PlaySfx { sfx_id });
                 }
-                // $FE: Return from subroutine or end event
+                // $FE: return (EventCmd_fe, event.asm:5015-5045): run the subroutine again while
+                // its repeat count lasts, then pop the return address. The event is over when
+                // the stack is empty; the address popped then is `NoEvent`.
                 0xFE => {
-                    self.do_return();
+                    let f = self.top_frame();
+                    f.count = f.count.wrapping_sub(1);
+                    if f.count != 0 {
+                        self.pc = f.start;
+                    } else {
+                        self.sp -= 1;
+                        self.pc = self.stack[self.sp].ret;
+                        if self.sp == 0 {
+                            self.active = false;
+                        }
+                    }
                 }
-                // $FF: End event
+                // $FF: `rts` without moving on (EventCmd_ff, event.asm:5070-5071). `NoEvent`
+                // (`$CA/0000`) is this command, which is how an idle interpreter spends the frame.
                 0xFF => {
-                    self.call_stack.clear();
-                    self.active = false;
-                    self.pc = 0;
                     break;
                 }
-                // Remaining opcodes: advance by exact disassembly-verified instruction length
+                // Remaining opcodes are not implemented: advance by the instruction length.
+                // These ones end the frame (`IncEventPtrReturn`): $4C (event.asm:1777), $4E (1673),
+                // $4F (1831), $50-$53 (1882, 1938, 1987, 2043), $9A (3600), $9D (3574),
+                // $AF (1708), $FB / $FD (5009).
                 _ => {
                     let len = opcode_length(op);
                     self.pc += len;
+                    if matches!(op, 0x4C | 0x4E..=0x53 | 0x9A | 0x9D | 0xAF | 0xFB | 0xFD) {
+                        break;
+                    }
                 }
             }
         }
 
         effects
-    }
-
-    fn do_return(&mut self) {
-        if let Some(ret_pc) = self.call_stack.pop() {
-            self.pc = ret_pc;
-        } else {
-            self.active = false;
-            self.pc = 0;
-        }
     }
 }
 
