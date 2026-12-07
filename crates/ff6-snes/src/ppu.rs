@@ -134,6 +134,8 @@ pub struct Ppu {
     range_over: bool,
     time_over: bool,
     pub field: bool,
+    open1: u8,
+    open2: u8,
     warned_mode: u8,
 }
 
@@ -202,6 +204,8 @@ impl Ppu {
             range_over: false,
             time_over: false,
             field: false,
+            open1: 0,
+            open2: 0,
             warned_mode: 0xFF,
         }
     }
@@ -431,8 +435,18 @@ impl Ppu {
     }
 
     /// Reads of `$2134-$213F`. Returns `None` for write-only registers (open bus).
+    /// Read a register. `None` means the register drives nothing and the caller's bus value
+    /// stands. The reference keeps two latches of the last value each half of the PPU drove;
+    /// write-only registers and the unused bits of some readable ones return them.
     pub fn read(&mut self, reg: u8) -> Option<u8> {
-        Some(match reg {
+        let v = match reg {
+            0x04..=0x06
+            | 0x08..=0x0A
+            | 0x14..=0x16
+            | 0x18..=0x1A
+            | 0x24..=0x26
+            | 0x28..=0x2A
+            | 0x37 => return Some(self.open1),
             0x34..=0x36 => {
                 let r = (self.m7[0] as i32) * ((self.m7[1] >> 8) as i8 as i32);
                 (r >> ((reg - 0x34) * 8)) as u8
@@ -469,39 +483,53 @@ impl Ppu {
                     c as u8
                 } else {
                     self.cg_addr = self.cg_addr.wrapping_add(1);
-                    (c >> 8) as u8
+                    (self.open2 & 0x80) | ((c >> 8) as u8 & 0x7F)
                 };
                 self.cg_read_flip = !self.cg_read_flip;
-                v
+                self.open2 = v;
+                return Some(v);
             }
             0x3C => {
                 let v = if self.oph_flip {
-                    (self.hlatch >> 8) as u8 & 1
+                    (self.open2 & 0xFE) | ((self.hlatch >> 8) as u8 & 1)
                 } else {
                     self.hlatch as u8
                 };
                 self.oph_flip = !self.oph_flip;
-                v
+                self.open2 = v;
+                return Some(v);
             }
             0x3D => {
                 let v = if self.opv_flip {
-                    (self.vlatch >> 8) as u8 & 1
+                    (self.open2 & 0xFE) | ((self.vlatch >> 8) as u8 & 1)
                 } else {
                     self.vlatch as u8
                 };
                 self.opv_flip = !self.opv_flip;
-                v
+                self.open2 = v;
+                return Some(v);
             }
-            0x3E => (self.time_over as u8) << 7 | (self.range_over as u8) << 6 | 0x01,
+            0x3E => {
+                (self.open1 & 0x10)
+                    | (self.time_over as u8) << 7
+                    | (self.range_over as u8) << 6
+                    | 0x01
+            }
             0x3F => {
-                let v = (self.field as u8) << 7 | (self.latched as u8) << 6 | 0x03;
+                let v = (self.open2 & 0x20)
+                    | (self.field as u8) << 7
+                    | (self.latched as u8) << 6
+                    | 0x03;
                 self.latched = false;
                 self.oph_flip = false;
                 self.opv_flip = false;
-                v
+                self.open2 = v;
+                return Some(v);
             }
             _ => return None,
-        })
+        };
+        self.open1 = v;
+        Some(v)
     }
 
     /// One background's scanline: per pixel `BG_OPAQUE | priority << 9 | palette index`, or 0.

@@ -14,12 +14,15 @@ const LINES: u16 = 262;
 const VBLANK_LINE: u16 = 225;
 const HDMA_INIT_POS: i32 = 20;
 const RENDER_POS: i32 = 512;
-const REFRESH_POS: i32 = 538;
+/// Where on a line the 40-cycle memory refresh pause falls: the reference alternates between
+/// these two from line to line.
+const REFRESH_POS: [i32; 2] = [538, 534];
 const REFRESH_CYCLES: i32 = 40;
 const HBLANK_START: i32 = 1096;
 const HDMA_POS: i32 = 1106;
 const DMA_SYNC: i32 = 18;
 const IRQ_DELAY: i32 = 14;
+const NMI_AFTER_DMA: i32 = 24;
 /// Audio processor cycles per master cycle (1.02528 MHz / 21.477 MHz).
 const APU_NUM: u64 = 15664;
 const APU_DEN: u64 = 328125;
@@ -73,9 +76,17 @@ pub struct Machine {
     nmi_pending: bool,
     nmi_pos: i32,
     irq: bool,
-    irq_pos: i32,
+    /// Cycle, counted from the start of the current line, at which the H/V timer next fires.
+    next_irq: i32,
+    /// NMI was enabled while the vertical blank flag was up; it is raised after the
+    /// instruction that did it.
+    nmi_trigger: bool,
     nmitimen: u8,
     rdnmi: u8,
+    paired: bool,
+    /// Last value written to the I/O port; bit 7 low holds the beam counters latched.
+    wrio: u8,
+    refresh_early: bool,
     htime: u16,
     vtime: u16,
     fast_rom: bool,
@@ -95,7 +106,6 @@ pub struct Machine {
     open_bus: u8,
     apu_owed: u64,
     apu_frac: u64,
-    apu_budget: i64,
 }
 
 impl Machine {
@@ -118,9 +128,13 @@ impl Machine {
             nmi_pending: false,
             nmi_pos: i32::MAX,
             irq: false,
-            irq_pos: i32::MAX,
+            next_irq: i32::MAX,
+            nmi_trigger: false,
             nmitimen: 0,
             rdnmi: 0x02,
+            paired: false,
+            wrio: 0xFF,
+            refresh_early: false,
             htime: 0x1FF,
             vtime: 0x1FF,
             fast_rom: false,
@@ -152,7 +166,6 @@ impl Machine {
             open_bus: 0,
             apu_owed: 0,
             apu_frac: 0,
-            apu_budget: 0,
         }
     }
 
@@ -186,22 +199,22 @@ impl Machine {
         self.rom[(addr & 0x3F_FFFF) as usize % self.rom.len()]
     }
 
-    /// Bring the audio processor up to the present.
+    /// Bring the audio processor up to the present, with the reference's clock conversion:
+    /// whole audio cycles are paid out and the remainder is carried to the next call.
     fn apu_sync(&mut self) {
-        let total = self.apu_owed * APU_NUM;
-        self.apu_budget += (total / APU_DEN) as i64;
+        let total = self.apu_owed * APU_NUM + self.apu_frac;
         self.apu_owed = 0;
-        // keep the remainder as owed master-cycle fractions
-        self.apu_frac += total % APU_DEN;
-        if self.apu_frac >= APU_DEN {
-            self.apu_frac -= APU_DEN;
-            self.apu_budget += 1;
+        self.apu_frac = total % APU_DEN;
+        if ff6_apu::trace::on() {
+            ff6_apu::trace::line(format_args!(
+                "Y {} +{} r{}",
+                self.hc,
+                total / APU_DEN,
+                self.apu_frac
+            ));
         }
-        while self.apu_budget > 0 {
-            let c = self.apu.step_instruction();
-            self.apu.advance(c);
-            self.apu_budget -= c as i64;
-        }
+        self.apu.clock -= (total / APU_DEN) as i32;
+        self.apu.run();
     }
 
     fn tick(&mut self, n: i32) {
@@ -217,14 +230,10 @@ impl Machine {
 
     fn run_events(&mut self) {
         loop {
-            if self.hc >= self.irq_pos {
-                self.irq_pos = i32::MAX;
-                self.irq = true;
-            }
             let pos = match self.event {
                 Event::HdmaInit => HDMA_INIT_POS,
                 Event::Render => RENDER_POS,
-                Event::Refresh => REFRESH_POS,
+                Event::Refresh => REFRESH_POS[self.refresh_early as usize],
                 Event::Hdma => HDMA_POS,
                 Event::LineEnd => self.line_len,
             };
@@ -267,8 +276,11 @@ impl Machine {
     fn line_end(&mut self) {
         self.apu_sync();
         self.hc -= self.line_len;
-        if self.nmi_pending && self.nmi_pos != i32::MAX && self.nmi_pos >= self.line_len {
+        if self.nmi_pos != i32::MAX {
             self.nmi_pos -= self.line_len;
+        }
+        if self.next_irq != i32::MAX {
+            self.next_irq -= self.line_len;
         }
         self.v += 1;
         if self.v >= LINES {
@@ -283,6 +295,10 @@ impl Machine {
         } else {
             LINE_CYCLES
         };
+        // the refresh position alternates, except across that short line
+        if !(self.v == 240 && self.ppu.field) {
+            self.refresh_early = !self.refresh_early;
+        }
         if self.v == VBLANK_LINE {
             self.frame_done = true;
             self.hdma_live = 0;
@@ -297,31 +313,98 @@ impl Machine {
             self.joy = [self.pad, 0];
             self.joy_shift = 0xFFFF;
         }
-        self.schedule_irq();
     }
 
-    /// Where on the current line the H/V timer fires, if it does.
-    fn schedule_irq(&mut self) {
+    /// Cycles from the start of the current line to position `hc` on line `vc`, this frame
+    /// or next. Line 240 is one dot short on every other frame.
+    fn cycles_until(&self, hc: i32, vc: i32) -> i32 {
+        let vpos = self.v as i32;
+        let short = self.ppu.field;
+        let mut total = 0;
+        if vc > vpos {
+            total += (vc - vpos) * LINE_CYCLES;
+            if vpos <= 240 && vc > 240 && short {
+                total -= 4;
+            }
+        } else {
+            if vc == vpos && hc > self.hc {
+                return hc;
+            }
+            total += (LINES as i32 - vpos) * LINE_CYCLES;
+            if vpos <= 240 && short {
+                total -= 4;
+            }
+            total += vc * LINE_CYCLES;
+            if vc > 240 && !short {
+                total -= 4;
+            }
+        }
+        total + hc
+    }
+
+    /// Work out when the H/V timer next fires, with the reference emulator's rules.
+    /// `immediate` is set when the change can fire on the line it was made on.
+    /// Interlace is not modelled; the game never turns it on.
+    fn schedule_irq(&mut self, immediate: bool) {
         let h_en = self.nmitimen & 0x10 != 0;
         let v_en = self.nmitimen & 0x20 != 0;
-        self.irq_pos = i32::MAX;
-        if !h_en && !v_en {
-            return;
+        let h = self.htime as i32;
+        let mut h_pos = h * 4 + IRQ_DELAY;
+        if h == 0 {
+            h_pos -= 4;
         }
-        if v_en && self.v != self.vtime {
-            return;
+        // dots 322 and 326 are six cycles long
+        if h > 322 {
+            h_pos += 2;
         }
-        let pos = if h_en {
-            self.htime as i32 * 4 + IRQ_DELAY
+        if h > 326 {
+            h_pos += 2;
+        }
+        let short_adjust = (if h <= 322 { 2 } else { 0 }) + (if h <= 326 { 2 } else { 0 });
+        let v_pos = self.vtime as i32;
+        self.next_irq = if (v_en && v_pos >= LINES as i32) || (!h_en && !v_en) {
+            i32::MAX
+        } else if !v_en {
+            let mut next = h_pos;
+            let mut line = self.v;
+            if self.hc > next - IRQ_DELAY {
+                next += self.line_len;
+                line += 1;
+            }
+            if line == 240 && self.ppu.field {
+                next -= short_adjust;
+            }
+            next
+        } else if !h_en {
+            if self.v as i32 == v_pos && immediate {
+                self.hc + IRQ_DELAY - 4
+            } else {
+                self.cycles_until(IRQ_DELAY - 4, v_pos)
+            }
         } else {
-            IRQ_DELAY
+            let mut next = self.cycles_until(h_pos, v_pos);
+            let mut short = self.ppu.field;
+            if v_pos < self.v as i32 || (v_pos == self.v as i32 && next > self.line_len) {
+                short = !short;
+            }
+            if v_pos == 240 && short {
+                next -= short_adjust;
+            }
+            next
         };
-        if pos >= self.hc && pos < self.line_len {
-            self.irq_pos = pos;
-        }
     }
 
     // ---- memory map -------------------------------------------------------------------
+
+    /// ROM, work RAM or save RAM, as opposed to registers and unmapped space.
+    fn plain_memory(addr: u32) -> bool {
+        let bank = (addr >> 16) as u8;
+        let a = addr & 0xFFFF;
+        match bank {
+            0x40..=0x7F | 0xC0..=0xFF => true,
+            _ => a < 0x2000 || a >= 0x8000 || (a >= 0x6000 && bank & 0x7F >= 0x20),
+        }
+    }
 
     fn read_raw(&mut self, addr: u32) -> u8 {
         let bank = (addr >> 16) as u8;
@@ -357,11 +440,27 @@ impl Machine {
     }
 
     /// The `$21xx` bus: picture processor, audio ports, work RAM port.
+    fn latch_counters(&mut self) {
+        // dots 322 and 326 are six cycles long on a full-length line
+        let mut hc = self.hc;
+        if self.line_len == LINE_CYCLES {
+            if hc >= 1292 {
+                hc -= 2;
+            }
+            if hc >= 1308 {
+                hc -= 2;
+            }
+        }
+        self.ppu.latch_counters((hc / 4) as u16, self.v);
+    }
+
     fn read_b(&mut self, reg: u8) -> u8 {
         match reg {
             0x37 => {
-                self.ppu.latch_counters((self.hc / 4) as u16, self.v);
-                self.open_bus
+                if self.wrio & 0x80 != 0 {
+                    self.latch_counters();
+                }
+                self.ppu.read(reg).unwrap_or(self.open_bus)
             }
             0x00..=0x3F => self.ppu.read(reg).unwrap_or(self.open_bus),
             0x40..=0x7F => {
@@ -429,7 +528,7 @@ impl Machine {
                 }
                 v
             }
-            0x4213 => 0,
+            0x4213 => self.wrio,
             0x4214 => self.quotient as u8,
             0x4215 => (self.quotient >> 8) as u8,
             0x4216 => self.product as u8,
@@ -473,21 +572,32 @@ impl Machine {
                 }
                 self.joy_strobe = on;
             }
+            0x4201 => {
+                if val & 0x80 == 0 && self.wrio & 0x80 != 0 {
+                    self.latch_counters();
+                }
+                self.wrio = val;
+            }
             0x4200 => {
                 let old = self.nmitimen;
+                if val == old {
+                    return;
+                }
                 self.nmitimen = val;
                 if val & 0x30 == 0 {
                     self.irq = false;
                 }
-                self.schedule_irq();
-                // enabling NMI while the vertical blank flag is still set fires one at once
+                if (val ^ old) & 0x30 != 0 {
+                    // only switching the timer fully on or off can fire on this line
+                    self.schedule_irq(val & 0x30 == 0 || old & 0x30 == 0);
+                }
+                // enabling NMI while the vertical blank flag is still set raises one
                 if val & 0x80 != 0
                     && old & 0x80 == 0
                     && self.v >= VBLANK_LINE
                     && self.rdnmi & 0x80 != 0
                 {
-                    self.nmi_pending = true;
-                    self.nmi_pos = self.hc + 12;
+                    self.nmi_trigger = true;
                 }
             }
             0x4202 => self.mul_a = val,
@@ -503,21 +613,27 @@ impl Machine {
                     self.product = self.dividend % val as u16;
                 }
             }
-            0x4207 => {
-                self.htime = (self.htime & 0x100) | val as u16;
-                self.schedule_irq();
+            0x4207 | 0x4208 => {
+                let old = self.htime;
+                self.htime = if a == 0x4207 {
+                    (old & 0x100) | val as u16
+                } else {
+                    (old & 0x0FF) | (val as u16 & 1) << 8
+                };
+                if self.htime != old {
+                    self.schedule_irq(false);
+                }
             }
-            0x4208 => {
-                self.htime = (self.htime & 0x0FF) | (val as u16 & 1) << 8;
-                self.schedule_irq();
-            }
-            0x4209 => {
-                self.vtime = (self.vtime & 0x100) | val as u16;
-                self.schedule_irq();
-            }
-            0x420A => {
-                self.vtime = (self.vtime & 0x0FF) | (val as u16 & 1) << 8;
-                self.schedule_irq();
+            0x4209 | 0x420A => {
+                let old = self.vtime;
+                self.vtime = if a == 0x4209 {
+                    (old & 0x100) | val as u16
+                } else {
+                    (old & 0x0FF) | (val as u16 & 1) << 8
+                };
+                if self.vtime != old {
+                    self.schedule_irq(true);
+                }
             }
             0x420B => {
                 if self.in_dma {
@@ -529,6 +645,10 @@ impl Machine {
                 for ch in 0..8 {
                     if val & (1 << ch) != 0 {
                         self.dma_run(ch);
+                        // a pending NMI is pushed back past the end of each transfer
+                        if self.nmi_pending && self.nmi_pos != i32::MAX {
+                            self.nmi_pos = self.hc + NMI_AFTER_DMA;
+                        }
                     }
                 }
             }
@@ -616,6 +736,17 @@ impl Machine {
         [1, 2, 2, 4, 4, 4, 2, 4][(mode & 7) as usize]
     }
 
+    /// The data pointer of an indirect table entry. Reference quirk: when the two bytes
+    /// straddle a 4 KiB boundary the low byte is left on the data bus.
+    fn hdma_pointer(&mut self, bank: u32, at: u16) -> u16 {
+        let lo = self.read_raw(bank | at as u32);
+        let hi = self.read_raw(bank | at.wrapping_add(1) as u32);
+        if at & 0xFFF == 0xFFF {
+            self.open_bus = lo;
+        }
+        lo as u16 | (hi as u16) << 8
+    }
+
     /// Load the next line-count entry of a channel's table. Returns false at the end marker.
     fn hdma_next_entry(&mut self, ch: usize) -> bool {
         let d = self.dma[ch];
@@ -634,9 +765,7 @@ impl Machine {
                     table = table.wrapping_add(1);
                 }
                 self.tick(if more { 16 } else { 8 });
-                let lo = self.read_raw(bank | table as u32) as u16;
-                let hi = self.read_raw(bank | table.wrapping_add(1) as u32) as u16;
-                self.dma[ch].count = lo | hi << 8;
+                self.dma[ch].count = self.hdma_pointer(bank, table);
                 table = table.wrapping_add(1);
             }
             self.dma[ch].table = table.wrapping_add(1);
@@ -658,9 +787,7 @@ impl Machine {
         if indirect {
             self.tick(16);
             let t = self.dma[ch].table;
-            let lo = self.read_raw(bank | t as u32) as u16;
-            let hi = self.read_raw(bank | t.wrapping_add(1) as u32) as u16;
-            self.dma[ch].count = lo | hi << 8;
+            self.dma[ch].count = self.hdma_pointer(bank, t);
             self.dma[ch].table = t.wrapping_add(2);
         }
         true
@@ -702,6 +829,15 @@ impl Machine {
                     let b = d.b_addr.wrapping_add(Self::b_offset(d.control, i as u32));
                     if d.control & 0x80 == 0 {
                         let v = self.read_raw(a);
+                        // Reference quirk: a two-register transfer from plain memory leaves
+                        // its last byte on the data bus; no other HDMA transfer touches it.
+                        if i + 1 == n
+                            && matches!(d.control & 7, 1 | 5)
+                            && Self::plain_memory(a)
+                            && (base & 0xFFF) + n < 0x1000
+                        {
+                            self.open_bus = v;
+                        }
                         self.write_b(b, v);
                     } else {
                         let v = self.read_b(b);
@@ -735,7 +871,11 @@ impl Bus for Machine {
         let v = self.read_raw(addr);
         self.open_bus = v;
         let s = self.speed(addr);
-        self.advance(s);
+        if self.paired {
+            self.tick(s);
+        } else {
+            self.advance(s);
+        }
         v
     }
 
@@ -743,11 +883,40 @@ impl Bus for Machine {
         self.write_raw(addr, val);
         self.open_bus = val;
         let s = self.speed(addr);
-        self.advance(s);
+        if self.paired {
+            self.tick(s);
+        } else {
+            self.advance(s);
+        }
+    }
+
+    /// The reference charges a word in ROM or RAM as one step, so nothing scheduled runs
+    /// between its bytes. Registers, and a word that straddles a 4 KiB boundary, go byte by
+    /// byte.
+    fn pair_begin(&mut self, first: u32) {
+        let reg = first & 0x40_0000 == 0 && (0x2000..0x6000).contains(&(first & 0xFFFF));
+        self.paired = first & 0xFFF != 0xFFF && !reg;
+    }
+
+    fn pair_end(&mut self) {
+        if self.paired {
+            self.paired = false;
+            self.run_events();
+        }
     }
 
     fn idle(&mut self) {
         self.advance(6);
+    }
+
+    /// The reference adds the opcode fetch's time without looking at its schedule, so anything
+    /// that falls due during the fetch runs after the instruction's next cycle instead.
+    fn read_opcode(&mut self, addr: u32) -> u8 {
+        let v = self.read_raw(addr);
+        self.open_bus = v;
+        let s = self.speed(addr);
+        self.tick(s);
+        v
     }
 }
 
@@ -763,25 +932,53 @@ impl Snes {
         cpu.reset(&mut m);
         // the reference starts counting 182 cycles into line 0, before fetching the vector
         m.hc = 182 + 16;
-        m.apu_owed = 0;
+        // the audio processor is owed time from cycle 0 of the line, not from here
+        m.apu_owed = m.hc as u64;
         m.event = Event::Render;
         Snes { cpu, m }
+    }
+
+    /// Effects an instruction leaves for after the interrupt check that follows it: an NMI
+    /// raised by enabling it during vertical blank, and CLI/SEI.
+    fn late_changes(&mut self) {
+        if self.m.nmi_trigger {
+            self.m.nmi_trigger = false;
+            self.m.nmi_pending = true;
+            self.m.nmi_pos = self.m.hc + 6;
+        }
+        self.cpu.apply_i_change();
     }
 
     /// Run until the start of vertical blank (line 225), like one frame of the reference.
     pub fn run_frame(&mut self) {
         loop {
+            // Interrupt lines are sampled between instructions, in the reference's order:
+            // NMI, then the H/V timer, then the delayed effects of the last instruction.
             if self.m.nmi_pending && self.m.nmi_pos <= self.m.hc {
                 self.m.nmi_pending = false;
                 self.m.nmi_pos = i32::MAX;
+                self.late_changes();
                 self.cpu.nmi(&mut self.m);
             }
-            if self.m.irq {
+            if self.m.hc >= self.m.next_irq {
+                self.m.schedule_irq(false);
+                self.m.irq = true;
+            }
+            if self.m.irq && !self.cpu.irq_masked() {
+                self.late_changes();
                 self.cpu.irq(&mut self.m);
             }
+            self.late_changes();
             if self.m.frame_done {
                 self.m.frame_done = false;
                 return;
+            }
+            if ff6_apu::trace::on() {
+                let c = &self.cpu;
+                ff6_apu::trace::line(format_args!(
+                    "{:02X}{:04X} {} {} A={:04X} X={:04X} Y={:04X}",
+                    c.pbr, c.pc, self.m.v, self.m.hc, c.a, c.x, c.y
+                ));
             }
             self.cpu.exec_next(&mut self.m);
         }

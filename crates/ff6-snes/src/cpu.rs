@@ -7,6 +7,15 @@ pub trait Bus {
     fn write(&mut self, addr: u32, val: u8);
     /// An internal cycle with no bus access.
     fn idle(&mut self);
+    /// Read the first byte of an instruction. A bus may account for it differently from other
+    /// reads; by default it is an ordinary read.
+    fn read_opcode(&mut self, addr: u32) -> u8 {
+        self.read(addr)
+    }
+    /// The accesses up to `pair_end` are the bytes of one word (or one long operand) whose
+    /// lowest address is `first`. A bus may account for them as one step.
+    fn pair_begin(&mut self, _first: u32) {}
+    fn pair_end(&mut self) {}
 }
 
 pub const C: u8 = 0x01;
@@ -31,6 +40,9 @@ pub struct Cpu {
     pub p: u8,
     pub e: bool,
     pub waiting: bool,
+    /// CLI and SEI take effect after the interrupt check that follows them; the new value
+    /// waits here until `apply_i_change`.
+    pub i_change: Option<bool>,
     pub stopped: bool,
     pub nmi_pending: bool,
     pub irq_line: bool,
@@ -70,8 +82,8 @@ impl Cpu {
         self.e = true;
         self.p = M | X | I;
         self.s = 0x01FF;
-        let lo = bus.read(0xFFFC) as u16;
-        let hi = bus.read(0xFFFD) as u16;
+        let v = self.read16(bus, 0xFFFC, 0xFFFD);
+        let (lo, hi) = (v & 0xFF, v >> 8);
         self.pc = lo | hi << 8;
     }
 
@@ -102,9 +114,59 @@ impl Cpu {
     }
 
     fn fetch16<B: Bus>(&mut self, bus: &mut B) -> u16 {
+        bus.pair_begin((self.pbr as u32) << 16 | self.pc as u32);
         let lo = self.fetch(bus) as u16;
         let hi = self.fetch(bus) as u16;
+        bus.pair_end();
         lo | hi << 8
+    }
+
+    /// A three-byte operand. It is one step unless the instruction straddles a 4 KiB
+    /// boundary, when the address word and the bank byte are separate.
+    fn fetch24<B: Bus>(&mut self, bus: &mut B) -> u32 {
+        if (self.pc.wrapping_sub(1) & 0xFFF) + 4 < 0x1000 {
+            bus.pair_begin((self.pbr as u32) << 16 | self.pc as u32);
+            let lo = self.fetch(bus) as u32;
+            let hi = self.fetch(bus) as u32;
+            let b = self.fetch(bus) as u32;
+            bus.pair_end();
+            b << 16 | hi << 8 | lo
+        } else {
+            let lo = self.fetch16(bus) as u32;
+            (self.fetch(bus) as u32) << 16 | lo
+        }
+    }
+
+    fn read16<B: Bus>(&mut self, bus: &mut B, lo: u32, hi: u32) -> u16 {
+        bus.pair_begin(lo);
+        let l = bus.read(lo) as u16;
+        let h = bus.read(hi) as u16;
+        bus.pair_end();
+        l | h << 8
+    }
+
+    /// Push a word, high byte first. `new` selects the 65C816-only stack behaviour.
+    fn push16<B: Bus>(&mut self, bus: &mut B, v: u16, new: bool) {
+        bus.pair_begin(self.s.wrapping_sub(1) as u32);
+        if new {
+            self.pushn(bus, (v >> 8) as u8);
+            self.pushn(bus, v as u8);
+        } else {
+            self.push(bus, (v >> 8) as u8);
+            self.push(bus, v as u8);
+        }
+        bus.pair_end();
+    }
+
+    fn pull16<B: Bus>(&mut self, bus: &mut B, new: bool) -> u16 {
+        bus.pair_begin(self.s.wrapping_add(1) as u32);
+        let (lo, hi) = if new {
+            (self.pulln(bus), self.pulln(bus))
+        } else {
+            (self.pull(bus), self.pull(bus))
+        };
+        bus.pair_end();
+        lo as u16 | (hi as u16) << 8
     }
 
     fn push<B: Bus>(&mut self, bus: &mut B, v: u8) {
@@ -212,14 +274,12 @@ impl Cpu {
                 self.bank(v + idx)
             }
             Mode::Long | Mode::LongX => {
-                let lo = self.fetch16(bus) as u32;
-                let b = self.fetch(bus) as u32;
                 let idx = if mode == Mode::LongX {
                     self.x as u32
                 } else {
                     0
                 };
-                let a = (b << 16 | lo) + idx;
+                let a = self.fetch24(bus) + idx;
                 Ea {
                     lo: a & 0xFF_FFFF,
                     hi: (a + 1) & 0xFF_FFFF,
@@ -228,25 +288,21 @@ impl Cpu {
             Mode::Ind => {
                 let op = self.fetch(bus) as u32;
                 self.idle_dl(bus);
-                let lo = bus.read(self.dp(op)) as u32;
-                let hi = bus.read(self.dp(op + 1)) as u32;
-                self.bank(lo | hi << 8)
+                let v = self.read16(bus, self.dp(op), self.dp(op + 1)) as u32;
+                self.bank(v)
             }
             Mode::IndX => {
                 let op = self.fetch(bus) as u32;
                 self.idle_dl(bus);
                 bus.idle();
                 let x = self.x as u32;
-                let lo = bus.read(self.dp(op + x)) as u32;
-                let hi = bus.read(self.dp(op + x + 1)) as u32;
-                self.bank(lo | hi << 8)
+                let v = self.read16(bus, self.dp(op + x), self.dp(op + x + 1)) as u32;
+                self.bank(v)
             }
             Mode::IndY => {
                 let op = self.fetch(bus) as u32;
                 self.idle_dl(bus);
-                let lo = bus.read(self.dp(op)) as u32;
-                let hi = bus.read(self.dp(op + 1)) as u32;
-                let v = lo | hi << 8;
+                let v = self.read16(bus, self.dp(op), self.dp(op + 1)) as u32;
                 let y = self.y as u32;
                 if store || !self.x8() || (v & 0xFF00) != ((v + y) & 0xFF00) {
                     bus.idle();
@@ -256,8 +312,8 @@ impl Cpu {
             Mode::IndL | Mode::IndLY => {
                 let op = self.fetch(bus) as u32;
                 self.idle_dl(bus);
-                let lo = bus.read(self.dpn(op)) as u32;
-                let hi = bus.read(self.dpn(op + 1)) as u32;
+                let w = self.read16(bus, self.dpn(op), self.dpn(op + 1)) as u32;
+                let (lo, hi) = (w & 0xFF, w >> 8);
                 let b = bus.read(self.dpn(op + 2)) as u32;
                 let idx = if mode == Mode::IndLY {
                     self.y as u32
@@ -283,27 +339,29 @@ impl Cpu {
                 let op = self.fetch(bus) as u32;
                 bus.idle();
                 let s = self.s as u32;
-                let lo = bus.read((s + op) & 0xFFFF) as u32;
-                let hi = bus.read((s + op + 1) & 0xFFFF) as u32;
+                let v = self.read16(bus, (s + op) & 0xFFFF, (s + op + 1) & 0xFFFF) as u32;
                 bus.idle();
-                self.bank((lo | hi << 8) + self.y as u32)
+                self.bank(v + self.y as u32)
             }
         }
     }
 
     fn load<B: Bus>(&mut self, bus: &mut B, ea: Ea, wide: bool) -> u16 {
-        let lo = bus.read(ea.lo) as u16;
         if wide {
-            lo | (bus.read(ea.hi) as u16) << 8
+            self.read16(bus, ea.lo, ea.hi)
         } else {
-            lo
+            bus.read(ea.lo) as u16
         }
     }
 
     fn store<B: Bus>(&mut self, bus: &mut B, ea: Ea, wide: bool, v: u16) {
-        bus.write(ea.lo, v as u8);
         if wide {
+            bus.pair_begin(ea.lo);
+            bus.write(ea.lo, v as u8);
             bus.write(ea.hi, (v >> 8) as u8);
+            bus.pair_end();
+        } else {
+            bus.write(ea.lo, v as u8);
         }
     }
 
@@ -538,9 +596,13 @@ impl Cpu {
         bus.idle();
         let r = self.rmw_op(kind, v, wide);
         if wide {
+            bus.pair_begin(ea.lo);
             bus.write(ea.hi, (r >> 8) as u8);
+            bus.write(ea.lo, r as u8);
+            bus.pair_end();
+        } else {
+            bus.write(ea.lo, r as u8);
         }
-        bus.write(ea.lo, r as u8);
     }
 
     fn rmw_a<B: Bus>(&mut self, bus: &mut B, kind: Rmw) {
@@ -573,8 +635,7 @@ impl Cpu {
         if !self.e {
             self.push(bus, self.pbr);
         }
-        self.push(bus, (self.pc >> 8) as u8);
-        self.push(bus, self.pc as u8);
+        self.push16(bus, self.pc, false);
         let p = if self.e {
             if software {
                 self.p | 0x10
@@ -587,9 +648,7 @@ impl Cpu {
         self.push(bus, p);
         self.p = (self.p | I) & !D;
         let vec = if self.e { emu } else { native } as u32;
-        let lo = bus.read(vec) as u16;
-        let hi = bus.read(vec + 1) as u16;
-        self.pc = lo | hi << 8;
+        self.pc = self.read16(bus, vec, vec + 1);
         self.pbr = 0;
     }
 
@@ -610,12 +669,10 @@ impl Cpu {
         self.interrupt(bus, 0xFFEA, 0xFFFA, false);
     }
 
-    /// The IRQ line is asserted: wake from WAI, and take the interrupt unless masked.
+    /// Take a maskable interrupt now. The caller has checked the mask.
     pub fn irq<B: Bus>(&mut self, bus: &mut B) {
         self.waiting = false;
-        if !self.flag(I) {
-            self.interrupt(bus, 0xFFEE, 0xFFFE, false);
-        }
+        self.interrupt(bus, 0xFFEE, 0xFFFE, false);
     }
 
     /// Fetch and run one instruction without looking at the interrupt lines.
@@ -624,7 +681,8 @@ impl Cpu {
             bus.idle();
             return;
         }
-        let op = self.fetch(bus);
+        let op = bus.read_opcode((self.pbr as u32) << 16 | self.pc as u32);
+        self.pc = self.pc.wrapping_add(1);
         self.exec(bus, op);
     }
 
@@ -653,6 +711,18 @@ impl Cpu {
         }
         let op = self.fetch(bus);
         self.exec(bus, op);
+        self.apply_i_change();
+    }
+
+    /// Make a pending CLI/SEI visible in the status register.
+    pub fn apply_i_change(&mut self) {
+        if let Some(on) = self.i_change.take() {
+            self.set(I, on);
+        }
+    }
+
+    pub fn irq_masked(&self) -> bool {
+        self.flag(I)
     }
 
     fn exec<B: Bus>(&mut self, bus: &mut B, op: u8) {
@@ -823,38 +893,32 @@ impl Cpu {
             // jumps and calls
             0x4C => self.pc = self.fetch16(bus),
             0x5C => {
-                let lo = self.fetch16(bus);
-                self.pbr = self.fetch(bus);
-                self.pc = lo;
+                let v = self.fetch24(bus);
+                self.pbr = (v >> 16) as u8;
+                self.pc = v as u16;
             }
             0x6C => {
                 let v = self.fetch16(bus) as u32;
-                let lo = bus.read(v) as u16;
-                let hi = bus.read((v + 1) & 0xFFFF) as u16;
-                self.pc = lo | hi << 8;
+                self.pc = self.read16(bus, v, (v + 1) & 0xFFFF);
             }
             0x7C => {
                 let v = self.fetch16(bus);
                 bus.idle();
                 let a = v.wrapping_add(self.x);
                 let b = (self.pbr as u32) << 16;
-                let lo = bus.read(b | a as u32) as u16;
-                let hi = bus.read(b | a.wrapping_add(1) as u32) as u16;
-                self.pc = lo | hi << 8;
+                self.pc = self.read16(bus, b | a as u32, b | a.wrapping_add(1) as u32);
             }
             0xDC => {
                 let v = self.fetch16(bus) as u32;
-                let lo = bus.read(v) as u16;
-                let hi = bus.read((v + 1) & 0xFFFF) as u16;
+                let w = self.read16(bus, v, (v + 1) & 0xFFFF);
                 self.pbr = bus.read((v + 2) & 0xFFFF);
-                self.pc = lo | hi << 8;
+                self.pc = w;
             }
             0x20 => {
                 let v = self.fetch16(bus);
                 bus.idle();
                 let ret = self.pc.wrapping_sub(1);
-                self.push(bus, (ret >> 8) as u8);
-                self.push(bus, ret as u8);
+                self.push16(bus, ret, false);
                 self.pc = v;
             }
             0x22 => {
@@ -863,23 +927,19 @@ impl Cpu {
                 bus.idle();
                 let b = self.fetch(bus);
                 let ret = self.pc.wrapping_sub(1);
-                self.pushn(bus, (ret >> 8) as u8);
-                self.pushn(bus, ret as u8);
+                self.push16(bus, ret, true);
                 self.pc = lo;
                 self.pbr = b;
                 self.fix_s();
             }
             0xFC => {
                 let lo = self.fetch(bus) as u16;
-                self.pushn(bus, (self.pc >> 8) as u8);
-                self.pushn(bus, self.pc as u8);
+                self.push16(bus, self.pc, true);
                 let hi = self.fetch(bus) as u16;
                 bus.idle();
                 let a = (lo | hi << 8).wrapping_add(self.x);
                 let b = (self.pbr as u32) << 16;
-                let tl = bus.read(b | a as u32) as u16;
-                let th = bus.read(b | a.wrapping_add(1) as u32) as u16;
-                self.pc = tl | th << 8;
+                self.pc = self.read16(bus, b | a as u32, b | a.wrapping_add(1) as u32);
                 self.fix_s();
             }
             0x40 => {
@@ -887,9 +947,7 @@ impl Cpu {
                 bus.idle();
                 let p = self.pull(bus);
                 self.set_p(p);
-                let lo = self.pull(bus) as u16;
-                let hi = self.pull(bus) as u16;
-                self.pc = lo | hi << 8;
+                self.pc = self.pull16(bus, false);
                 if !self.e {
                     self.pbr = self.pull(bus);
                 }
@@ -897,52 +955,54 @@ impl Cpu {
             0x60 => {
                 bus.idle();
                 bus.idle();
-                let lo = self.pull(bus) as u16;
-                let hi = self.pull(bus) as u16;
+                let v = self.pull16(bus, false);
                 bus.idle();
-                self.pc = (lo | hi << 8).wrapping_add(1);
+                self.pc = v.wrapping_add(1);
             }
             0x6B => {
                 bus.idle();
                 bus.idle();
-                let lo = self.pulln(bus) as u16;
-                let hi = self.pulln(bus) as u16;
+                let v = self.pull16(bus, true);
                 self.pbr = self.pulln(bus);
-                self.pc = (lo | hi << 8).wrapping_add(1);
+                self.pc = v.wrapping_add(1);
                 self.fix_s();
             }
             // stack
             0x48 => {
                 bus.idle();
                 if !self.m8() {
-                    self.push(bus, (self.a >> 8) as u8);
+                    self.push16(bus, self.a, false);
+                } else {
+                    self.push(bus, self.a as u8);
                 }
-                self.push(bus, self.a as u8);
             }
             0xDA | 0x5A => {
                 bus.idle();
                 let v = if op == 0xDA { self.x } else { self.y };
                 if !self.x8() {
-                    self.push(bus, (v >> 8) as u8);
+                    self.push16(bus, v, false);
+                } else {
+                    self.push(bus, v as u8);
                 }
-                self.push(bus, v as u8);
             }
             0x68 => {
                 bus.idle();
                 bus.idle();
-                let mut v = self.pull(bus) as u16;
-                if !self.m8() {
-                    v |= (self.pull(bus) as u16) << 8;
-                }
+                let v = if !self.m8() {
+                    self.pull16(bus, false)
+                } else {
+                    self.pull(bus) as u16
+                };
                 self.set_a(v);
             }
             0xFA | 0x7A => {
                 bus.idle();
                 bus.idle();
-                let mut v = self.pull(bus) as u16;
-                if !self.x8() {
-                    v |= (self.pull(bus) as u16) << 8;
-                }
+                let v = if !self.x8() {
+                    self.pull16(bus, false)
+                } else {
+                    self.pull(bus) as u16
+                };
                 self.set_xy(op == 0xFA, v);
             }
             0x08 => {
@@ -957,16 +1017,13 @@ impl Cpu {
             }
             0x0B => {
                 bus.idle();
-                self.pushn(bus, (self.d >> 8) as u8);
-                self.pushn(bus, self.d as u8);
+                self.push16(bus, self.d, true);
                 self.fix_s();
             }
             0x2B => {
                 bus.idle();
                 bus.idle();
-                let lo = self.pulln(bus) as u16;
-                let hi = self.pulln(bus) as u16;
-                self.d = lo | hi << 8;
+                self.d = self.pull16(bus, true);
                 self.nz(self.d, true);
                 self.fix_s();
             }
@@ -987,25 +1044,21 @@ impl Cpu {
             }
             0xF4 => {
                 let v = self.fetch16(bus);
-                self.pushn(bus, (v >> 8) as u8);
-                self.pushn(bus, v as u8);
+                self.push16(bus, v, true);
                 self.fix_s();
             }
             0xD4 => {
                 let op = self.fetch(bus) as u32;
                 self.idle_dl(bus);
-                let lo = bus.read(self.dpn(op));
-                let hi = bus.read(self.dpn(op + 1));
-                self.pushn(bus, hi);
-                self.pushn(bus, lo);
+                let v = self.read16(bus, self.dpn(op), self.dpn(op + 1));
+                self.push16(bus, v, true);
                 self.fix_s();
             }
             0x62 => {
                 let disp = self.fetch16(bus);
                 bus.idle();
                 let v = self.pc.wrapping_add(disp);
-                self.pushn(bus, (v >> 8) as u8);
-                self.pushn(bus, v as u8);
+                self.push16(bus, v, true);
                 self.fix_s();
             }
             // block moves: $54 MVN counts up, $44 MVP counts down
@@ -1033,8 +1086,14 @@ impl Cpu {
             // flags
             0x18 => self.flag_op(bus, C, false),
             0x38 => self.flag_op(bus, C, true),
-            0x58 => self.flag_op(bus, I, false),
-            0x78 => self.flag_op(bus, I, true),
+            0x58 => {
+                bus.idle();
+                self.i_change = Some(false);
+            }
+            0x78 => {
+                bus.idle();
+                self.i_change = Some(true);
+            }
             0xB8 => self.flag_op(bus, V, false),
             0xD8 => self.flag_op(bus, D, false),
             0xF8 => self.flag_op(bus, D, true),

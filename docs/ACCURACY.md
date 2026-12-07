@@ -192,6 +192,41 @@ standard; the flag only explains what kind of work a difference needs.
 - `state.party[2].status`
 <!-- END GENERATED BASELINE -->
 
+## ROM-execution machine (`ff6-snes`): first five scenes
+
+`crates/ff6-snes` runs the ROM's own machine code (65816 interpreter, PPU, DMA/HDMA, timers,
+and the `ff6-apu` audio processor) behind the same libretro interface as the reference core.
+It is not yet the engine the baseline above measures; the table above is still the old engine.
+
+Checked instruction by instruction against the reference emulator (snes9x 1.63), with no input:
+the main CPU's trace (address, line, cycle, A, X, Y of every instruction) is identical for
+frames 1–8000, the audio CPU's trace for frames 300–5050, and work RAM is identical after
+every one of the first 8000 frames.
+
+Harness result for the first five scenes of `tools/ref/scenes.json` (first 12 steps, run with
+`capture_ref.py --core target/release/libff6_snes.so` and `compare.py`):
+
+| Scene | Result | Pixels differ | State fields differ | WRAM / VRAM dump vs capture |
+|---|---|---|---|---|
+| title | DIFF | 139 | 0 | identical / identical |
+| prologue_caption_1 | MATCH | 0 | 0 | identical / identical |
+| prologue_caption_2 | DIFF | 70 | 0 | identical / identical |
+| prologue_caption_3 | MATCH | 0 | 0 | identical / identical |
+| prologue_caption_4 | MATCH | 0 | 0 | identical / identical |
+
+All five are captured on the same frame number as the reference (1950, 2288, 2976, 3870, 5183).
+
+The two DIFF scenes: memory, palette and sprites are identical, so the difference is in how the
+final colour of a pixel is computed. In `title` (half-add colour math, `$2131 = $42`) every
+differing pixel has green one step higher in the capture (5-bit 18 vs 17, 20 vs 19). In
+`prologue_caption_2` (add, `$2131 = $04`) the capture's channels stop at 19 where this machine
+gives 20–24. Not yet traced to the reference's source line by line; the working hypothesis is
+that the reference blends in 16-bit RGB565 on brightness-scaled colours (`COLOR_ADD::fn1_2`
+and `COLOR_ADD_BRIGHTNESS` in snes9x `gfx.h`), and this machine blends 15-bit colours first.
+
+Known gaps in the machine: WAI/STP idle timing is not modelled like the reference (the game
+uses neither), interlace is not modelled, save states are not implemented.
+
 ## Notes on the current baseline
 
 ### Field camera (ported; no scene is MATCH yet)

@@ -252,26 +252,17 @@ pub unsafe extern "C" fn ff6_debug_cpu(out: *mut u16) {
     unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out, 12) };
 }
 
-/// Diagnostic, not part of libretro: copies the audio processor's 64 KiB of memory to `ram`
-/// and its registers (PC, A, X, Y, SP, PSW) to `regs`.
+/// Diagnostic, not part of libretro: start writing one line per CPU and audio-CPU instruction (address,
+/// line, cycles into the line, A, X, Y) to the file at `path`; a null `path` stops.
 ///
 /// # Safety
-/// `ram` must be valid for 65536 bytes and `regs` for 6 `u16` writes.
+/// `path` must be null or a valid NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ff6_debug_apu(ram: *mut u8, regs: *mut u16) {
-    let front = FRONT.lock().unwrap();
-    let Some(s) = front.snes.as_ref() else { return };
-    let a = &s.m.apu;
-    let v = [
-        a.pc,
-        a.a as u16,
-        a.x as u16,
-        a.y as u16,
-        a.sp as u16,
-        a.psw as u16,
-    ];
-    unsafe {
-        std::ptr::copy_nonoverlapping(a.ram.as_ptr(), ram, 65536);
-        std::ptr::copy_nonoverlapping(v.as_ptr(), regs, 6);
+pub unsafe extern "C" fn ff6_debug_trace(path: *const c_char) {
+    if path.is_null() {
+        ff6_apu::trace::set(None);
+    } else {
+        let p = unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy();
+        ff6_apu::trace::set(Some(&p));
     }
 }

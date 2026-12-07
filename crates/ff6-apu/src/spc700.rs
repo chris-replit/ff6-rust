@@ -1,6 +1,7 @@
 //! Full 256-opcode Sony SPC700 CPU emulator (1.024 MHz, 64 KiB ARAM, 3 hardware timers, I/O ports `$F4–$F7`).
 
 use crate::sdsp::SDsp;
+use crate::smp_timing::OP_TIMING;
 
 /// Standard 64-byte Sony SPC700 IPL boot ROM (`$FFC0–$FFFF`).
 #[rustfmt::skip]
@@ -47,6 +48,24 @@ pub struct Spc700 {
     pub timers: [SpcTimer; 3],
     pub cycles: u64,
     pub halted: bool,
+    /// Cycles owed when negative; [`Spc700::run`] executes until it is no longer negative.
+    pub clock: i32,
+    /// When set, [`Spc700::run`] records the kind of every bus access (`p`, `r`, `w`, `s`).
+    pub kinds: Option<String>,
+    timed: bool,
+    /// Index of the next bus access within the instruction being executed.
+    acc: u8,
+    /// Accesses of this instruction already performed, and what the reads returned.
+    done: u8,
+    log: [u8; 8],
+    /// The idle cycles before access `done` were already spent before stopping there.
+    idle_done: bool,
+    /// The instruction stopped part-way; the rest of this pass has no effect.
+    dead: bool,
+    /// An instruction is stopped part-way and resumes on the next [`Spc700::run`].
+    mid: bool,
+    spent: u32,
+    snap: (u8, u8, u8, u8, u16, u8),
 }
 
 impl Default for Spc700 {
@@ -77,6 +96,17 @@ impl Spc700 {
             ],
             cycles: 0,
             halted: false,
+            clock: 0,
+            kinds: None,
+            timed: false,
+            acc: 0,
+            done: 0,
+            log: [0; 8],
+            idle_done: false,
+            dead: false,
+            mid: false,
+            spent: 0,
+            snap: (0, 0, 0, 0, 0, 0),
         }
     }
 
@@ -100,6 +130,8 @@ impl Spc700 {
         ];
         self.cycles = 0;
         self.halted = false;
+        self.clock = 0;
+        self.mid = false;
     }
 
     /// Boot SPC700 directly at `entry_pc` (used after direct ARAM upload of FF6's 6 blocks).
@@ -165,7 +197,7 @@ impl Spc700 {
         match addr {
             0x00F0 | 0x00F1 => 0,
             0x00F2 => self.dsp_addr,
-            0x00F3 => self.dsp.read_reg(self.dsp_addr),
+            0x00F3 => self.dsp.ext[(self.dsp_addr & 0x7F) as usize],
             0x00F4..=0x00F7 => self.ports_in[(addr - 0x00F4) as usize],
             0x00F8 | 0x00F9 => self.ram[addr as usize],
             0x00FA..=0x00FC => 0,
@@ -213,20 +245,142 @@ impl Spc700 {
         }
     }
 
+    /// Spend `n` cycles: timers, the DSP's sample clock and the cycle debt.
+    fn tick(&mut self, n: u32) {
+        self.clock += n as i32;
+        self.spent += n;
+        self.advance(n);
+    }
+
+    /// Timing for the next bus access of the instruction (see `smp_timing.rs`).
+    ///
+    /// Returns `Some(None)` to perform the access, `Some(Some(v))` to reuse the value a read
+    /// returned before the instruction stopped part-way, and `None` when the instruction has
+    /// stopped and the rest of this pass must have no effect.
+    fn access(&mut self, kind: u8) -> Option<Option<u8>> {
+        if !self.timed {
+            return Some(None);
+        }
+        if self.dead {
+            return None;
+        }
+        let i = self.acc as usize;
+        self.acc += 1;
+        if i < self.done as usize {
+            return Some(Some(self.log[i]));
+        }
+        if i > 0 {
+            let t = &OP_TIMING[self.log[0] as usize];
+            if !self.idle_done {
+                self.tick(t.idle_before[i] as u32);
+            }
+            self.idle_done = false;
+            if (t.stop_before >> i) & 1 != 0 && self.clock >= 0 {
+                self.dead = true;
+                self.idle_done = true;
+                return None;
+            }
+        }
+        self.tick(1);
+        self.done = i as u8 + 1;
+        if let Some(k) = self.kinds.as_mut() {
+            k.push(kind as char);
+        }
+        Some(None)
+    }
+
+    fn bus_read(&mut self, addr: u16, kind: u8) -> u8 {
+        match self.access(kind) {
+            None => 0,
+            Some(Some(v)) => v,
+            Some(None) => {
+                let v = self.read(addr);
+                if self.timed {
+                    self.log[self.done as usize - 1] = v;
+                }
+                v
+            }
+        }
+    }
+
+    fn bus_write(&mut self, addr: u16, val: u8, kind: u8) {
+        if let Some(None) = self.access(kind) {
+            self.write(addr, val);
+        }
+    }
+
+    fn rd(&mut self, addr: u16) -> u8 {
+        self.bus_read(addr, b'r')
+    }
+
+    fn wr(&mut self, addr: u16, val: u8) {
+        self.bus_write(addr, val, b'w')
+    }
+
+    /// Execute until the cycle debt in `clock` is paid, stopping at the same points inside
+    /// instructions as the reference emulator does, so that both sides of the I/O ports see
+    /// each other's writes at the same moments.
+    pub fn run(&mut self) {
+        while self.clock < 0 {
+            self.step_timed();
+        }
+    }
+
+    /// One pass of [`Spc700::run`]: an instruction, or the part of one up to where it stops.
+    pub fn step_timed(&mut self) {
+        self.timed = true;
+        if self.mid {
+            (self.a, self.x, self.y, self.sp, self.pc, self.psw) = self.snap;
+        } else {
+            if crate::trace::on() {
+                crate::trace::line(format_args!(
+                    "S {:04X} {} A={:02X} X={:02X} Y={:02X}",
+                    self.pc, self.clock, self.a, self.x, self.y
+                ));
+            }
+            self.snap = (self.a, self.x, self.y, self.sp, self.pc, self.psw);
+            self.done = 0;
+            self.spent = 0;
+            self.idle_done = false;
+        }
+        self.acc = 0;
+        self.dead = false;
+        let total = self.step_instruction();
+        if self.dead {
+            (self.a, self.x, self.y, self.sp, self.pc, self.psw) = self.snap;
+            self.mid = true;
+        } else {
+            self.mid = false;
+            assert!(
+                total >= self.spent,
+                "opcode {:02X}: {} cycles spent of {total}",
+                self.log[0],
+                self.spent
+            );
+            self.tick(total - self.spent);
+        }
+        self.timed = false;
+    }
+
+    /// Whether an instruction is stopped part-way.
+    pub fn mid_instruction(&self) -> bool {
+        self.mid
+    }
+
     fn read16_dp(&mut self, offset: u8) -> u16 {
-        let lo = self.read(self.dp(offset)) as u16;
-        let hi = self.read(self.dp(offset.wrapping_add(1))) as u16;
+        let lo = self.rd(self.dp(offset)) as u16;
+        let hi = self.rd(self.dp(offset.wrapping_add(1))) as u16;
         lo | (hi << 8)
     }
 
     fn read16(&mut self, addr: u16) -> u16 {
-        let lo = self.read(addr) as u16;
-        let hi = self.read(addr.wrapping_add(1)) as u16;
+        let lo = self.rd(addr) as u16;
+        let hi = self.rd(addr.wrapping_add(1)) as u16;
         lo | (hi << 8)
     }
 
     fn fetch8(&mut self) -> u8 {
-        let v = self.read(self.pc);
+        let v = self.bus_read(self.pc, b'p');
         self.pc = self.pc.wrapping_add(1);
         v
     }
@@ -239,13 +393,13 @@ impl Spc700 {
 
     fn push8(&mut self, v: u8) {
         let addr = 0x0100 | (self.sp as u16);
-        self.write(addr, v);
+        self.bus_write(addr, v, b's');
         self.sp = self.sp.wrapping_sub(1);
     }
 
     fn pop8(&mut self) -> u8 {
         self.sp = self.sp.wrapping_add(1);
-        self.read(0x0100 | (self.sp as u16))
+        self.bus_read(0x0100 | (self.sp as u16), b's')
     }
 
     fn push16(&mut self, v: u16) {
@@ -380,8 +534,8 @@ impl Spc700 {
                 let bit = 1u8 << (op >> 5);
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a) | bit;
-                self.write(a, v);
+                let v = self.rd(a) | bit;
+                self.wr(a, v);
                 4
             }
             // CLR1 dp.bit
@@ -389,8 +543,8 @@ impl Spc700 {
                 let bit = 1u8 << (op >> 5);
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a) & !bit;
-                self.write(a, v);
+                let v = self.rd(a) & !bit;
+                self.wr(a, v);
                 4
             }
             // BBS dp.bit, rel
@@ -398,7 +552,7 @@ impl Spc700 {
                 let bit = 1u8 << (op >> 5);
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 3 + self.branch((v & bit) != 0)
             }
             // BBC dp.bit, rel
@@ -406,7 +560,7 @@ impl Spc700 {
                 let bit = 1u8 << (op >> 5);
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 3 + self.branch((v & bit) == 0)
             }
 
@@ -414,26 +568,26 @@ impl Spc700 {
             0x04 => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a | v);
                 3
             }
             0x05 => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a | v);
                 4
             }
             0x06 => {
                 let a = self.dp(self.x);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a | v);
                 3
             }
             0x07 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.read16_dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a | v);
                 6
             }
@@ -444,37 +598,38 @@ impl Spc700 {
             }
             0x09 => {
                 let s = self.fetch8();
-                let d = self.fetch8();
                 let sa = self.dp(s);
+                let b = self.rd(sa);
+                let d = self.fetch8();
                 let da = self.dp(d);
-                let v = self.read(da) | self.read(sa);
+                let v = self.rd(da) | b;
                 let v = self.set_nz(v);
-                self.write(da, v);
+                self.wr(da, v);
                 6
             }
             0x14 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a | v);
                 4
             }
             0x15 => {
                 let a = self.fetch16().wrapping_add(self.x as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a | v);
                 5
             }
             0x16 => {
                 let a = self.fetch16().wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a | v);
                 5
             }
             0x17 => {
                 let d = self.fetch8();
                 let a = self.read16_dp(d).wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a | v);
                 6
             }
@@ -482,17 +637,17 @@ impl Spc700 {
                 let imm = self.fetch8();
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a) | imm;
+                let v = self.rd(a) | imm;
                 let v = self.set_nz(v);
-                self.write(a, v);
+                self.wr(a, v);
                 5
             }
             0x19 => {
                 let sa = self.dp(self.y);
                 let da = self.dp(self.x);
-                let v = self.read(da) | self.read(sa);
+                let v = self.rd(da) | self.rd(sa);
                 let v = self.set_nz(v);
-                self.write(da, v);
+                self.wr(da, v);
                 5
             }
 
@@ -500,26 +655,26 @@ impl Spc700 {
             0x24 => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a & v);
                 3
             }
             0x25 => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a & v);
                 4
             }
             0x26 => {
                 let a = self.dp(self.x);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a & v);
                 3
             }
             0x27 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.read16_dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a & v);
                 6
             }
@@ -530,37 +685,38 @@ impl Spc700 {
             }
             0x29 => {
                 let s = self.fetch8();
-                let d = self.fetch8();
                 let sa = self.dp(s);
+                let b = self.rd(sa);
+                let d = self.fetch8();
                 let da = self.dp(d);
-                let v = self.read(da) & self.read(sa);
+                let v = self.rd(da) & b;
                 let v = self.set_nz(v);
-                self.write(da, v);
+                self.wr(da, v);
                 6
             }
             0x34 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a & v);
                 4
             }
             0x35 => {
                 let a = self.fetch16().wrapping_add(self.x as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a & v);
                 5
             }
             0x36 => {
                 let a = self.fetch16().wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a & v);
                 5
             }
             0x37 => {
                 let d = self.fetch8();
                 let a = self.read16_dp(d).wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a & v);
                 6
             }
@@ -568,17 +724,17 @@ impl Spc700 {
                 let imm = self.fetch8();
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a) & imm;
+                let v = self.rd(a) & imm;
                 let v = self.set_nz(v);
-                self.write(a, v);
+                self.wr(a, v);
                 5
             }
             0x39 => {
                 let sa = self.dp(self.y);
                 let da = self.dp(self.x);
-                let v = self.read(da) & self.read(sa);
+                let v = self.rd(da) & self.rd(sa);
                 let v = self.set_nz(v);
-                self.write(da, v);
+                self.wr(da, v);
                 5
             }
 
@@ -586,26 +742,26 @@ impl Spc700 {
             0x44 => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a ^ v);
                 3
             }
             0x45 => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a ^ v);
                 4
             }
             0x46 => {
                 let a = self.dp(self.x);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a ^ v);
                 3
             }
             0x47 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.read16_dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a ^ v);
                 6
             }
@@ -616,37 +772,38 @@ impl Spc700 {
             }
             0x49 => {
                 let s = self.fetch8();
-                let d = self.fetch8();
                 let sa = self.dp(s);
+                let b = self.rd(sa);
+                let d = self.fetch8();
                 let da = self.dp(d);
-                let v = self.read(da) ^ self.read(sa);
+                let v = self.rd(da) ^ b;
                 let v = self.set_nz(v);
-                self.write(da, v);
+                self.wr(da, v);
                 6
             }
             0x54 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a ^ v);
                 4
             }
             0x55 => {
                 let a = self.fetch16().wrapping_add(self.x as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a ^ v);
                 5
             }
             0x56 => {
                 let a = self.fetch16().wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a ^ v);
                 5
             }
             0x57 => {
                 let d = self.fetch8();
                 let a = self.read16_dp(d).wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(self.a ^ v);
                 6
             }
@@ -654,17 +811,17 @@ impl Spc700 {
                 let imm = self.fetch8();
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a) ^ imm;
+                let v = self.rd(a) ^ imm;
                 let v = self.set_nz(v);
-                self.write(a, v);
+                self.wr(a, v);
                 5
             }
             0x59 => {
                 let sa = self.dp(self.y);
                 let da = self.dp(self.x);
-                let v = self.read(da) ^ self.read(sa);
+                let v = self.rd(da) ^ self.rd(sa);
                 let v = self.set_nz(v);
-                self.write(da, v);
+                self.wr(da, v);
                 5
             }
 
@@ -672,26 +829,26 @@ impl Spc700 {
             0x64 => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.cmp(self.a, v);
                 3
             }
             0x65 => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.cmp(self.a, v);
                 4
             }
             0x66 => {
                 let a = self.dp(self.x);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.cmp(self.a, v);
                 3
             }
             0x67 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.read16_dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.cmp(self.a, v);
                 6
             }
@@ -702,37 +859,37 @@ impl Spc700 {
             }
             0x69 => {
                 let s = self.fetch8();
-                let d = self.fetch8();
                 let sa = self.dp(s);
+                let b = self.rd(sa);
+                let d = self.fetch8();
                 let da = self.dp(d);
-                let b = self.read(sa);
-                let a = self.read(da);
+                let a = self.rd(da);
                 self.cmp(a, b);
                 6
             }
             0x74 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.cmp(self.a, v);
                 4
             }
             0x75 => {
                 let a = self.fetch16().wrapping_add(self.x as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.cmp(self.a, v);
                 5
             }
             0x76 => {
                 let a = self.fetch16().wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.cmp(self.a, v);
                 5
             }
             0x77 => {
                 let d = self.fetch8();
                 let a = self.read16_dp(d).wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.cmp(self.a, v);
                 6
             }
@@ -740,15 +897,15 @@ impl Spc700 {
                 let imm = self.fetch8();
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.cmp(v, imm);
                 5
             }
             0x79 => {
                 let sa = self.dp(self.y);
                 let da = self.dp(self.x);
-                let b = self.read(sa);
-                let a = self.read(da);
+                let b = self.rd(sa);
+                let a = self.rd(da);
                 self.cmp(a, b);
                 5
             }
@@ -757,26 +914,26 @@ impl Spc700 {
             0x84 => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.adc(self.a, v);
                 3
             }
             0x85 => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.adc(self.a, v);
                 4
             }
             0x86 => {
                 let a = self.dp(self.x);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.adc(self.a, v);
                 3
             }
             0x87 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.read16_dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.adc(self.a, v);
                 6
             }
@@ -787,38 +944,38 @@ impl Spc700 {
             }
             0x89 => {
                 let s = self.fetch8();
-                let d = self.fetch8();
                 let sa = self.dp(s);
+                let b = self.rd(sa);
+                let d = self.fetch8();
                 let da = self.dp(d);
-                let b = self.read(sa);
-                let a = self.read(da);
+                let a = self.rd(da);
                 let r = self.adc(a, b);
-                self.write(da, r);
+                self.wr(da, r);
                 6
             }
             0x94 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.adc(self.a, v);
                 4
             }
             0x95 => {
                 let a = self.fetch16().wrapping_add(self.x as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.adc(self.a, v);
                 5
             }
             0x96 => {
                 let a = self.fetch16().wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.adc(self.a, v);
                 5
             }
             0x97 => {
                 let d = self.fetch8();
                 let a = self.read16_dp(d).wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.adc(self.a, v);
                 6
             }
@@ -826,18 +983,18 @@ impl Spc700 {
                 let imm = self.fetch8();
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.adc(v, imm);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0x99 => {
                 let sa = self.dp(self.y);
                 let da = self.dp(self.x);
-                let b = self.read(sa);
-                let a = self.read(da);
+                let b = self.rd(sa);
+                let a = self.rd(da);
                 let r = self.adc(a, b);
-                self.write(da, r);
+                self.wr(da, r);
                 5
             }
 
@@ -845,26 +1002,26 @@ impl Spc700 {
             0xA4 => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.sbc(self.a, v);
                 3
             }
             0xA5 => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.sbc(self.a, v);
                 4
             }
             0xA6 => {
                 let a = self.dp(self.x);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.sbc(self.a, v);
                 3
             }
             0xA7 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.read16_dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.sbc(self.a, v);
                 6
             }
@@ -875,38 +1032,38 @@ impl Spc700 {
             }
             0xA9 => {
                 let s = self.fetch8();
-                let d = self.fetch8();
                 let sa = self.dp(s);
+                let b = self.rd(sa);
+                let d = self.fetch8();
                 let da = self.dp(d);
-                let b = self.read(sa);
-                let a = self.read(da);
+                let a = self.rd(da);
                 let r = self.sbc(a, b);
-                self.write(da, r);
+                self.wr(da, r);
                 6
             }
             0xB4 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.sbc(self.a, v);
                 4
             }
             0xB5 => {
                 let a = self.fetch16().wrapping_add(self.x as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.sbc(self.a, v);
                 5
             }
             0xB6 => {
                 let a = self.fetch16().wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.sbc(self.a, v);
                 5
             }
             0xB7 => {
                 let d = self.fetch8();
                 let a = self.read16_dp(d).wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.sbc(self.a, v);
                 6
             }
@@ -914,18 +1071,18 @@ impl Spc700 {
                 let imm = self.fetch8();
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.sbc(v, imm);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0xB9 => {
                 let sa = self.dp(self.y);
                 let da = self.dp(self.x);
-                let b = self.read(sa);
-                let a = self.read(da);
+                let b = self.rd(sa);
+                let a = self.rd(da);
                 let r = self.sbc(a, b);
-                self.write(da, r);
+                self.wr(da, r);
                 5
             }
 
@@ -933,7 +1090,7 @@ impl Spc700 {
             0x0A => {
                 let w = self.fetch16();
                 let a = w & 0x1FFF;
-                let bit = (self.read(a) >> (w >> 13)) & 1;
+                let bit = (self.rd(a) >> (w >> 13)) & 1;
                 if bit != 0 {
                     self.psw |= FLAG_C;
                 }
@@ -942,7 +1099,7 @@ impl Spc700 {
             0x2A => {
                 let w = self.fetch16();
                 let a = w & 0x1FFF;
-                let bit = (self.read(a) >> (w >> 13)) & 1;
+                let bit = (self.rd(a) >> (w >> 13)) & 1;
                 if bit == 0 {
                     self.psw |= FLAG_C;
                 }
@@ -951,7 +1108,7 @@ impl Spc700 {
             0x4A => {
                 let w = self.fetch16();
                 let a = w & 0x1FFF;
-                let bit = (self.read(a) >> (w >> 13)) & 1;
+                let bit = (self.rd(a) >> (w >> 13)) & 1;
                 if bit == 0 {
                     self.psw &= !FLAG_C;
                 }
@@ -960,7 +1117,7 @@ impl Spc700 {
             0x6A => {
                 let w = self.fetch16();
                 let a = w & 0x1FFF;
-                let bit = (self.read(a) >> (w >> 13)) & 1;
+                let bit = (self.rd(a) >> (w >> 13)) & 1;
                 if bit != 0 {
                     self.psw &= !FLAG_C;
                 }
@@ -969,7 +1126,7 @@ impl Spc700 {
             0x8A => {
                 let w = self.fetch16();
                 let a = w & 0x1FFF;
-                let bit = (self.read(a) >> (w >> 13)) & 1;
+                let bit = (self.rd(a) >> (w >> 13)) & 1;
                 if bit != 0 {
                     self.psw ^= FLAG_C;
                 }
@@ -978,7 +1135,7 @@ impl Spc700 {
             0xAA => {
                 let w = self.fetch16();
                 let a = w & 0x1FFF;
-                let bit = (self.read(a) >> (w >> 13)) & 1;
+                let bit = (self.rd(a) >> (w >> 13)) & 1;
                 self.set_flag(FLAG_C, bit != 0);
                 4
             }
@@ -986,21 +1143,21 @@ impl Spc700 {
                 let w = self.fetch16();
                 let a = w & 0x1FFF;
                 let mask = 1u8 << (w >> 13);
-                let mut v = self.read(a);
+                let mut v = self.rd(a);
                 if self.flag(FLAG_C) {
                     v |= mask;
                 } else {
                     v &= !mask;
                 }
-                self.write(a, v);
+                self.wr(a, v);
                 6
             }
             0xEA => {
                 let w = self.fetch16();
                 let a = w & 0x1FFF;
                 let mask = 1u8 << (w >> 13);
-                let v = self.read(a) ^ mask;
-                self.write(a, v);
+                let v = self.rd(a) ^ mask;
+                self.wr(a, v);
                 5
             }
 
@@ -1008,24 +1165,24 @@ impl Spc700 {
             0x0B => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.asl(v);
-                self.write(a, r);
+                self.wr(a, r);
                 4
             }
             0x0C => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.asl(v);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0x1B => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.asl(v);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0x1C => {
@@ -1035,24 +1192,24 @@ impl Spc700 {
             0x2B => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.rol(v);
-                self.write(a, r);
+                self.wr(a, r);
                 4
             }
             0x2C => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.rol(v);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0x3B => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.rol(v);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0x3C => {
@@ -1062,24 +1219,24 @@ impl Spc700 {
             0x4B => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.lsr(v);
-                self.write(a, r);
+                self.wr(a, r);
                 4
             }
             0x4C => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.lsr(v);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0x5B => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.lsr(v);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0x5C => {
@@ -1089,24 +1246,24 @@ impl Spc700 {
             0x6B => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.ror(v);
-                self.write(a, r);
+                self.wr(a, r);
                 4
             }
             0x6C => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.ror(v);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0x7B => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 let r = self.ror(v);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0x7C => {
@@ -1118,24 +1275,24 @@ impl Spc700 {
             0x8B => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a).wrapping_sub(1);
+                let v = self.rd(a).wrapping_sub(1);
                 let r = self.set_nz(v);
-                self.write(a, r);
+                self.wr(a, r);
                 4
             }
             0x8C => {
                 let a = self.fetch16();
-                let v = self.read(a).wrapping_sub(1);
+                let v = self.rd(a).wrapping_sub(1);
                 let r = self.set_nz(v);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0x9B => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a).wrapping_sub(1);
+                let v = self.rd(a).wrapping_sub(1);
                 let r = self.set_nz(v);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0x9C => {
@@ -1145,24 +1302,24 @@ impl Spc700 {
             0xAB => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a).wrapping_add(1);
+                let v = self.rd(a).wrapping_add(1);
                 let r = self.set_nz(v);
-                self.write(a, r);
+                self.wr(a, r);
                 4
             }
             0xAC => {
                 let a = self.fetch16();
-                let v = self.read(a).wrapping_add(1);
+                let v = self.rd(a).wrapping_add(1);
                 let r = self.set_nz(v);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0xBB => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a).wrapping_add(1);
+                let v = self.rd(a).wrapping_add(1);
                 let r = self.set_nz(v);
-                self.write(a, r);
+                self.wr(a, r);
                 5
             }
             0xBC => {
@@ -1223,16 +1380,18 @@ impl Spc700 {
             // TSET1 / TCLR1
             0x0E => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.set_nz(self.a.wrapping_sub(v));
-                self.write(a, v | self.a);
+                self.rd(a);
+                self.wr(a, v | self.a);
                 6
             }
             0x4E => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.set_nz(self.a.wrapping_sub(v));
-                self.write(a, v & !self.a);
+                self.rd(a);
+                self.wr(a, v & !self.a);
                 6
             }
 
@@ -1251,20 +1410,20 @@ impl Spc700 {
             0x2E => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 3 + self.branch(self.a != v)
             }
             0xDE => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 4 + self.branch(self.a != v)
             }
             0x6E => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a).wrapping_sub(1);
-                self.write(a, v);
+                let v = self.rd(a).wrapping_sub(1);
+                self.wr(a, v);
                 3 + self.branch(v != 0)
             }
             0xFE => {
@@ -1274,11 +1433,12 @@ impl Spc700 {
 
             // Jumps / Calls / Returns / BRK
             0x0F => {
+                let target = self.read16(0xFFDE);
                 self.push16(self.pc);
                 self.push8(self.psw);
                 self.psw |= FLAG_B;
                 self.psw &= !FLAG_I;
-                self.pc = self.read16(0xFFDE);
+                self.pc = target;
                 8
             }
             0x1F => {
@@ -1349,21 +1509,23 @@ impl Spc700 {
             // 16-bit YA ops: DECW, INCW, CMPW, ADDW, SUBW, MOVW
             0x1A => {
                 let d = self.fetch8();
-                let v = self.read16_dp(d).wrapping_sub(1);
                 let a0 = self.dp(d);
                 let a1 = self.dp(d.wrapping_add(1));
-                self.write(a0, v as u8);
-                self.write(a1, (v >> 8) as u8);
+                let lo = (self.rd(a0) as u16).wrapping_sub(1);
+                self.wr(a0, lo as u8);
+                let v = lo.wrapping_add((self.rd(a1) as u16) << 8);
+                self.wr(a1, (v >> 8) as u8);
                 self.set_nz16(v);
                 6
             }
             0x3A => {
                 let d = self.fetch8();
-                let v = self.read16_dp(d).wrapping_add(1);
                 let a0 = self.dp(d);
                 let a1 = self.dp(d.wrapping_add(1));
-                self.write(a0, v as u8);
-                self.write(a1, (v >> 8) as u8);
+                let lo = (self.rd(a0) as u16).wrapping_add(1);
+                self.wr(a0, lo as u8);
+                let v = lo.wrapping_add((self.rd(a1) as u16) << 8);
+                self.wr(a1, (v >> 8) as u8);
                 self.set_nz16(v);
                 6
             }
@@ -1416,8 +1578,9 @@ impl Spc700 {
                 let d = self.fetch8();
                 let a0 = self.dp(d);
                 let a1 = self.dp(d.wrapping_add(1));
-                self.write(a0, self.a);
-                self.write(a1, self.y);
+                self.rd(a0);
+                self.wr(a0, self.a);
+                self.wr(a1, self.y);
                 5
             }
 
@@ -1475,14 +1638,14 @@ impl Spc700 {
             // CMP X / Y
             0x1E => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.cmp(self.x, v);
                 4
             }
             0x3E => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.cmp(self.x, v);
                 3
             }
@@ -1493,14 +1656,14 @@ impl Spc700 {
             }
             0x5E => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.cmp(self.y, v);
                 4
             }
             0x7E => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.cmp(self.y, v);
                 3
             }
@@ -1540,26 +1703,26 @@ impl Spc700 {
             0xE4 => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(v);
                 3
             }
             0xE5 => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(v);
                 4
             }
             0xE6 => {
                 let a = self.dp(self.x);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(v);
                 3
             }
             0xE7 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.read16_dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(v);
                 6
             }
@@ -1570,54 +1733,54 @@ impl Spc700 {
             }
             0xE9 => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.x = self.set_nz(v);
                 4
             }
             0xF4 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(v);
                 4
             }
             0xF5 => {
                 let a = self.fetch16().wrapping_add(self.x as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(v);
                 5
             }
             0xF6 => {
                 let a = self.fetch16().wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(v);
                 5
             }
             0xF7 => {
                 let d = self.fetch8();
                 let a = self.read16_dp(d).wrapping_add(self.y as u16);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(v);
                 6
             }
             0xF8 => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.x = self.set_nz(v);
                 3
             }
             0xF9 => {
                 let d = self.fetch8().wrapping_add(self.y);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.x = self.set_nz(v);
                 4
             }
             0xBF => {
                 let a = self.dp(self.x);
                 self.x = self.x.wrapping_add(1);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.a = self.set_nz(v);
                 4
             }
@@ -1634,20 +1797,20 @@ impl Spc700 {
             0xEB => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.y = self.set_nz(v);
                 3
             }
             0xEC => {
                 let a = self.fetch16();
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.y = self.set_nz(v);
                 4
             }
             0xFB => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                let v = self.read(a);
+                let v = self.rd(a);
                 self.y = self.set_nz(v);
                 4
             }
@@ -1657,106 +1820,126 @@ impl Spc700 {
                 let imm = self.fetch8();
                 let d = self.fetch8();
                 let a = self.dp(d);
-                self.write(a, imm);
+                self.rd(a);
+                self.wr(a, imm);
                 5
             }
             0xAF => {
                 let a = self.dp(self.x);
                 self.x = self.x.wrapping_add(1);
-                self.write(a, self.a);
+                self.wr(a, self.a);
                 4
             }
             0xC4 => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                self.write(a, self.a);
+                self.rd(a);
+                self.wr(a, self.a);
                 4
             }
             0xC5 => {
                 let a = self.fetch16();
-                self.write(a, self.a);
+                self.rd(a);
+                self.wr(a, self.a);
                 5
             }
             0xC6 => {
                 let a = self.dp(self.x);
-                self.write(a, self.a);
+                self.rd(a);
+                self.wr(a, self.a);
                 4
             }
             0xC7 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.read16_dp(d);
-                self.write(a, self.a);
+                self.rd(a);
+                self.wr(a, self.a);
                 7
             }
             0xC9 => {
                 let a = self.fetch16();
-                self.write(a, self.x);
+                self.rd(a);
+                self.wr(a, self.x);
                 5
             }
             0xCB => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                self.write(a, self.y);
+                self.rd(a);
+                self.wr(a, self.y);
                 4
             }
             0xCC => {
                 let a = self.fetch16();
-                self.write(a, self.y);
+                self.rd(a);
+                self.wr(a, self.y);
                 5
             }
             0xD4 => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                self.write(a, self.a);
+                self.rd(a);
+                self.wr(a, self.a);
                 5
             }
             0xD5 => {
                 let a = self.fetch16().wrapping_add(self.x as u16);
-                self.write(a, self.a);
+                self.rd(a);
+                self.wr(a, self.a);
                 6
             }
             0xD6 => {
                 let a = self.fetch16().wrapping_add(self.y as u16);
-                self.write(a, self.a);
+                self.rd(a);
+                self.wr(a, self.a);
                 6
             }
             0xD7 => {
                 let d = self.fetch8();
                 let a = self.read16_dp(d).wrapping_add(self.y as u16);
-                self.write(a, self.a);
+                self.rd(a);
+                self.wr(a, self.a);
                 7
             }
             0xD8 => {
                 let d = self.fetch8();
                 let a = self.dp(d);
-                self.write(a, self.x);
+                self.rd(a);
+                self.wr(a, self.x);
                 4
             }
             0xD9 => {
                 let d = self.fetch8().wrapping_add(self.y);
                 let a = self.dp(d);
-                self.write(a, self.x);
+                self.rd(a);
+                self.wr(a, self.x);
                 5
             }
             0xDB => {
                 let d = self.fetch8().wrapping_add(self.x);
                 let a = self.dp(d);
-                self.write(a, self.y);
+                self.rd(a);
+                self.wr(a, self.y);
                 5
             }
             0xFA => {
                 let s = self.fetch8();
-                let d = self.fetch8();
                 let sa = self.dp(s);
+                let v = self.rd(sa);
+                let d = self.fetch8();
                 let da = self.dp(d);
-                let v = self.read(sa);
-                self.write(da, v);
+                self.wr(da, v);
                 5
             }
 
             // SLEEP / STOP
             0xEF | 0xFF => {
-                self.halted = true;
+                if self.timed {
+                    // the reference spins on the instruction instead of stopping the clock
+                    self.pc = self.pc.wrapping_sub(1);
+                } else {
+                    self.halted = true;
+                }
                 3
             }
         }

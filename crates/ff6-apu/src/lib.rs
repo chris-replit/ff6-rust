@@ -1,7 +1,9 @@
 pub mod akao;
 pub mod mixer;
 pub mod sdsp;
+pub mod smp_timing;
 pub mod spc700;
+pub mod trace;
 
 pub use akao::{AudioCommandLog, Ff6Apu};
 pub use mixer::{ModAudioOverride, SpscRingBuffer};
