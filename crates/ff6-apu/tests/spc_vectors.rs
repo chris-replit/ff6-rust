@@ -6,7 +6,9 @@ use ff6_apu::spc700::Spc700;
 fn load(path: &std::path::Path) -> Vec<serde_json::Value> {
     let mut text = std::fs::read_to_string(path).unwrap();
     if serde_json::from_str::<serde_json::Value>(&text).is_err() {
-        let cut = text.rfind("},{\"name\"").expect("at least one complete test");
+        let cut = text
+            .rfind("},{\"name\"")
+            .expect("at least one complete test");
         text.truncate(cut + 1);
         text.push(']');
     }
@@ -74,7 +76,10 @@ fn single_step_vectors() {
                 why = format!("regs (pc,a,x,y,sp,psw) got {got:X?} want {want:X?}");
             }
             for e in f["ram"].as_array().unwrap() {
-                let (a, v) = (e[0].as_u64().unwrap() as usize, e[1].as_u64().unwrap() as u8);
+                let (a, v) = (
+                    e[0].as_u64().unwrap() as usize,
+                    e[1].as_u64().unwrap() as u8,
+                );
                 if cpu.ram[a] != v {
                     why = format!("ram {a:04X} got {:02X} want {v:02X}", cpu.ram[a]);
                 }

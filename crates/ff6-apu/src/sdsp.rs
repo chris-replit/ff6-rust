@@ -75,17 +75,13 @@ pub const GAUSS_TABLE: [i32; 512] = [
 
 /// Hardware envelope rate periods (32 rates; rate 0 = never).
 const COUNTER_RATES: [u32; 32] = [
-    0, 2048, 1536, 1280, 1024, 768, 640, 512,
-    384, 320, 256, 192, 160, 128, 96, 80,
-    64, 48, 40, 32, 24, 20, 16, 12,
-    10, 8, 6, 5, 4, 3, 2, 1,
+    0, 2048, 1536, 1280, 1024, 768, 640, 512, 384, 320, 256, 192, 160, 128, 96, 80, 64, 48, 40, 32,
+    24, 20, 16, 12, 10, 8, 6, 5, 4, 3, 2, 1,
 ];
 
 const COUNTER_OFFSETS: [u32; 32] = [
-    1, 0, 1040, 536, 0, 1040, 536, 0,
-    1040, 536, 0, 1040, 536, 0, 1040, 536,
-    0, 1040, 536, 0, 1040, 536, 0, 1040,
-    536, 0, 1040, 536, 0, 1040, 536, 0,
+    1, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536, 0, 1040,
+    536, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536, 0,
 ];
 
 #[inline]
@@ -322,7 +318,8 @@ impl SDsp {
             if (kon & bit) != 0 && (flg & 0x80) == 0 {
                 let srcn = self.regs[base | 0x04] as u16;
                 let dir_addr = dir_base.wrapping_add(srcn.wrapping_mul(4)) as usize;
-                let start_addr = u16::from_le_bytes([ram[dir_addr & 0xFFFF], ram[(dir_addr + 1) & 0xFFFF]]);
+                let start_addr =
+                    u16::from_le_bytes([ram[dir_addr & 0xFFFF], ram[(dir_addr + 1) & 0xFFFF]]);
                 let v = &mut self.voices[vi];
                 v.brr_addr = start_addr;
                 v.brr_offset = 1;
@@ -344,8 +341,8 @@ impl SDsp {
             }
 
             // Pitch calculation + optional pitch modulation (PMON)
-            let mut pitch = (self.regs[base | 0x02] as i32)
-                | (((self.regs[base | 0x03] & 0x3F) as i32) << 8);
+            let mut pitch =
+                (self.regs[base | 0x02] as i32) | (((self.regs[base | 0x03] & 0x3F) as i32) << 8);
             if vi > 0 && (pmon & bit) != 0 {
                 let factor = (prev_outx >> 5) + 0x400;
                 pitch = (pitch * factor) >> 10;
@@ -420,7 +417,10 @@ impl SDsp {
         let esa = (self.regs[0x6D] as usize) << 8;
         let echo_addr = (esa + self.echo_offset) & 0xFFFF;
         let in_l = i16::from_le_bytes([ram[echo_addr], ram[(echo_addr + 1) & 0xFFFF]]) as i32 >> 1;
-        let in_r = i16::from_le_bytes([ram[(echo_addr + 2) & 0xFFFF], ram[(echo_addr + 3) & 0xFFFF]]) as i32 >> 1;
+        let in_r =
+            i16::from_le_bytes([ram[(echo_addr + 2) & 0xFFFF], ram[(echo_addr + 3) & 0xFFFF]])
+                as i32
+                >> 1;
 
         self.echo_hist_l[self.echo_hist_pos] = in_l;
         self.echo_hist_r[self.echo_hist_pos] = in_r;
@@ -525,8 +525,10 @@ impl SDsp {
                 self.endx |= bit;
                 if loop_flag {
                     let srcn = self.regs[(vi << 4) | 0x04] as u16;
-                    let dir_addr = dir_base.wrapping_add(srcn.wrapping_mul(4)).wrapping_add(2) as usize;
-                    v.brr_addr = u16::from_le_bytes([ram[dir_addr & 0xFFFF], ram[(dir_addr + 1) & 0xFFFF]]);
+                    let dir_addr =
+                        dir_base.wrapping_add(srcn.wrapping_mul(4)).wrapping_add(2) as usize;
+                    v.brr_addr =
+                        u16::from_le_bytes([ram[dir_addr & 0xFFFF], ram[(dir_addr + 1) & 0xFFFF]]);
                 } else {
                     // Begin 3-group (12-sample) ring buffer drain instead of immediate silence
                     v.drain_groups = 3;

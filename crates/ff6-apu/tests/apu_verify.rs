@@ -142,7 +142,10 @@ fn fix7_adsr_decay_to_sustain_threshold() {
             break;
         }
     }
-    assert!(transitioned, "ADSR must transition from Decay to Sustain at (env >> 8) == (adsr2 >> 5)");
+    assert!(
+        transitioned,
+        "ADSR must transition from Decay to Sustain at (env >> 8) == (adsr2 >> 5)"
+    );
 }
 
 #[test]
@@ -152,19 +155,32 @@ fn real_rom_akao_driver_renders_audible_pcm() {
     // Play Song 23 (Omen — Narshe Cliffs / Magitek March)
     apu.play_song(&rom, 23, 0xFF).unwrap();
     assert_eq!(apu.current_song, Some(23));
-    assert!(apu.log.contains(&AudioCommandLog::PlaySong { song_id: 23, volume: 0xFF }));
+    assert!(apu.log.contains(&AudioCommandLog::PlaySong {
+        song_id: 23,
+        volume: 0xFF
+    }));
 
     // Render 0.5 seconds (16,000 stereo samples at 32 kHz) and verify non-silent audio
     let mut pcm = vec![0i16; 16_000 * 2];
     apu.render_i16(&mut pcm);
     let peak = pcm.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
-    assert!(peak > 100, "real SPC700+S-DSP AKAO driver should render audible PCM for Omen, got peak={peak}");
+    assert!(
+        peak > 100,
+        "real SPC700+S-DSP AKAO driver should render audible PCM for Omen, got peak={peak}"
+    );
 
     // Trigger menu SFX and battle SFX
     apu.play_menu_sfx(0x20);
     apu.play_sfx(0x9C, 0x80, 0xFF);
-    assert!(apu.log.contains(&AudioCommandLog::PlayMenuSfx { cmd: 0x20 }));
-    assert!(apu.log.contains(&AudioCommandLog::PlaySfx { sfx_id: 0x9C, pan: 0x80, volume: 0xFF }));
+    assert!(
+        apu.log
+            .contains(&AudioCommandLog::PlayMenuSfx { cmd: 0x20 })
+    );
+    assert!(apu.log.contains(&AudioCommandLog::PlaySfx {
+        sfx_id: 0x9C,
+        pan: 0x80,
+        volume: 0xFF
+    }));
 }
 
 #[test]
@@ -268,7 +284,8 @@ fn multi_song_real_rom_akao_playback_and_sfx_trigger() {
     }
     // Distinct songs must not produce identical RMS signatures
     assert!(
-        (rms_by_song[0] - rms_by_song[1]).abs() > 1.0 || (rms_by_song[1] - rms_by_song[2]).abs() > 1.0,
+        (rms_by_song[0] - rms_by_song[1]).abs() > 1.0
+            || (rms_by_song[1] - rms_by_song[2]).abs() > 1.0,
         "Different ROM songs must render distinct audio waveforms: {rms_by_song:?}"
     );
 }

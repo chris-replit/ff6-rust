@@ -165,7 +165,11 @@ impl Ff6Apu {
     pub fn play_sfx(&mut self, sfx_id: u8, pan: u8, volume: u8) {
         self.ensure_sfx_region();
         self.send_cmd(0x18, sfx_id, pan, volume, true);
-        self.log.push(AudioCommandLog::PlaySfx { sfx_id, pan, volume });
+        self.log.push(AudioCommandLog::PlaySfx {
+            sfx_id,
+            pan,
+            volume,
+        });
     }
 
     /// Bank `$C3` menu SFX: direct Port 0 command `$20..=$24` (cursor `$20`, confirm `$21`, buzz `$22`, chime `$23`, cancel `$24`).

@@ -604,6 +604,30 @@ impl Cpu {
         }
     }
 
+    /// Take a non-maskable interrupt now.
+    pub fn nmi<B: Bus>(&mut self, bus: &mut B) {
+        self.waiting = false;
+        self.interrupt(bus, 0xFFEA, 0xFFFA, false);
+    }
+
+    /// The IRQ line is asserted: wake from WAI, and take the interrupt unless masked.
+    pub fn irq<B: Bus>(&mut self, bus: &mut B) {
+        self.waiting = false;
+        if !self.flag(I) {
+            self.interrupt(bus, 0xFFEE, 0xFFFE, false);
+        }
+    }
+
+    /// Fetch and run one instruction without looking at the interrupt lines.
+    pub fn exec_next<B: Bus>(&mut self, bus: &mut B) {
+        if self.stopped || self.waiting {
+            bus.idle();
+            return;
+        }
+        let op = self.fetch(bus);
+        self.exec(bus, op);
+    }
+
     /// Run one instruction, or take a pending interrupt.
     pub fn step<B: Bus>(&mut self, bus: &mut B) {
         if self.stopped {
