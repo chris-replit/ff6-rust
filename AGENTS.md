@@ -15,8 +15,9 @@ The goal is a 1:1 recreation of Final Fantasy VI from the user's ROM and `refere
 4. Fix state before pixels: if the state record differs (camera, party, command list), fix that
    first; pixel counts mean little until it agrees.
 5. When something that is not covered by a scene is changed, add a scene for it first, with the
-   wait conditions implemented on both sides (`tools/ref/ff6_probe.py` and
-   `crates/ff6-host/src/refscript.rs`).
+   wait conditions implemented in `tools/ref/ff6_probe.py` (the harness reads the ROM-execution
+   machine through it too; `crates/ff6-host/src/refscript.rs` is the earlier engine's side,
+   measured with `run.sh --legacy`).
 6. Update `docs/ACCURACY.md` (`compare.py --ledger docs/ACCURACY.md`) in the same commit as a fix.
 
 ## Implementation

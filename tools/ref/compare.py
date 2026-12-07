@@ -2,7 +2,7 @@
 """Compares this engine's captures against the real game's, exactly.
 
   python3 tools/ref/capture_ref.py                                   # real game  -> goldens/raw/ref/
-  cargo run --release -p ff6-host -- --ref-script tools/ref/scenes.json   # this engine -> target/ref-ours/
+  python3 tools/ref/capture_ref.py --core target/release/libff6_snes.so --out target/ref-ours   # ours -> target/ref-ours/
   python3 tools/ref/compare.py                                       # report     -> target/ref-compare/
 
 There is no tolerance: a pixel either has the same 15-bit colour or it is counted. Each scene

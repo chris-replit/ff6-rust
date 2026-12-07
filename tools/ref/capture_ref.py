@@ -3,6 +3,10 @@
 
 Output (git-ignored, regenerate from your own ROM): goldens/raw/ref/<name>.png + .json
 (+ .wram.bin / .vram.bin for deeper digging).
+
+With `--core target/release/libff6_snes.so --out target/ref-ours` the same script, probe and
+dump code run against this project's ROM-execution machine instead; that is the "ours" side of
+`compare.py`.
 """
 import argparse
 import json
@@ -88,11 +92,21 @@ def main():
             f.write(core.vram())
         print(f"captured {name:32s} frame={core.frame:6d} module={probe['module']} map={probe['map']}")
 
+    captured = []
+
+    def on_capture_logged(step, probe):
+        on_capture(step, probe)
+        captured.append(step["capture"])
+
     try:
-        script.run_script(script.load(args.script), driver, on_capture, start_at=args.start_at)
+        script.run_script(script.load(args.script), driver, on_capture_logged, start_at=args.start_at)
     except script.ScriptTimeout as e:
         print(f"SCRIPT TIMEOUT: {e}", file=sys.stderr)
         sys.exit(1)
+    # compare.py reads this from the "ours" directory; a script that cannot be followed exits
+    # above instead of being recorded as followed
+    with open(os.path.join(args.out, "_run.json"), "w") as f:
+        json.dump({"captured": captured, "diverged": []}, f)
 
 
 if __name__ == "__main__":

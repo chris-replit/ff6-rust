@@ -11,15 +11,19 @@ state X" steps). It is played from a cold boot twice:
 | Step | Command | Output |
 |---|---|---|
 | Real game (snes9x libretro core) | `python3 tools/ref/capture_ref.py` | `goldens/raw/ref/` (git-ignored) |
-| This engine | `cargo run --release -p ff6-host -- --ref-script tools/ref/scenes.json` | `target/ref-ours/` |
+| This project (the ROM-execution machine, `ff6-snes`) | `python3 tools/ref/capture_ref.py --core target/release/libff6_snes.so --out target/ref-ours` | `target/ref-ours/` |
 | Compare | `python3 tools/ref/compare.py --ledger docs/ACCURACY.md` | `target/ref-compare/` + the table below |
 
 `tools/ref/run.sh` runs all three. Both runs are deterministic (identical output hashes run to run).
+`tools/ref/run.sh --legacy` measures the earlier engine (`ff6-host --legacy-engine`) instead; see
+the last section.
 
 At every `capture` step both sides dump the frame and a state record (party, commands, items,
 gil, camera, player position, battle command lists, sprites, palette). The reference side reads
 these from the game's RAM at the addresses documented in `reference/ff6disasm/notes/*-ram.txt`
-(`tools/ref/ff6_probe.py`); the engine side reports the same fields (`crates/ff6-host/src/refscript.rs`).
+(`tools/ref/ff6_probe.py`). The machine is driven and read through the same libretro interface by
+the same script, so both sides go through identical probe code; the earlier engine reports the
+same fields itself (`crates/ff6-host/src/refscript.rs`).
 
 Results per scene:
 
@@ -43,183 +47,102 @@ standard; the flag only explains what kind of work a difference needs.
 ## Current baseline
 
 <!-- BEGIN GENERATED BASELINE -->
-34 scenes: 29 DIFF, 5 NOT REACHED.
+34 scenes: 34 MATCH.
 
 | Scene | Result | Pixels differ | Offset (dx,dy → still differ) | State fields differ | Sprites real/ours (same place) | Palette entries differ |
 |---|---|---|---|---|---|---|
-| title | DIFF | 2532 (4.4%) | – | 0 | 0/0 (0) | 180 |
-| prologue_caption_1 | DIFF | 1746 (3.0%) | – | 14 | 1/0 (0) | 0 |
-| prologue_caption_2 | DIFF | 1659 (2.9%) | – | 14 | 6/18 (2) | 1 |
-| prologue_caption_3 | DIFF | 0 (0.0%) | – | 14 | 0/0 (0) | 0 |
-| prologue_caption_4 | DIFF | 0 (0.0%) | – | 14 | 0/0 (0) | 0 |
-| cliff_dlg_0001_p1 | DIFF | 725 (1.3%) | – | 35 | 15/24 (3) | 0 |
-| cliff_dlg_0001_p2 | DIFF | 725 (1.3%) | – | 35 | 15/24 (3) | 0 |
-| cliff_dlg_0002_open | DIFF | 819 (1.4%) | – | 35 | 15/24 (3) | 0 |
-| cliff_dlg_0002_reveal | DIFF | 729 (1.3%) | – | 35 | 15/24 (3) | 0 |
-| cliff_dlg_0002 | DIFF | 729 (1.3%) | – | 35 | 15/24 (3) | 0 |
-| cliff_dlg_0003_p1 | DIFF | 741 (1.3%) | – | 35 | 15/24 (3) | 0 |
-| cliff_dlg_0003_p2 | DIFF | 741 (1.3%) | – | 35 | 15/24 (3) | 0 |
-| cliff_dlg_0004 | DIFF | 741 (1.3%) | – | 35 | 15/24 (3) | 0 |
-| cliff_dlg_0005 | DIFF | 629 (1.1%) | – | 35 | 15/24 (3) | 0 |
-| cliff_dlg_0005_close | DIFF | 845 (1.5%) | – | 35 | 15/24 (3) | 0 |
-| mode7_march_0600 | DIFF | 54083 (94.3%) | – | 35 | 127/3 (0) | 180 |
-| mode7_march_2400 | DIFF | 54799 (95.6%) | – | 35 | 122/3 (0) | 180 |
-| narshe_dlg_000B | DIFF | 1466 (2.6%) | – | 14 | 15/24 (3) | 1 |
-| narshe_control | DIFF | 1269 (2.2%) | – | 14 | 5/8 (1) | 1 |
-| menu_main | DIFF | 53314 (93.0%) | – | 16 | 49/76 (0) | 195 |
-| menu_item | DIFF | 53972 (94.1%) | – | 16 | 3/1 (0) | 195 |
-| menu_char_select | NOT REACHED | 53944 (94.1%) | – | 17 | 50/26 (0) | 195 |
-| menu_skills | NOT REACHED | 53755 (93.7%) | – | 18 | 1/26 (0) | 195 |
-| menu_equip | DIFF | 53592 (93.5%) | – | 17 | 14/26 (0) | 195 |
-| menu_relic | DIFF | 52544 (91.6%) | – | 17 | 14/26 (0) | 195 |
-| menu_status | DIFF | 52728 (92.0%) | – | 17 | 13/25 (2) | 195 |
-| menu_config | DIFF | 52431 (91.4%) | – | 17 | 1/1 (0) | 195 |
-| narshe_dlg_000D | DIFF | 23954 (41.8%) | (0,-6) → 20763/55808 | 24 | 9/12 (0) | 1 |
-| battle_command_1 | DIFF | 13333 (23.3%) | – | 29 | 24/26 (0) | 186 |
-| battle_magitek_list | NOT REACHED | 21819 (38.0%) | – | 30 | 24/26 (0) | 186 |
-| battle_target_select | NOT REACHED | 21773 (38.0%) | – | 31 | 24/26 (0) | 188 |
-| battle_command_2 | NOT REACHED | 13463 (23.5%) | – | 30 | 24/26 (0) | 188 |
-| battle_victory | DIFF | 16843 (29.4%) | – | 31 | 18/24 (0) | 187 |
-| narshe_after_battle | DIFF | 36332 (63.4%) | (0,-6) → 4869/55808 | 29 | 5/8 (1) | 1 |
+| title | MATCH | 0 (0.0%) | – | 0 | 0/0 (0) | 0 |
+| prologue_caption_1 | MATCH | 0 (0.0%) | – | 0 | 1/1 (1) | 0 |
+| prologue_caption_2 | MATCH | 0 (0.0%) | – | 0 | 6/6 (6) | 0 |
+| prologue_caption_3 | MATCH | 0 (0.0%) | – | 0 | 0/0 (0) | 0 |
+| prologue_caption_4 | MATCH | 0 (0.0%) | – | 0 | 0/0 (0) | 0 |
+| cliff_dlg_0001_p1 | MATCH | 0 (0.0%) | – | 0 | 15/15 (15) | 0 |
+| cliff_dlg_0001_p2 | MATCH | 0 (0.0%) | – | 0 | 15/15 (15) | 0 |
+| cliff_dlg_0002_open | MATCH | 0 (0.0%) | – | 0 | 15/15 (15) | 0 |
+| cliff_dlg_0002_reveal | MATCH | 0 (0.0%) | – | 0 | 15/15 (15) | 0 |
+| cliff_dlg_0002 | MATCH | 0 (0.0%) | – | 0 | 15/15 (15) | 0 |
+| cliff_dlg_0003_p1 | MATCH | 0 (0.0%) | – | 0 | 15/15 (15) | 0 |
+| cliff_dlg_0003_p2 | MATCH | 0 (0.0%) | – | 0 | 15/15 (15) | 0 |
+| cliff_dlg_0004 | MATCH | 0 (0.0%) | – | 0 | 15/15 (15) | 0 |
+| cliff_dlg_0005 | MATCH | 0 (0.0%) | – | 0 | 15/15 (15) | 0 |
+| cliff_dlg_0005_close | MATCH | 0 (0.0%) | – | 0 | 15/15 (15) | 0 |
+| mode7_march_0600 | MATCH | 0 (0.0%) | – | 0 | 127/127 (127) | 0 |
+| mode7_march_2400 | MATCH | 0 (0.0%) | – | 0 | 122/122 (122) | 0 |
+| narshe_dlg_000B | MATCH | 0 (0.0%) | – | 0 | 15/15 (15) | 0 |
+| narshe_control | MATCH | 0 (0.0%) | – | 0 | 5/5 (5) | 0 |
+| menu_main | MATCH | 0 (0.0%) | – | 0 | 49/49 (49) | 0 |
+| menu_item | MATCH | 0 (0.0%) | – | 0 | 3/3 (3) | 0 |
+| menu_char_select | MATCH | 0 (0.0%) | – | 0 | 50/50 (50) | 0 |
+| menu_skills | MATCH | 0 (0.0%) | – | 0 | 1/1 (1) | 0 |
+| menu_equip | MATCH | 0 (0.0%) | – | 0 | 14/14 (14) | 0 |
+| menu_relic | MATCH | 0 (0.0%) | – | 0 | 14/14 (14) | 0 |
+| menu_status | MATCH | 0 (0.0%) | – | 0 | 13/13 (13) | 0 |
+| menu_config | MATCH | 0 (0.0%) | – | 0 | 1/1 (1) | 0 |
+| narshe_dlg_000D | MATCH | 0 (0.0%) | – | 0 | 9/9 (9) | 0 |
+| battle_command_1 | MATCH | 0 (0.0%) | – | 0 | 24/24 (24) | 0 |
+| battle_magitek_list | MATCH | 0 (0.0%) | – | 0 | 24/24 (24) | 0 |
+| battle_target_select | MATCH | 0 (0.0%) | – | 0 | 24/24 (24) | 0 |
+| battle_command_2 | MATCH | 0 (0.0%) | – | 0 | 24/24 (24) | 0 |
+| battle_victory | MATCH | 0 (0.0%) | – | 0 | 18/18 (18) | 0 |
+| narshe_after_battle | MATCH | 0 (0.0%) | – | 0 | 5/5 (5) | 0 |
 
 ### Script steps this engine could not follow
 
-- step 62: wanted `[["module", "==", "menu"], ["menu_state", "==", "main_char_select"], ["menu_state", "stable", 30]]`; engine was at `{"map": 19, "menu_state": "skills", "module": "menu", "song": 57}`
-- step 70: wanted `[["module", "==", "menu"], ["menu_state", "==", "main_char_select"], ["menu_state", "stable", 30]]`; engine was at `{"map": 19, "menu_state": "equip", "module": "menu", "song": 57}`
-- step 77: wanted `[["module", "==", "menu"], ["menu_state", "==", "main_char_select"], ["menu_state", "stable", 30]]`; engine was at `{"map": 19, "menu_state": "relic", "module": "menu", "song": 57}`
-- step 84: wanted `[["module", "==", "menu"], ["menu_state", "==", "main_char_select"], ["menu_state", "stable", 30]]`; engine was at `{"map": 19, "menu_state": "status", "module": "menu", "song": 57}`
-- step 103: wanted `[["battle_ui", "==", "magitek"]]`; engine was at `{"battle_actor": 2, "battle_ui": "target", "map": 19, "module": "battle", "song": 36}`
-- step 106: wanted `[["battle_ui", "==", "target"]]`; engine was at `{"battle_actor": 1, "battle_ui": "command", "map": 19, "module": "battle", "song": 36}`
-- step 110: wanted `[["battle_ui", "==", "command"]]`; engine was at `{"battle_actor": 1, "battle_ui": "target", "map": 19, "module": "battle", "song": 36}`
+None.
 
 ### State differences
 
 | Field | Real game | This engine | Scenes |
 |---|---|---|---|
-| `state.party[0].exp` | `96` | `0` | prologue_caption_1 +31 more |
-| `state.party[0].weapon` | `1` | `255` | prologue_caption_1 +32 more |
-| `state.party[0].shield` | `90` | `255` | prologue_caption_1 +32 more |
-| `state.party[0].helmet` | `105` | `255` | prologue_caption_1 +32 more |
-| `state.party[0].armor` | `132` | `255` | prologue_caption_1 +32 more |
-| `state.party[1].weapon` | `10` | `255` | prologue_caption_1 +32 more |
-| `state.party[1].shield` | `90` | `255` | prologue_caption_1 +32 more |
-| `state.party[1].helmet` | `105` | `255` | prologue_caption_1 +32 more |
-| `state.party[1].armor` | `132` | `255` | prologue_caption_1 +32 more |
-| `state.party[2].weapon` | `10` | `255` | prologue_caption_1 +32 more |
-| `state.party[2].shield` | `90` | `255` | prologue_caption_1 +32 more |
-| `state.party[2].helmet` | `105` | `255` | prologue_caption_1 +32 more |
-| `state.party[2].armor` | `132` | `255` | prologue_caption_1 +32 more |
-| `state.items` | `[]` | `[[232, 2]]` | prologue_caption_1 +31 more |
-| `state.party[0].slot` | `0` | `14` | cliff_dlg_0001_p1 +11 more |
-| `state.party[0].name` | `"?????"` | `"WEDGE"` | cliff_dlg_0001_p1 +11 more |
-| `state.party[0].level` | `3` | `1` | cliff_dlg_0001_p1 +11 more |
-| `state.party[0].hp` | `63` | `68` | cliff_dlg_0001_p1 +11 more |
-| `state.party[0].max_hp` | `63` | `68` | cliff_dlg_0001_p1 +11 more |
-| `state.party[0].mp` | `24` | `0` | cliff_dlg_0001_p1 +11 more |
-| `state.party[0].max_mp` | `24` | `0` | cliff_dlg_0001_p1 +11 more |
-| `state.party[0].commands[1]` | `3` | `255` | cliff_dlg_0001_p1 +11 more |
-| `state.party[0].commands[2]` | `2` | `255` | cliff_dlg_0001_p1 +11 more |
-| `state.party[0].vigor` | `31` | `40` | cliff_dlg_0001_p1 +11 more |
-| `state.party[0].speed` | `33` | `35` | cliff_dlg_0001_p1 +11 more |
-| `state.party[0].stamina` | `28` | `46` | cliff_dlg_0001_p1 +11 more |
-| `state.party[0].mag_pwr` | `39` | `29` | cliff_dlg_0001_p1 +11 more |
-| `state.party[1].slot` | `14` | `15` | cliff_dlg_0001_p1 +11 more |
-| `state.party[1].name` | `"WEDGE"` | `"VICKS"` | cliff_dlg_0001_p1 +11 more |
-| `state.party[1].hp` | `68` | `70` | cliff_dlg_0001_p1 +11 more |
-| `state.party[1].max_hp` | `68` | `70` | cliff_dlg_0001_p1 +11 more |
-| `state.party[1].vigor` | `40` | `41` | cliff_dlg_0001_p1 +11 more |
-| `state.party[1].speed` | `35` | `36` | cliff_dlg_0001_p1 +11 more |
-| `state.party[1].stamina` | `46` | `45` | cliff_dlg_0001_p1 +11 more |
-| `state.party[1].mag_pwr` | `29` | `28` | cliff_dlg_0001_p1 +11 more |
-| `state.game_time[1]` | `2` | `3` | menu_main +4 more |
-| `state.game_time[2]` | `4` | `33` | menu_main |
-| `state.game_time[2]` | `4` | `34` | menu_item |
-| `probe.menu_state` | `"main_char_select"` | `"skills"` | menu_char_select |
-| `state.game_time[2]` | `8` | `44` | menu_char_select +1 more |
-| `probe.menu_cursor` | `1` | `0` | menu_skills |
-| `state.party[0].mp` | `24` | `20` | menu_skills +11 more |
-| `state.game_time[2]` | `10` | `55` | menu_equip |
-| `state.game_time[1]` | `2` | `4` | menu_relic +9 more |
-| `state.game_time[2]` | `13` | `7` | menu_relic |
-| `state.game_time[2]` | `16` | `18` | menu_status |
-| `state.game_time[2]` | `19` | `21` | menu_config |
-| `state.steps` | `11` | `85` | narshe_dlg_000D +6 more |
-| `field.bg1_scroll[1]` | `496` | `502` | narshe_dlg_000D +1 more |
-| `field.bg2_scroll[1]` | `496` | `502` | narshe_dlg_000D +1 more |
-| `field.player_px[1]` | `608` | `614` | narshe_dlg_000D +1 more |
-| `field.event.counter` | `86` | `2` | narshe_dlg_000D |
-| `field.objects[0].y` | `608` | `784` | narshe_dlg_000D +1 more |
-| `field.objects[1].y` | `784` | `800` | narshe_dlg_000D +1 more |
-| `field.objects[2].y` | `784` | `800` | narshe_dlg_000D +1 more |
-| `battle.slots[0].commands[0]` | `29` | `0` | battle_command_1 +4 more |
-| `battle.slots[0].commands[1]` | `255` | `29` | battle_command_1 +4 more |
-| `battle.slots[0].commands[2]` | `2` | `1` | battle_command_1 +4 more |
-| `battle.slots[0].commands[3]` | `1` | `255` | battle_command_1 +4 more |
-| `battle.slots[1].commands[0]` | `29` | `0` | battle_command_1 +4 more |
-| `battle.slots[1].commands[1]` | `255` | `29` | battle_command_1 +4 more |
-| `battle.slots[1].commands[2]` | `255` | `1` | battle_command_1 +4 more |
-| `battle.slots[1].commands[3]` | `1` | `255` | battle_command_1 +4 more |
-| `battle.slots[2].commands[0]` | `29` | `0` | battle_command_1 +4 more |
-| `battle.slots[2].commands[1]` | `255` | `29` | battle_command_1 +4 more |
-| `battle.slots[2].commands[2]` | `255` | `1` | battle_command_1 +4 more |
-| `battle.slots[2].commands[3]` | `1` | `255` | battle_command_1 +4 more |
-| `probe.battle_ui` | `"magitek"` | `"target"` | battle_magitek_list |
-| `probe.battle_ui` | `"target"` | `"command"` | battle_target_select |
-| `probe.battle_actor` | `2` | `1` | battle_target_select |
-| `probe.battle_ui` | `"command"` | `"target"` | battle_command_2 |
-| `battle.slots[0].hp` | `63` | `0` | battle_victory |
-| `battle.slots[1].hp` | `68` | `64` | battle_victory |
-| `state.party[0].hp` | `63` | `1` | narshe_after_battle |
-| `state.party[0].exp` | `128` | `32` | narshe_after_battle |
-| `state.party[1].hp` | `68` | `75` | narshe_after_battle |
-| `state.party[1].mp` | `0` | `4` | narshe_after_battle |
-| `state.party[2].hp` | `70` | `81` | narshe_after_battle |
-| `state.party[2].mp` | `0` | `4` | narshe_after_battle |
-| `state.items[0][1]` | `1` | `2` | narshe_after_battle |
-| `field.event.counter` | `53` | `93` | narshe_after_battle |
 
 ### Not checked (engine does not expose these fields)
 
-- `battle.slots[0].command_flags`
-- `battle.slots[1].command_flags`
-- `battle.slots[2].command_flags`
-- `battle.slots[3].command_flags`
-- `state.party[0].actor`
-- `state.party[0].status`
-- `state.party[1].actor`
-- `state.party[1].status`
-- `state.party[2].actor`
-- `state.party[2].status`
 <!-- END GENERATED BASELINE -->
 
 ## ROM-execution machine (`ff6-snes`)
 
 `crates/ff6-snes` runs the ROM's own machine code (65816 interpreter, PPU, DMA/HDMA, timers,
 and the `ff6-apu` audio processor) behind the same libretro interface as the reference core.
-It is not yet the engine the baseline above measures; the table above is still the old engine,
-and the desktop and web hosts still run the old engine.
+It is what the baseline above measures, and what `ff6-host` and `ff6-web` run.
 
-Harness result for all of `tools/ref/scenes.json`, run with
-`capture_ref.py --core target/release/libff6_snes.so --out target/ref-ours-snes-full` and
-`compare.py --ours target/ref-ours-snes-full`:
-
-**34 scenes: 34 MATCH** (0 pixels and 0 state fields differ in every scene; steps not
-followed: 0). Every scene is captured on the same frame number as the reference (title 1950 …
-narshe_after_battle 19872), and the WRAM dump, VRAM dump and palette of every scene are
-byte-identical to the capture.
+In every scene of the baseline the capture is taken on the same frame number as the reference
+(title 1950 … narshe_after_battle 19872), and the WRAM dump, VRAM dump and palette are
+byte-identical to the reference capture.
 
 Checked against the reference emulator (snes9x 1.63) outside the harness, with no input:
 the main CPU's trace (address, line, cycle, A, X, Y of every instruction) is identical for
 frames 1–8000, the audio CPU's trace for frames 300–5050, work RAM is identical after every
 one of the first 8000 frames, and the raw 16-bit picture is identical on every one of them.
+Battery memory (`$306000-$307FFF`) read through the libretro interface is identical at frames
+1 and 2501; the game does not write it in that time, so writes to it have not been compared.
+
+The desktop host: `ff6-host --headless-frames 1950 --dump-png` writes a picture with 0 pixels
+different from `goldens/raw/ref/title.png`. The window, keyboard, gamepad, sound output and
+battery-save file have only been compiled and unit-tested (save state resumes identically
+for 300 frames with input, picture and sound included; battery file round trip); they have not
+been run on a machine with a display.
 
 What this does and does not show. The reference is itself an emulator, and this machine was
 matched to it, including where it differs from hardware: brightness is applied before colour
 math, half blends treat the copied low green bit as a sixth bit, and addition stops at the
 brightest displayable level when the screen has not been at full brightness that frame
 (snes9x `gfx.h` `COLOR_ADD`, `COLOR_ADD_BRIGHTNESS`, `COLOR_SUB`; `tile.cpp`
-`S9xSelectTileRenderers`). Sound output is not compared by the harness. Nothing after
-`narshe_after_battle` has been compared.
+`S9xSelectTileRenderers`). Nothing after `narshe_after_battle` has been compared.
+
+**Sound does not match the reference.** The harness does not compare sound. One comparison was
+made by hand: frames 1–1950 with no input, this machine's samples (`ff6-host --dump-wav`)
+against the samples the reference core hands to libretro.
+
+- Both produce 1,039,512 stereo samples. Sound starts 2 samples earlier here.
+- The reference is twice as loud: its level divided by ours is 1.997 to 2.004 in every
+  5-second window.
+- The waveforms agree at first and drift apart: correlation of the left channel is 1.0000 in
+  seconds 5–10, 0.9998 in 10–15, 0.9919 in 15–20, 0.9804 in 20–25 and 0.9357 in 25–30.
+- Of 1,509,455 non-silent samples, 9,261 are exactly half the reference's.
+
+The cause has not been traced. The reference core resamples its output, so part of the
+sample-level difference may come from that side; the factor of two and the falling correlation
+are not explained by it.
 
 Code that follows snes9x closely (snes9x's licence is non-commercial; kept at the repository
 owner's direction): the audio chip's power-on register table (`sdsp.rs`, copied), the audio
@@ -227,10 +150,16 @@ CPU cycle table (`smp_timing.rs`, generated by `tools/ref/gen_smp_timing.py`), i
 scheduling and HDMA stepping (`system.rs`), and the colour-math functions (`ppu.rs`).
 
 Known gaps in the machine: WAI/STP idle timing is not modelled like the reference (the game
-uses neither), interlace is not modelled, save states are not implemented, background modes
-other than 0, 1, 3 and 7 are not drawn (a warning is printed if the game selects one).
+uses neither), interlace is not modelled, the libretro save-state calls are not implemented
+(the host keeps save states by copying the machine), background modes other than 0, 1, 3 and 7
+are not drawn (a warning is printed if the game selects one). Mods do not run on the machine.
 
-## Notes on the current baseline
+## The earlier engine (`ff6-host --legacy-engine`)
+
+Everything below describes the earlier reimplemented engine (`ff6-sim`, `ff6-ppu`), which is no
+longer what the baseline measures or what the hosts run by default. Its last measured result,
+with `tools/ref/run.sh --legacy`, was **34 scenes: 29 DIFF, 5 NOT REACHED**. The notes are kept
+as a record of what was ported there and what was not.
 
 ### Field camera (ported; no scene is MATCH yet)
 
@@ -395,6 +324,7 @@ Not ported, or ported without a scene that verifies it:
 
 ## Not covered yet
 
-Nothing outside the scenes above has been compared against the real game. In particular: audio,
-the world map, shops, saving/loading, every battle command other than MagiTek, status effects,
+Nothing outside the scenes above has been compared against the real game, apart from the
+checks listed under "ROM-execution machine". In particular: sound (one hand comparison, which
+does not match), the world map, shops, saving/loading, every battle command other than MagiTek, status effects,
 enemy AI, every map other than the opening ones, and all events after the first Narshe battle.
