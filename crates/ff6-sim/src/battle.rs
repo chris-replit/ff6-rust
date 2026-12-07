@@ -571,6 +571,19 @@ impl Default for BattleState {
 }
 
 impl BattleState {
+    /// The four command-window rows drawn for party `slot` (`0xFF` = empty row). This is what
+    /// the command window renders, exposed so the reference harness compares the same list.
+    pub fn displayed_commands(&self, slot: usize) -> [u8; 4] {
+        let Some(unit) = self.party.get(slot) else {
+            return [0xFF; 4];
+        };
+        if unit.is_magitek {
+            [0, 29, 1, 0xFF]
+        } else {
+            unit.stats.battle_cmds
+        }
+    }
+
     /// Start a real ROM battle formation (`formation_id` in `0..576`), decoding real `MonsterProp`
     /// (including `init_status`!), `MonsterName`, and `MonsterAiScript` directly from `vanilla/ff3.sfc`.
     pub fn start_formation(
@@ -2890,27 +2903,15 @@ impl BattleState {
         } else if let Some(slot) = self.active_actor_slot {
             match self.ui_phase {
                 BattleUiPhase::Command => {
-                    if self.party[slot].is_magitek {
-                        let cmd_ids = [0usize, 29, 1]; // ROM BattleCmdName ($D8/CEA0): Fight (0), MagiTek (29), Item (1)
-                        for (i, &cid) in cmd_ids.iter().enumerate() {
-                            let name = decode_battle_cmd_name(rom, cid).unwrap_or_default();
-                            draw_bg3_text_box(ppu, 5, 20 + i, 7, &name);
-                            if i == self.cursor_cmd {
-                                battle_hand_pos = Some((24, ((20 + i) as i16) * 8 - 4));
-                            }
+                    for (i, &cmd_id) in self.displayed_commands(slot).iter().enumerate() {
+                        if cmd_id == 0xFF {
+                            continue;
                         }
-                    } else {
-                        for i in 0..4usize {
-                            let cmd_id = self.party[slot].stats.battle_cmds[i];
-                            if cmd_id == 0xFF {
-                                continue;
-                            }
-                            let name = decode_battle_cmd_name(rom, cmd_id as usize)
-                                .unwrap_or_default();
-                            draw_bg3_text_box(ppu, 5, 20 + i, 7, &name);
-                            if i == self.cursor_cmd {
-                                battle_hand_pos = Some((24, ((20 + i) as i16) * 8 - 4));
-                            }
+                        let name = decode_battle_cmd_name(rom, cmd_id as usize)
+                            .unwrap_or_default();
+                        draw_bg3_text_box(ppu, 5, 20 + i, 7, &name);
+                        if i == self.cursor_cmd {
+                            battle_hand_pos = Some((24, ((20 + i) as i16) * 8 - 4));
                         }
                     }
                 }

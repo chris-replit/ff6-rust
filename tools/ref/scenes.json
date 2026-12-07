@@ -1,0 +1,1015 @@
+{
+ "steps": [
+  {
+   "run": 1950
+  },
+  {
+   "capture": "title",
+   "kind": "moving",
+   "state": false
+  },
+  {
+   "tap": "A",
+   "frames": 10,
+   "then": 90
+  },
+  {
+   "tap": "A",
+   "frames": 10,
+   "then": 120
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     6
+    ],
+    [
+     "dialog_progress",
+     "stable",
+     40
+    ]
+   ],
+   "timeout": 3000
+  },
+  {
+   "capture": "prologue_caption_1",
+   "kind": "moving"
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     7
+    ],
+    [
+     "dialog_progress",
+     "stable",
+     40
+    ]
+   ],
+   "timeout": 3000
+  },
+  {
+   "capture": "prologue_caption_2",
+   "kind": "moving"
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     8
+    ],
+    [
+     "dialog_progress",
+     "stable",
+     40
+    ]
+   ],
+   "timeout": 3000
+  },
+  {
+   "capture": "prologue_caption_3",
+   "kind": "moving"
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     9
+    ],
+    [
+     "dialog_progress",
+     "stable",
+     40
+    ]
+   ],
+   "timeout": 3000
+  },
+  {
+   "capture": "prologue_caption_4",
+   "kind": "moving"
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     1
+    ],
+    [
+     "dialog_wait",
+     "==",
+     true
+    ],
+    [
+     "dialog_page",
+     "==",
+     1
+    ]
+   ],
+   "for": 10,
+   "timeout": 4000
+  },
+  {
+   "checkpoint": "cliff"
+  },
+  {
+   "capture": "cliff_dlg_0001_p1"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     1
+    ],
+    [
+     "dialog_wait",
+     "==",
+     true
+    ],
+    [
+     "dialog_page",
+     "==",
+     2
+    ]
+   ],
+   "for": 10,
+   "timeout": 2000
+  },
+  {
+   "capture": "cliff_dlg_0001_p2"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     2
+    ],
+    [
+     "dialog_wait",
+     "==",
+     true
+    ]
+   ],
+   "for": 10,
+   "timeout": 2000
+  },
+  {
+   "capture": "cliff_dlg_0002"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     3
+    ],
+    [
+     "dialog_wait",
+     "==",
+     true
+    ],
+    [
+     "dialog_page",
+     "==",
+     1
+    ]
+   ],
+   "for": 10,
+   "timeout": 2000
+  },
+  {
+   "capture": "cliff_dlg_0003_p1"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     3
+    ],
+    [
+     "dialog_wait",
+     "==",
+     true
+    ],
+    [
+     "dialog_page",
+     "==",
+     2
+    ]
+   ],
+   "for": 10,
+   "timeout": 2000
+  },
+  {
+   "capture": "cliff_dlg_0003_p2"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     4
+    ],
+    [
+     "dialog_wait",
+     "==",
+     true
+    ]
+   ],
+   "for": 10,
+   "timeout": 2000
+  },
+  {
+   "capture": "cliff_dlg_0004"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     5
+    ],
+    [
+     "dialog_wait",
+     "==",
+     true
+    ]
+   ],
+   "for": 10,
+   "timeout": 2000
+  },
+  {
+   "capture": "cliff_dlg_0005"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "cutscene"
+    ]
+   ],
+   "timeout": 3000
+  },
+  {
+   "run": 600
+  },
+  {
+   "capture": "mode7_march_0600",
+   "kind": "moving"
+  },
+  {
+   "run": 1800
+  },
+  {
+   "capture": "mode7_march_2400",
+   "kind": "moving"
+  },
+  {
+   "until": [
+    [
+     "map",
+     "==",
+     19
+    ]
+   ],
+   "timeout": 9000
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     11
+    ],
+    [
+     "dialog_wait",
+     "==",
+     true
+    ]
+   ],
+   "for": 10,
+   "timeout": 3000
+  },
+  {
+   "checkpoint": "narshe"
+  },
+  {
+   "capture": "narshe_dlg_000B",
+   "kind": "moving"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "player_control",
+     "==",
+     true
+    ]
+   ],
+   "for": 30,
+   "timeout": 2000
+  },
+  {
+   "capture": "narshe_control",
+   "kind": "moving"
+  },
+  {
+   "tap": "X",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "menu"
+    ],
+    [
+     "menu_state",
+     "==",
+     "main"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "timeout": 600
+  },
+  {
+   "capture": "menu_main"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "menu"
+    ],
+    [
+     "menu_state",
+     "==",
+     "item_list"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "timeout": 600
+  },
+  {
+   "capture": "menu_item"
+  },
+  {
+   "until": [
+    [
+     "menu_state",
+     "==",
+     "main"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "tap": {
+    "button": "B",
+    "every": 120
+   },
+   "timeout": 1200
+  },
+  {
+   "until": [
+    [
+     "menu_cursor",
+     "==",
+     1
+    ]
+   ],
+   "tap": {
+    "button": "DOWN",
+    "every": 20
+   },
+   "timeout": 400
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "menu"
+    ],
+    [
+     "menu_state",
+     "==",
+     "main_char_select"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "timeout": 600
+  },
+  {
+   "capture": "menu_char_select"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "menu"
+    ],
+    [
+     "menu_state",
+     "==",
+     "skills"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "timeout": 600
+  },
+  {
+   "capture": "menu_skills"
+  },
+  {
+   "until": [
+    [
+     "menu_state",
+     "==",
+     "main"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "tap": {
+    "button": "B",
+    "every": 120
+   },
+   "timeout": 1200
+  },
+  {
+   "until": [
+    [
+     "menu_cursor",
+     "==",
+     2
+    ]
+   ],
+   "tap": {
+    "button": "DOWN",
+    "every": 20
+   },
+   "timeout": 400
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "menu"
+    ],
+    [
+     "menu_state",
+     "==",
+     "main_char_select"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "timeout": 600
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "menu"
+    ],
+    [
+     "menu_state",
+     "==",
+     "equip"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "timeout": 600
+  },
+  {
+   "capture": "menu_equip"
+  },
+  {
+   "until": [
+    [
+     "menu_state",
+     "==",
+     "main"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "tap": {
+    "button": "B",
+    "every": 120
+   },
+   "timeout": 1200
+  },
+  {
+   "until": [
+    [
+     "menu_cursor",
+     "==",
+     3
+    ]
+   ],
+   "tap": {
+    "button": "DOWN",
+    "every": 20
+   },
+   "timeout": 400
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "menu"
+    ],
+    [
+     "menu_state",
+     "==",
+     "main_char_select"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "timeout": 600
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "menu"
+    ],
+    [
+     "menu_state",
+     "==",
+     "relic"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "timeout": 600
+  },
+  {
+   "capture": "menu_relic"
+  },
+  {
+   "until": [
+    [
+     "menu_state",
+     "==",
+     "main"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "tap": {
+    "button": "B",
+    "every": 120
+   },
+   "timeout": 1200
+  },
+  {
+   "until": [
+    [
+     "menu_cursor",
+     "==",
+     4
+    ]
+   ],
+   "tap": {
+    "button": "DOWN",
+    "every": 20
+   },
+   "timeout": 400
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "menu"
+    ],
+    [
+     "menu_state",
+     "==",
+     "main_char_select"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "timeout": 600
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "menu"
+    ],
+    [
+     "menu_state",
+     "==",
+     "status"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "timeout": 600
+  },
+  {
+   "capture": "menu_status"
+  },
+  {
+   "until": [
+    [
+     "menu_state",
+     "==",
+     "main"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "tap": {
+    "button": "B",
+    "every": 120
+   },
+   "timeout": 1200
+  },
+  {
+   "until": [
+    [
+     "menu_cursor",
+     "==",
+     5
+    ]
+   ],
+   "tap": {
+    "button": "DOWN",
+    "every": 20
+   },
+   "timeout": 400
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "menu"
+    ],
+    [
+     "menu_state",
+     "==",
+     "config"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "timeout": 600
+  },
+  {
+   "capture": "menu_config"
+  },
+  {
+   "until": [
+    [
+     "menu_state",
+     "==",
+     "main"
+    ],
+    [
+     "menu_state",
+     "stable",
+     30
+    ]
+   ],
+   "tap": {
+    "button": "B",
+    "every": 120
+   },
+   "timeout": 1200
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "field"
+    ],
+    [
+     "player_control",
+     "==",
+     true
+    ]
+   ],
+   "for": 30,
+   "tap": {
+    "button": "B",
+    "every": 45
+   },
+   "timeout": 900
+  },
+  {
+   "until": [
+    [
+     "dialog_id",
+     "==",
+     13
+    ],
+    [
+     "dialog_wait",
+     "==",
+     true
+    ]
+   ],
+   "for": 10,
+   "hold": [
+    "UP"
+   ],
+   "timeout": 3000
+  },
+  {
+   "capture": "narshe_dlg_000D",
+   "kind": "moving"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "battle"
+    ]
+   ],
+   "hold": [
+    "UP"
+   ],
+   "timeout": 3000
+  },
+  {
+   "checkpoint": "battle_start"
+  },
+  {
+   "until": [
+    [
+     "battle_ui",
+     "==",
+     "command"
+    ]
+   ],
+   "for": 20,
+   "timeout": 1200
+  },
+  {
+   "capture": "battle_command_1"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "battle_ui",
+     "==",
+     "magitek"
+    ]
+   ],
+   "for": 20,
+   "timeout": 300
+  },
+  {
+   "capture": "battle_magitek_list"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "until": [
+    [
+     "battle_ui",
+     "==",
+     "target"
+    ]
+   ],
+   "for": 20,
+   "timeout": 300
+  },
+  {
+   "capture": "battle_target_select"
+  },
+  {
+   "tap": "A",
+   "frames": 6
+  },
+  {
+   "run": 30
+  },
+  {
+   "until": [
+    [
+     "battle_ui",
+     "==",
+     "command"
+    ]
+   ],
+   "for": 20,
+   "timeout": 1200
+  },
+  {
+   "capture": "battle_command_2"
+  },
+  {
+   "until": [
+    [
+     "song",
+     "==",
+     47
+    ]
+   ],
+   "tap": {
+    "button": "A",
+    "every": 20
+   },
+   "timeout": 9000
+  },
+  {
+   "run": 60
+  },
+  {
+   "capture": "battle_victory",
+   "kind": "moving"
+  },
+  {
+   "until": [
+    [
+     "module",
+     "==",
+     "field"
+    ]
+   ],
+   "tap": {
+    "button": "A",
+    "every": 20
+   },
+   "timeout": 3000
+  },
+  {
+   "until": [
+    [
+     "player_control",
+     "==",
+     true
+    ]
+   ],
+   "for": 30,
+   "timeout": 3000
+  },
+  {
+   "capture": "narshe_after_battle",
+   "kind": "moving"
+  }
+ ],
+ "_doc": "Scene script played from a cold boot by both tools/ref/capture_ref.py (real game) and ff6-host --ref-script (this engine). See tools/ref/script.py for the step format."
+}

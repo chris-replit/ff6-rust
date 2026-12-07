@@ -3,6 +3,7 @@
 //! F1/F2 save states, F5 mod hot-reload, frame-step, `--scenario`/`--srm`/`--mod-dir` CLI flags,
 //! and headless verification runner.
 
+mod refscript;
 mod renderer;
 
 use std::path::{Path, PathBuf};
@@ -51,6 +52,15 @@ pub struct Cli {
     /// Start in single-frame stepping mode (F6 advances 1 frame).
     #[arg(long, default_value_t = false)]
     pub frame_step: bool,
+
+    /// Play a reference scene script (tools/ref/scenes.json) headlessly and dump a frame +
+    /// state record per capture into `--ref-out`, for tools/ref/compare.py.
+    #[arg(long)]
+    pub ref_script: Option<PathBuf>,
+
+    /// Output directory for `--ref-script` captures.
+    #[arg(long, default_value = "target/ref-ours")]
+    pub ref_out: PathBuf,
 }
 
 /// Interactive dev-overlay state (`egui`) shared with the desktop window loop.
@@ -171,7 +181,7 @@ fn write_png(path: &Path, rgba: &[u8]) -> Result<(), String> {
 
 fn setup_engine(cli: &Cli, overlay: &mut DevOverlayState) -> Result<Ff6Engine, String> {
     let rom = Rom::from_file(&cli.rom).map_err(|e| format!("Failed to load ROM {:?}: {e}", cli.rom))?;
-    let mut engine = Ff6Engine::new_with_apu(rom, cli.headless_frames.is_none());
+    let mut engine = Ff6Engine::new_with_apu(rom, cli.headless_frames.is_none() && cli.ref_script.is_none());
 
     if let Some(srm_path) = &cli.srm {
         let bytes = std::fs::read(srm_path).map_err(|e| format!("Failed to read SRM: {e}"))?;
@@ -855,7 +865,12 @@ fn main() {
         .clone()
         .unwrap_or_else(|| cli.rom.with_extension("srm"));
 
-    if let Some(frames) = cli.headless_frames {
+    if let Some(script) = &cli.ref_script {
+        if let Err(e) = refscript::run(&mut engine, script, &cli.ref_out) {
+            eprintln!("Ref-script error: {e}");
+            std::process::exit(1);
+        }
+    } else if let Some(frames) = cli.headless_frames {
         if let Err(e) = run_headless(&cli, &mut engine, frames) {
             eprintln!("Headless error: {e}");
             std::process::exit(1);
@@ -927,6 +942,8 @@ mod tests {
                 headless_frames: Some(30),
                 dump_png: Some(png_path.clone()),
                 frame_step: false,
+                ref_script: None,
+                ref_out: PathBuf::from("target/ref-ours"),
             };
             let mut overlay = DevOverlayState::new(cli.mod_dir.clone(), false);
             overlay.save_state_path = tmp_dir.join(format!("{scenario}_quicksave.json"));

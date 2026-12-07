@@ -31,3 +31,15 @@ cargo run -p ff6-host -- --rom vanilla/ff3.sfc --mod-dir mods/dnd5e-overhaul
 # Headless verification
 cargo run -p ff6-host -- --rom vanilla/ff3.sfc --scenario cold-opening --headless-frames 1200
 ```
+
+## Accuracy against the real game
+
+How closely this engine matches the original is measured, not asserted: one input script is
+played on the real game (in an emulator) and on this engine, and frames and game state are
+compared exactly. The current numbers, and how to reproduce them, are in
+[docs/ACCURACY.md](docs/ACCURACY.md). Rules for contributors (human or agent) are in
+[AGENTS.md](AGENTS.md).
+
+```bash
+tools/ref/run.sh --ledger docs/ACCURACY.md
+```
