@@ -84,6 +84,9 @@ pub struct Ppu {
 
     forced_blank: bool,
     brightness: u8,
+    /// Highest brightness written since the start of vertical blank. The reference picks its
+    /// capped addition from this (`IPPU.MaxBrightness`, snes9x tile.cpp).
+    max_brightness: u8,
     obsel: u8,
     oam_addr: u16,
     oam_reload: u16,
@@ -154,6 +157,7 @@ impl Ppu {
             regs: [0; 0x40],
             forced_blank: true,
             brightness: 0,
+            max_brightness: 0,
             obsel: 0,
             oam_addr: 0,
             oam_reload: 0,
@@ -235,6 +239,7 @@ impl Ppu {
 
     /// The start of vertical blank reloads the OAM address unless the screen is blanked.
     pub fn vblank_start(&mut self) {
+        self.max_brightness = self.brightness;
         if !self.forced_blank {
             self.oam_addr = (self.oam_reload & 0x1FF) << 1;
             self.first_sprite = if self.oam_rotation {
@@ -262,6 +267,7 @@ impl Ppu {
             0x00 => {
                 self.forced_blank = val & 0x80 != 0;
                 self.brightness = val & 0x0F;
+                self.max_brightness = self.max_brightness.max(self.brightness);
             }
             0x01 => self.obsel = val,
             0x02 => {
@@ -759,12 +765,14 @@ impl Ppu {
         }
     }
 
-    /// The reference emulator scales colours by the brightness register *before* colour math
-    /// (hardware does it after), rounding to nearest.
-    fn bright(&self, c: u16) -> (u16, u16, u16) {
+    /// A palette colour as the reference emulator holds it: scaled by the brightness register
+    /// *before* colour math (hardware does it after), rounding to nearest, and packed as RGB565
+    /// with the 5-bit green in bits 6-10 and its top bit repeated in bit 5.
+    fn bright(&self, c: u16) -> u16 {
         let b = self.brightness as u16;
         let f = |v: u16| (v * b + 7) / 15;
-        (f(c & 0x1F), f((c >> 5) & 0x1F), f((c >> 10) & 0x1F))
+        let (r, g, bl) = (f(c & 0x1F), f((c >> 5) & 0x1F), f((c >> 10) & 0x1F));
+        r << 11 | g << 6 | (g & 0x10) << 1 | bl
     }
 
     /// Draw scanline `line` (1-224) as 256 RGB565 pixels in the reference emulator's layout
@@ -850,13 +858,31 @@ impl Ppu {
             _ => true,
         };
         let fixed = self.bright(self.fixed);
+        let subtract = self.cgadsub & 0x80 != 0;
+        let halve = self.cgadsub & 0x40 != 0;
+        let sub_screen = self.cgwsel & 2 != 0;
+        // The reference switches to an addition that stops at the brightest displayable level
+        // when the screen has not been at full brightness this frame (snes9x tile.cpp).
+        let cap = (self.max_brightness != 15).then(|| (31 * self.brightness as u16 + 7) / 15);
+        let full = |m: u16, s: u16, cap: Option<u16>| match (subtract, cap) {
+            (true, _) => blend_sub(m, s),
+            (false, Some(cap)) => blend_add_capped(m, s, cap),
+            (false, None) => blend_add(m, s),
+        };
+        let half = |m: u16, s: u16| {
+            if subtract {
+                blend_sub_half(m, s)
+            } else {
+                blend_add_half(m, s)
+            }
+        };
         for x in 0..256 {
             let cw = win[COLOR_WINDOW][x];
             let clip = region(self.cgwsel >> 6, cw);
             let prevent = region((self.cgwsel >> 4) & 3, cw);
             let (layer, idx) = pick(x, self.tm, self.tmw).unwrap_or((BACKDROP, 0));
             let mut c = if clip {
-                (0, 0, 0)
+                0
             } else {
                 self.bright(self.cgram[idx as usize])
             };
@@ -864,28 +890,66 @@ impl Ppu {
             let math =
                 self.cgadsub & (1 << layer) != 0 && !(layer == OBJ && idx < 0xC0) && !prevent;
             if math {
-                let (s, sub_is_layer) = if self.cgwsel & 2 != 0 {
-                    match pick(x, self.ts, self.tsw) {
-                        Some((_, si)) => (self.bright(self.cgram[si as usize]), true),
-                        None => (fixed, false),
-                    }
+                let sub = if sub_screen {
+                    pick(x, self.ts, self.tsw).map(|(_, si)| self.bright(self.cgram[si as usize]))
                 } else {
-                    (fixed, true)
+                    None
                 };
-                let half = self.cgadsub & 0x40 != 0 && sub_is_layer && !clip;
-                let op = |m: u16, s: u16| -> u16 {
-                    if self.cgadsub & 0x80 != 0 {
-                        let d = m.saturating_sub(s);
-                        if half { d >> 1 } else { d }
-                    } else if half {
-                        (m + s) >> 1
-                    } else {
-                        (m + s).min(31)
-                    }
+                // The three cases are the reference's REGMATH, MATHF1_2 and MATHS1_2
+                // (snes9x tileimpl.h); the fixed-colour half blend is never capped.
+                c = match (halve, sub_screen) {
+                    (false, _) => full(c, sub.unwrap_or(fixed), cap),
+                    (true, false) if clip => full(c, fixed, None),
+                    (true, false) => half(c, fixed),
+                    (true, true) if clip => full(c, sub.unwrap_or(fixed), cap),
+                    (true, true) => match sub {
+                        Some(s) => half(c, s),
+                        None => full(c, fixed, cap),
+                    },
                 };
-                c = (op(c.0, s.0), op(c.1, s.1), op(c.2, s.2));
             }
-            out[x] = c.0 << 11 | c.1 << 6 | (c.1 & 0x10) << 1 | c.2;
+            out[x] = c;
         }
     }
+}
+
+// Colour math on RGB565 pixels, as the reference emulator does it (snes9x gfx.h, `COLOR_ADD`,
+// `COLOR_ADD_BRIGHTNESS`, `COLOR_SUB`). Green is 5 bits in bits 6-10 with a copy of its top bit
+// in bit 5; the half blends treat that copy as a real sixth bit, which is why their results
+// differ from 5-bit arithmetic.
+
+fn blend_add(c1: u16, c2: u16) -> u16 {
+    let rb = (c1 & 0xF81F) as u32 + (c2 & 0xF81F) as u32;
+    let g = (c1 & 0x07C0) as u32 + (c2 & 0x07C0) as u32;
+    let saturate = (((g & 0x0800) | (rb & 0x1_0020)) >> 5) * 0x1F;
+    let v = ((rb & 0xF81F) | (g & 0x07C0) | saturate) as u16;
+    v | (v & 0x0400) >> 5
+}
+
+fn blend_add_capped(c1: u16, c2: u16, cap: u16) -> u16 {
+    let r = ((c1 >> 11) + (c2 >> 11)).min(cap);
+    let g = (((c1 >> 6) & 0x1F) + ((c2 >> 6) & 0x1F)).min(cap);
+    let b = ((c1 & 0x1F) + (c2 & 0x1F)).min(cap);
+    r << 11 | g << 6 | (g & 0x10) << 1 | b
+}
+
+fn blend_add_half(c1: u16, c2: u16) -> u16 {
+    ((((c1 & 0xF7DE) as u32 + (c2 & 0xF7DE) as u32) >> 1) + (c1 & c2 & 0x0821) as u32) as u16
+}
+
+fn blend_sub(c1: u16, c2: u16) -> u16 {
+    let rb = ((c1 & 0xF81F) as u32 | 0x1_0020) - (c2 & 0xF81F) as u32;
+    let g = ((c1 & 0x07E0) as u32 | 0x0800) - (c2 & 0x07E0) as u32;
+    let saturate = (((g & 0x0800) | (rb & 0x1_0020)) >> 5) * 0x1F;
+    let v = (((rb & 0xF81F) | (g & 0x07E0)) & saturate) as u16;
+    v | (v & 0x0400) >> 5
+}
+
+/// Each channel (green as 6 bits) keeps its value only when the borrow bit survived; this is
+/// the reference's `GFX.ZERO` lookup (snes9x gfx.cpp) computed directly.
+fn blend_sub_half(c1: u16, c2: u16) -> u16 {
+    let v = ((c1 as u32 | 0x1_0820) - (c2 & 0xF7DE) as u32) >> 1;
+    let keep = |x: u32, top: u32| if x & top != 0 { x & !top } else { 0 };
+    (keep((v >> 11) & 0x1F, 0x10) << 11 | keep((v >> 5) & 0x3F, 0x20) << 5 | keep(v & 0x1F, 0x10))
+        as u16
 }
