@@ -47,37 +47,37 @@ standard; the flag only explains what kind of work a difference needs.
 
 | Scene | Result | Pixels differ | Offset (dx,dy → still differ) | State fields differ | Sprites real/ours (same place) | Palette entries differ |
 |---|---|---|---|---|---|---|
-| title | DIFF | 3060 (5.3%) | – | 0 | 0/0 (0) | 180 |
-| prologue_caption_1 | DIFF | 49241 (85.9%) | – | 18 | 1/0 (0) | 10 |
-| prologue_caption_2 | DIFF | 49448 (86.2%) | – | 18 | 6/0 (0) | 11 |
-| prologue_caption_3 | DIFF | 48775 (85.1%) | – | 18 | 0/0 (0) | 10 |
-| prologue_caption_4 | DIFF | 41777 (72.9%) | – | 17 | 0/0 (0) | 10 |
-| cliff_dlg_0001_p1 | DIFF | 48228 (84.1%) | – | 43 | 15/24 (0) | 10 |
-| cliff_dlg_0001_p2 | DIFF | 48228 (84.1%) | – | 43 | 15/24 (0) | 10 |
-| cliff_dlg_0002 | DIFF | 47648 (83.1%) | – | 43 | 15/24 (1) | 10 |
-| cliff_dlg_0003_p1 | DIFF | 48267 (84.2%) | – | 43 | 15/24 (0) | 10 |
-| cliff_dlg_0003_p2 | DIFF | 48267 (84.2%) | – | 43 | 15/24 (0) | 10 |
-| cliff_dlg_0004 | DIFF | 48206 (84.1%) | – | 43 | 15/24 (0) | 10 |
-| cliff_dlg_0005 | DIFF | 48176 (84.0%) | – | 43 | 15/24 (0) | 10 |
-| mode7_march_0600 | DIFF | 54151 (94.4%) | – | 35 | 127/3 (0) | 180 |
-| mode7_march_2400 | DIFF | 54737 (95.5%) | – | 35 | 122/3 (0) | 180 |
-| narshe_dlg_000B | DIFF | 46559 (81.2%) | – | 19 | 15/24 (0) | 11 |
-| narshe_control | DIFF | 44210 (77.1%) | (0,24) → 6087/51200 | 18 | 5/8 (0) | 11 |
-| menu_main | DIFF | 53468 (93.2%) | – | 16 | 49/76 (0) | 195 |
-| menu_item | DIFF | 54022 (94.2%) | – | 16 | 3/1 (0) | 195 |
-| menu_char_select | NOT REACHED | 53852 (93.9%) | – | 17 | 50/26 (0) | 195 |
-| menu_skills | NOT REACHED | 53603 (93.5%) | – | 18 | 1/26 (0) | 195 |
-| menu_equip | DIFF | 53250 (92.9%) | – | 17 | 14/26 (0) | 195 |
-| menu_relic | DIFF | 52159 (91.0%) | – | 17 | 14/26 (0) | 195 |
-| menu_status | DIFF | 52690 (91.9%) | – | 17 | 13/25 (2) | 195 |
-| menu_config | DIFF | 52436 (91.4%) | – | 17 | 1/1 (0) | 195 |
-| narshe_dlg_000D | NOT REACHED | 49194 (85.8%) | – | 25 | 9/26 (0) | 111 |
-| battle_command_1 | NOT REACHED | 23600 (41.2%) | (0,1) → 14081/57088 | 31 | 24/26 (0) | 186 |
-| battle_magitek_list | NOT REACHED | 30504 (53.2%) | (0,1) → 22772/57088 | 32 | 24/26 (0) | 188 |
-| battle_target_select | NOT REACHED | 30551 (53.3%) | (0,1) → 22827/57088 | 31 | 24/26 (0) | 188 |
-| battle_command_2 | NOT REACHED | 23860 (41.6%) | (0,1) → 14400/57088 | 31 | 24/26 (0) | 188 |
-| battle_victory | DIFF | 28585 (49.8%) | (0,1) → 17456/57088 | 32 | 18/24 (0) | 187 |
-| narshe_after_battle | DIFF | 42700 (74.5%) | (0,18) → 6103/52736 | 28 | 5/8 (0) | 11 |
+| title | DIFF | 2532 (4.4%) | – | 0 | 0/0 (0) | 180 |
+| prologue_caption_1 | DIFF | 48072 (83.8%) | – | 16 | 1/0 (0) | 10 |
+| prologue_caption_2 | DIFF | 48222 (84.1%) | – | 16 | 6/0 (0) | 11 |
+| prologue_caption_3 | DIFF | 48775 (85.1%) | – | 16 | 0/0 (0) | 10 |
+| prologue_caption_4 | DIFF | 41781 (72.9%) | – | 14 | 0/0 (0) | 10 |
+| cliff_dlg_0001_p1 | DIFF | 31398 (54.8%) | – | 35 | 15/24 (3) | 10 |
+| cliff_dlg_0001_p2 | DIFF | 31398 (54.8%) | – | 35 | 15/24 (3) | 10 |
+| cliff_dlg_0002 | DIFF | 31402 (54.8%) | – | 35 | 15/24 (3) | 10 |
+| cliff_dlg_0003_p1 | DIFF | 31414 (54.8%) | – | 35 | 15/24 (3) | 10 |
+| cliff_dlg_0003_p2 | DIFF | 31414 (54.8%) | – | 35 | 15/24 (3) | 10 |
+| cliff_dlg_0004 | DIFF | 31414 (54.8%) | – | 35 | 15/24 (3) | 10 |
+| cliff_dlg_0005 | DIFF | 31278 (54.5%) | – | 35 | 15/24 (3) | 10 |
+| mode7_march_0600 | DIFF | 54098 (94.3%) | – | 35 | 127/3 (0) | 180 |
+| mode7_march_2400 | DIFF | 54814 (95.6%) | – | 35 | 122/3 (0) | 180 |
+| narshe_dlg_000B | DIFF | 31135 (54.3%) | – | 14 | 15/24 (3) | 11 |
+| narshe_control | DIFF | 1732 (3.0%) | – | 14 | 5/8 (1) | 11 |
+| menu_main | DIFF | 53314 (93.0%) | – | 16 | 49/76 (0) | 195 |
+| menu_item | DIFF | 53972 (94.1%) | – | 16 | 3/1 (0) | 195 |
+| menu_char_select | NOT REACHED | 53944 (94.1%) | – | 17 | 50/26 (0) | 195 |
+| menu_skills | NOT REACHED | 53755 (93.7%) | – | 18 | 1/26 (0) | 195 |
+| menu_equip | DIFF | 53592 (93.5%) | – | 17 | 14/26 (0) | 195 |
+| menu_relic | DIFF | 52544 (91.6%) | – | 17 | 14/26 (0) | 195 |
+| menu_status | DIFF | 52728 (92.0%) | – | 17 | 13/25 (2) | 195 |
+| menu_config | DIFF | 52431 (91.4%) | – | 17 | 1/1 (0) | 195 |
+| narshe_dlg_000D | NOT REACHED | 49222 (85.8%) | – | 25 | 9/26 (0) | 111 |
+| battle_command_1 | NOT REACHED | 13362 (23.3%) | – | 31 | 24/26 (0) | 186 |
+| battle_magitek_list | NOT REACHED | 21718 (37.9%) | – | 32 | 24/26 (0) | 188 |
+| battle_target_select | NOT REACHED | 21840 (38.1%) | – | 31 | 24/26 (0) | 188 |
+| battle_command_2 | NOT REACHED | 13551 (23.6%) | – | 31 | 24/26 (0) | 188 |
+| battle_victory | DIFF | 16916 (29.5%) | – | 32 | 18/24 (0) | 187 |
+| narshe_after_battle | DIFF | 36332 (63.4%) | (0,-6) → 4869/55808 | 26 | 5/8 (1) | 11 |
 
 ### Script steps this engine could not follow
 
@@ -107,21 +107,12 @@ standard; the flag only explains what kind of work a difference needs.
 | `state.party[2].helmet` | `105` | `255` | prologue_caption_1 +29 more |
 | `state.party[2].armor` | `132` | `255` | prologue_caption_1 +29 more |
 | `state.items` | `[]` | `[[232, 2]]` | prologue_caption_1 +28 more |
-| `field.bg1_scroll[0]` | `176` | `168` | prologue_caption_1 |
-| `field.bg1_scroll[1]` | `46` | `20` | prologue_caption_1 |
-| `field.bg2_scroll[0]` | `136` | `42` | prologue_caption_1 |
-| `field.bg2_scroll[1]` | `23` | `5` | prologue_caption_1 |
-| `field.bg1_scroll[0]` | `496` | `488` | prologue_caption_2 +3 more |
-| `field.bg1_scroll[1]` | `718` | `719` | prologue_caption_2 |
-| `field.bg2_scroll[0]` | `496` | `488` | prologue_caption_2 +3 more |
-| `field.bg2_scroll[1]` | `718` | `719` | prologue_caption_2 |
-| `field.bg1_scroll[0]` | `0` | `-8` | prologue_caption_3 |
-| `field.bg1_scroll[1]` | `304` | `297` | prologue_caption_3 |
-| `field.bg2_scroll[0]` | `0` | `-8` | prologue_caption_3 |
-| `field.bg2_scroll[1]` | `304` | `297` | prologue_caption_3 |
-| `field.bg1_scroll[0]` | `64` | `56` | prologue_caption_4 |
-| `field.bg2_scroll[0]` | `44` | `14` | prologue_caption_4 |
-| `field.bg2_scroll[1]` | `28` | `0` | prologue_caption_4 |
+| `field.bg1_scroll[1]` | `46` | `43` | prologue_caption_1 |
+| `field.bg2_scroll[1]` | `23` | `22` | prologue_caption_1 |
+| `field.bg1_scroll[1]` | `718` | `742` | prologue_caption_2 |
+| `field.bg2_scroll[1]` | `718` | `742` | prologue_caption_2 |
+| `field.bg1_scroll[1]` | `304` | `320` | prologue_caption_3 |
+| `field.bg2_scroll[1]` | `304` | `320` | prologue_caption_3 |
 | `state.party[0].slot` | `0` | `14` | cliff_dlg_0001_p1 +8 more |
 | `state.party[0].name` | `"?????"` | `"WEDGE"` | cliff_dlg_0001_p1 +8 more |
 | `state.party[0].level` | `3` | `1` | cliff_dlg_0001_p1 +8 more |
@@ -143,28 +134,13 @@ standard; the flag only explains what kind of work a difference needs.
 | `state.party[1].speed` | `35` | `36` | cliff_dlg_0001_p1 +8 more |
 | `state.party[1].stamina` | `46` | `45` | cliff_dlg_0001_p1 +8 more |
 | `state.party[1].mag_pwr` | `29` | `28` | cliff_dlg_0001_p1 +8 more |
-| `field.bg1_scroll[0]` | `32` | `72` | cliff_dlg_0001_p1 +6 more |
-| `field.bg1_scroll[1]` | `80` | `73` | cliff_dlg_0001_p1 +6 more |
-| `field.bg2_scroll[0]` | `36` | `18` | cliff_dlg_0001_p1 +6 more |
-| `field.bg2_scroll[1]` | `48` | `18` | cliff_dlg_0001_p1 +6 more |
-| `field.player_px[0]` | `144` | `176` | cliff_dlg_0001_p1 +5 more |
-| `field.player_px[1]` | `192` | `112` | cliff_dlg_0001_p1 +5 more |
-| `field.player_tile[0]` | `9` | `11` | cliff_dlg_0001_p1 +5 more |
-| `field.player_tile[1]` | `12` | `7` | cliff_dlg_0001_p1 +5 more |
-| `field.player_px[0]` | `160` | `176` | cliff_dlg_0004 |
-| `field.player_tile[0]` | `10` | `11` | cliff_dlg_0004 |
-| `field.player_px[1]` | `272` | `112` | cliff_dlg_0005 |
-| `field.player_tile[1]` | `17` | `7` | cliff_dlg_0005 |
-| `field.bg1_scroll[1]` | `688` | `677` | narshe_dlg_000B |
-| `field.bg2_scroll[1]` | `688` | `677` | narshe_dlg_000B |
-| `field.player_px[1]` | `800` | `812` | narshe_dlg_000B |
-| `field.bg1_scroll[1]` | `672` | `649` | narshe_control |
-| `field.bg2_scroll[1]` | `672` | `649` | narshe_control |
 | `state.game_time[1]` | `2` | `3` | menu_main +5 more |
-| `state.game_time[2]` | `4` | `26` | menu_main +1 more |
+| `state.game_time[2]` | `4` | `25` | menu_main |
+| `state.game_time[2]` | `4` | `26` | menu_item |
 | `probe.menu_state` | `"main_char_select"` | `"skills"` | menu_char_select |
-| `state.game_time[2]` | `8` | `37` | menu_char_select +1 more |
+| `state.game_time[2]` | `8` | `36` | menu_char_select |
 | `probe.menu_cursor` | `1` | `0` | menu_skills |
+| `state.game_time[2]` | `8` | `37` | menu_skills |
 | `state.party[0].mp` | `24` | `20` | menu_skills +11 more |
 | `state.game_time[2]` | `10` | `48` | menu_equip |
 | `state.game_time[2]` | `13` | `59` | menu_relic |
@@ -205,8 +181,8 @@ standard; the flag only explains what kind of work a difference needs.
 | `state.party[2].hp` | `70` | `81` | narshe_after_battle |
 | `state.party[2].mp` | `0` | `4` | narshe_after_battle |
 | `state.items[0][1]` | `1` | `2` | narshe_after_battle |
-| `field.bg1_scroll[1]` | `496` | `479` | narshe_after_battle |
-| `field.bg2_scroll[1]` | `496` | `479` | narshe_after_battle |
+| `field.bg1_scroll[1]` | `496` | `502` | narshe_after_battle |
+| `field.bg2_scroll[1]` | `496` | `502` | narshe_after_battle |
 | `field.player_px[1]` | `608` | `614` | narshe_after_battle |
 
 ### Not checked (engine does not expose these fields)
@@ -223,6 +199,47 @@ standard; the flag only explains what kind of work a difference needs.
 - `state.party[2].actor`
 - `state.party[2].status`
 <!-- END GENERATED BASELINE -->
+
+## Notes on the current baseline
+
+### Field camera (ported; no scene is MATCH yet)
+
+Ported from the disassembly: the scroll position `$5C/$60` and its registers (`UpdateScrollHDMA`,
+field/hdma.asm), map-load centring (`CalcScrollRange`, field/scroll.asm; `InitScrollPos`,
+field/map.asm), scrolling with the party object (`UpdateScrollRate`, field/obj.asm), BG2 parallax
+(`CalcParallaxRate`), object screen positions (`DrawObjNoVehicle` / `DrawMagitek`), object speeds
+(`ObjMoveMult`, read from the ROM), and the scanline numbering of the PPU (output row `y` shows
+BG row `VOFS + y + 1`).
+
+What the harness shows for the field scenes (the last column is read off the difference images
+in `target/ref-compare/`; none of it has been traced to a routine yet):
+
+| Scenes | `field.*` state | Pixels still differing | What the remaining pixels are |
+|---|---|---|---|
+| narshe_control | identical | 1,732 | animated map tiles (wheel, steam) and sprite animation frames |
+| cliff_dlg_0001 … 0005 | identical | about 31,400 | the dialogue window (real: top of the screen; ours: bottom, different line breaks) and sprite frames |
+| narshe_dlg_000B | identical | 31,135 | the dialogue window, as above |
+| prologue_caption_4 | identical | 41,781 | not diagnosed yet |
+| prologue_caption_1 … 3 | vertical scroll differs by 3, 24 and 16 | about 48,000 | see below |
+| narshe_after_battle | scroll and player y differ by 6 | 36,332 | see below |
+
+Known causes of the state that still differs:
+
+- **Captions 1–3.** These scenes are captured while the screen is panning, 40 frames after the
+  caption text stops changing. A frame-by-frame trace of both sides shows the same pan speed
+  (0.5 pixel per frame) and the same BG2 relation, but this engine starts the first pan about 102
+  frames earlier and reveals text at an invented rate. The difference is event and dialogue
+  timing, not scroll arithmetic.
+- **narshe_after_battle.** The battle starts with this engine's party 6 pixels into a tile; the
+  real party moves one whole tile per step. Player movement is still free-pixel here.
+
+Not ported yet in this area (none of it is exercised by a scene that could verify it):
+
+- Screen shake (event command `$7F` flags) does nothing; it used to move the scroll position.
+- Object `$31` (party slot 0) in object scripts is not resolved to the current party object.
+- Event command `$47` (`GetTopChar`) is not ported; `$79` loads a map at a fixed tile.
+- The Magitek walking frame during free movement still uses the old formula.
+- BG3 scrolling and the dialogue window sharing BG3.
 
 ## Not covered yet
 

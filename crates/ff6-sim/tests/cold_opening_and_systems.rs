@@ -140,7 +140,10 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
     let mut kf_mode7_fb: Option<Vec<u8>> = None;
     let mut kf_map19_lit_fb: Option<Vec<u8>> = None;
     let mut kf_battle_fb: Option<Vec<u8>> = None;
-    // Golden state snapshots: (map_id, [party_tx, party_ty], event_pc)
+    // Golden state snapshots: (map_id, saved scroll tile, event_pc). The golden's `party_xy` is
+    // WRAM `$1F66/$1F67` (tools/capture_snes_goldens.py:145), the saved scroll position, which is
+    // not the live party tile: it only changes at a map load and when a battle starts.
+    let saved_scroll_tile = |engine: &Ff6Engine| engine.field.saved_scroll_tile.map(|t| t as i32);
     let mut kf_map23_state: Option<(u16, [i32; 2], u32)> = None;
     let mut kf_map18_state: Option<(u16, [i32; 2], u32)> = None;
     let mut kf_mode7_state: Option<(u16, [i32; 2], u32)> = None;
@@ -199,7 +202,7 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
             kf_map23_fb = Some(engine.framebuffer().to_vec());
             kf_map23_state = Some((
                 engine.field.map_id,
-                [(engine.field.party_x / 16.0).round() as i32, (engine.field.party_y / 16.0).round() as i32],
+                saved_scroll_tile(&engine),
                 cur_pc,
             ));
         }
@@ -221,7 +224,7 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
                 kf_map18_fb = Some(engine.framebuffer().to_vec());
                 kf_map18_state = Some((
                     engine.field.map_id,
-                    [(engine.field.party_x / 16.0).round() as i32, (engine.field.party_y / 16.0).round() as i32],
+                    saved_scroll_tile(&engine),
                     cur_pc,
                 ));
             }
@@ -243,7 +246,7 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
                 kf_mode7_fb = Some(engine.framebuffer().to_vec());
                 kf_mode7_state = Some((
                     engine.field.map_id,
-                    [(engine.field.party_x / 16.0).round() as i32, (engine.field.party_y / 16.0).round() as i32],
+                    saved_scroll_tile(&engine),
                     cur_pc,
                 ));
             } else if engine.field.mode7_march.frame == 120 {
@@ -268,15 +271,19 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
                     map19_fb_walk_end = Some(engine.framebuffer().to_vec());
                 }
             }
+            // The golden frame was taken part-way through the walk up the street, with the party
+            // object at y = 856 and `$60` = 744. Measured by comparing every frame of the walk
+            // with the golden: y = 856 gives MAE 3.07 and its neighbours 857 / 855 give 14.80 /
+            // 16.01. (y = 880 is the map-load tile, where the screen is still fading in.)
             if kf_map19_lit_fb.is_none()
                 && engine.mode == GameMode::Field
                 && cur_pc == 0xCC_9AAD
-                && (engine.field.party_y - 55.0 * 16.0).abs() < 0.5
+                && (engine.field.party_y - 856.0).abs() < 0.5
             {
                 kf_map19_lit_fb = Some(engine.framebuffer().to_vec());
                 kf_map19_state = Some((
                     engine.field.map_id,
-                    [(engine.field.party_x / 16.0).round() as i32, (engine.field.party_y / 16.0).round() as i32],
+                    saved_scroll_tile(&engine),
                     cur_pc,
                 ));
             }
@@ -285,7 +292,7 @@ fn cold_new_game_ca0003_reaches_first_battle_and_matches_snes9x_goldens() {
             kf_battle_fb = Some(engine.framebuffer().to_vec());
             kf_battle_state = Some((
                 engine.field.map_id,
-                [(engine.field.party_x / 16.0).round() as i32, (engine.field.party_y / 16.0).round() as i32],
+                saved_scroll_tile(&engine),
                 0xCA_0000 + engine.event_vm.pc as u32,
             ));
         }

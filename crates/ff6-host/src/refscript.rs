@@ -151,9 +151,9 @@ pub fn game_state(e: &Ff6Engine) -> Value {
 pub fn field_state(e: &Ff6Engine) -> Value {
     let f = &e.field;
     json!({
-        // What this engine hands its PPU as BG scroll, the counterpart of the game's $5C/$60, $64/$68.
-        "bg1_scroll": [e.ppu.bg[0].hofs, e.ppu.bg[0].vofs],
-        "bg2_scroll": [e.ppu.bg[1].hofs, e.ppu.bg[1].vofs],
+        // The game's $5C/$60 and $64/$68.
+        "bg1_scroll": [f.camera_x.floor() as i32, f.camera_y.floor() as i32],
+        "bg2_scroll": [f.bg2_scroll().0, f.bg2_scroll().1],
         "player_px": [f.party_x as i32, f.party_y as i32],
         "player_tile": [(f.party_x / 16.0).floor() as i32, (f.party_y / 16.0).floor() as i32],
     })

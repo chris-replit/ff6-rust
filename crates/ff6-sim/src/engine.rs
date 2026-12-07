@@ -781,20 +781,27 @@ impl Ff6Engine {
             } else {
                 self.tick_field_walk_input();
             }
-        } else if let Some(cam) = self.event_vm.actors.get(0x30).filter(|a| a.is_busy()) {
-            self.field.center_camera_on(cam.x, cam.y);
         } else if self.event_vm.party_in_magitek {
-            if let Some(p0) = self.event_vm.actors.first().filter(|a| a.is_busy()) {
-                if self.field.map_id != 18 {
-                    self.field.party_x = p0.x;
-                    self.field.party_y = p0.y;
-                }
-                self.field.center_camera_on(p0.x, p0.y);
+            if let Some(p) = self.event_vm.actors.get(self.event_vm.party_obj as usize).filter(|a| a.is_busy()) {
+                self.field.party_x = p.x;
+                self.field.party_y = p.y;
             }
-        } else if let Some(lead) = self.event_vm.actors.first() {
-            if lead.visible && (lead.x != 0.0 || lead.y != 0.0) {
-                self.field.center_camera_on(lead.x, lead.y);
+        }
+        self.scroll_with_objects();
+    }
+
+    /// Move the screen with this frame's object movement. Port of `UpdateScrollRate`
+    /// (field/obj.asm:5430-5475): while the screen is locked (`$0559`, event commands `$38` / `$39`)
+    /// it takes the camera object's speed with no limits; otherwise it takes the party object's
+    /// speed for as long as the party tile is inside the scroll limits. Nothing else moves it.
+    fn scroll_with_objects(&mut self) {
+        if self.event_vm.screen_locked {
+            if let Some(cam) = self.event_vm.actors.get(0x30) {
+                self.field.camera_x += cam.step_dx;
+                self.field.camera_y += cam.step_dy;
             }
+        } else if let Some(p) = self.event_vm.actors.get(self.event_vm.party_obj as usize) {
+            self.field.scroll_with_party(p.x - p.step_dx, p.y - p.step_dy, p.x, p.y);
         }
     }
 
@@ -845,6 +852,7 @@ impl Ff6Engine {
                 } else {
                     0.0
                 };
+                let (prev_x, prev_y) = (self.field.party_x, self.field.party_y);
                 self.field.party_x = next_x;
                 self.field.party_y = (next_y + stair_dy).max(0.0);
                 if entered_new_tile {
@@ -855,7 +863,10 @@ impl Ff6Engine {
                     }
                 }
                 self.steps += 1;
-                self.field.center_camera_on(self.field.party_x, self.field.party_y);
+                // `UpdateScrollRate` ignores the party object while the screen is locked (field/obj.asm:5430-5433)
+                if !self.event_vm.screen_locked {
+                    self.field.scroll_with_party(prev_x, prev_y, self.field.party_x, self.field.party_y);
+                }
             }
             // Check real ROM MapEventTrigger tiles ($C4/0000) for current map
             let tx = (self.field.party_x / 16.0).round() as u8;
@@ -1221,7 +1232,15 @@ impl Ff6Engine {
                 if let Some(p0) = self.event_vm.actors.first_mut() {
                     p0.x = x as f32 * 16.0;
                     p0.y = y as f32 * 16.0;
-                    p0.speed = 0.5; // Reset actor speed to SNES default slow ($C1 = 0.5 px/frame)
+                }
+                // The map load puts the party object (`$0803`) on the entry tile and
+                // `InitPlayerObj` sets its speed to 2 (field/init.asm:413, field/player.asm:49-67).
+                let party_speed = crate::event_vm::obj_speed_px(&self.rom, 2);
+                let party_obj = self.event_vm.party_obj as usize;
+                if let Some(p) = self.event_vm.actors.get_mut(party_obj) {
+                    p.x = x as f32 * 16.0;
+                    p.y = y as f32 * 16.0;
+                    p.speed = party_speed;
                 }
                 if let Some(cam) = self.event_vm.actors.get_mut(0x30) {
                     cam.x = x as f32 * 16.0;
@@ -1262,6 +1281,8 @@ impl Ff6Engine {
                 let is_magitek = self.event_vm.party_in_magitek;
                 self.battle.start_formation(&self.rom, form_id, self.party.clone(), is_magitek);
                 self.battle.upload_battle_bg(&self.rom, &mut self.ppu, self.field.battle_bg);
+                // EventCmd_4d saves the scroll centre tile `$0541` to `$1F66` (field/event.asm:1749-1750).
+                self.field.saved_scroll_tile = self.field.scroll_tile();
                 self.field.dialog = None;
                 self.mode = GameMode::Battle;
                 // Exact `field/battle.asm:28-32`: play SFX::BATTLE_SFX ($C0/C0F7) unless bit 6 ($40) of $078a disables it
@@ -1505,18 +1526,20 @@ impl Ff6Engine {
             VmEffect::MoveParty { x, y } => {
                 self.field.party_x = (x as f32) * 16.0;
                 self.field.party_y = (y as f32) * 16.0;
-                if !self.event_vm.screen_locked {
-                    self.field.center_camera_on(self.field.party_x, self.field.party_y);
+                // EventCmd_7e re-loads the same map at the new position (field/event.asm:1451-1509),
+                // so the screen is placed as on any map load, locked or not.
+                let party_obj = self.event_vm.party_obj as usize;
+                if let Some(p) = self.event_vm.actors.get_mut(party_obj) {
+                    p.x = self.field.party_x;
+                    p.y = self.field.party_y;
                 }
+                self.field.center_camera_on(self.field.party_x, self.field.party_y);
             }
             VmEffect::ShakeScreen { flags } => {
-                let amp = ((flags & 0x03) as f32 + 1.0) * 2.0;
-                if (flags & 0x80) != 0 {
-                    self.field.camera_y += amp;
-                } else {
-                    self.field.camera_x += amp;
-                }
-                self.log("shake_screen", format!("Screen shake flags=0x{flags:02X}"));
+                // Not implemented. The game keeps the shake in `$7F` and adds it to the scroll
+                // registers and sprite positions each frame without changing `$5C` / `$60`
+                // (field/hdma.asm:945-990, field/obj.asm:1373); it must not move the scroll position.
+                self.log("shake_screen", format!("Screen shake flags=0x{flags:02X} (not implemented)"));
             }
             VmEffect::SetMosaic(val) => {
                 self.field.mosaic_reg = val;

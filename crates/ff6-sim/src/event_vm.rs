@@ -145,8 +145,24 @@ pub struct EventActor {
     pub jump_frames: u8,
     #[serde(default)]
     pub jump_height: u8,
+    /// Movement applied by the last `tick` (pixels). Position changes made by `$D5` / `$D7` or a
+    /// map load are not movement and leave it at zero, as they leave the object's speed
+    /// (`$0871` / `$0873`) at zero.
     #[serde(default)]
-    pub scroll_focus: bool,
+    pub step_dx: f32,
+    #[serde(default)]
+    pub step_dy: f32,
+}
+
+/// `ObjMoveMult` (`$C0/7ECA`, field/obj.asm:5523): speed multiplier for each object speed.
+const OBJ_MOVE_MULT_ADDR: u32 = 0xC0_7ECA;
+
+/// Pixels per frame for an object speed. `CalcObjMoveDir` (field/obj.asm:5486-5521) multiplies
+/// the direction's rate, `$40` for a straight move (`ObjMoveRateH` / `ObjMoveRateV`), by
+/// `ObjMoveMult[speed]`; the result is in 1/256 pixel.
+pub fn obj_speed_px(rom: &Rom, speed: u8) -> f32 {
+    let mult = rom.hirom_u8(OBJ_MOVE_MULT_ADDR + speed as u32).expect("ObjMoveMult is inside the ROM");
+    mult as f32 * 64.0 / 256.0
 }
 
 impl EventActor {
@@ -172,7 +188,8 @@ impl EventActor {
             vehicle: 0,
             jump_frames: 0,
             jump_height: 0,
-            scroll_focus: false,
+            step_dx: 0.0,
+            step_dy: 0.0,
         }
     }
 
@@ -182,13 +199,18 @@ impl EventActor {
 
     /// Advance this actor's movement queue by 1 frame (60 FPS), matching `ExecObjScript` (`field/obj.asm:4413`).
     /// Returns `Some(event_pc)` if `$F9` jumps to an event script.
-    pub fn tick(&mut self, event_bits: &mut [u8], rng_state: &mut u32) -> Option<usize> {
+    /// `party_pos` is the position of the party object (`$0803`) before this frame's updates.
+    pub fn tick(&mut self, rom: &Rom, event_bits: &mut [u8], rng_state: &mut u32, party_pos: (f32, f32)) -> Option<usize> {
+        self.step_dx = 0.0;
+        self.step_dy = 0.0;
         if self.jump_frames > 0 {
             self.jump_frames -= 1;
         }
         if self.move_frames_left > 0 {
             self.x += self.move_dx;
             self.y += self.move_dy;
+            self.step_dx = self.move_dx;
+            self.step_dy = self.move_dy;
             self.move_frames_left -= 1;
             return None;
         }
@@ -237,13 +259,8 @@ impl EventActor {
                     self.move_frames_left = frames.max(1);
                     return None;
                 }
-                // Exact SNES `field/obj.asm` speed presets ($C0..$C5)
-                0xC0 => self.speed = 0.25,
-                0xC1 => self.speed = 0.5,
-                0xC2 => self.speed = 1.0,
-                0xC3 => self.speed = 2.0,
-                0xC4 => self.speed = 4.0,
-                0xC5 => self.speed = 0.25,
+                // $C0..$C5: object speed 0..5 (field/obj.asm:4527-4533)
+                0xC0..=0xC5 => self.speed = obj_speed_px(rom, cmd - 0xC0),
                 // $C6 / $C7: enable / disable walking animation
                 0xC6 => self.walk_anim = true,
                 0xC7 => self.walk_anim = false,
@@ -277,9 +294,10 @@ impl EventActor {
                         self.queue_idx += 2;
                     }
                 }
-                // $D7: scroll camera to object (1 byte)
+                // $D7: move the object to the party object's position (`ObjCmd_d7`, field/obj.asm:4916-4932)
                 0xD7 => {
-                    self.scroll_focus = true;
+                    self.x = party_pos.0;
+                    self.y = party_pos.1;
                 }
                 // $DC / $DD: jump low / jump high (1 byte)
                 0xDC => {
@@ -415,6 +433,10 @@ pub struct EventVm {
     /// Camera lock (`$38` lock / `$39` unlock) and user-control flag (`$3A`/`$3B`).
     #[serde(default)]
     pub screen_locked: bool,
+    /// Object in party slot 0 (`$07FB`), which `sort_obj_work` makes the party object `$0803`
+    /// (field/obj.asm:3723-3763). Set by event command `$3C` (field/event.asm:596-622).
+    #[serde(default)]
+    pub party_obj: u8,
     #[serde(default)]
     pub user_controlled: bool,
     /// Parent map (`$6C`) for returning to overworld / outer room.
@@ -459,6 +481,7 @@ impl EventVm {
             event_vars: [0u16; 16],
             timers: [EventTimer::default(); 4],
             screen_locked: false,
+            party_obj: 0,
             user_controlled: false,
             parent_map: None,
             active_party_id: 1,
@@ -580,8 +603,9 @@ impl EventVm {
 
         // Always tick active actor movement queues (`ExecObjScript`)
         let mut queue_jump: Option<usize> = None;
+        let party_pos = self.actors.get(self.party_obj as usize).map(|a| (a.x, a.y)).unwrap_or((0.0, 0.0));
         for actor in &mut self.actors {
-            if let Some(target_pc) = actor.tick(&mut self.event_bits, &mut self.rng_state) {
+            if let Some(target_pc) = actor.tick(rom, &mut self.event_bits, &mut self.rng_state, party_pos) {
                 queue_jump = Some(target_pc);
             }
         }
@@ -726,6 +750,10 @@ impl EventVm {
                     }
                     self.party_char_mask = mask;
                     self.available_char_mask |= mask;
+                    // EventCmd_3c stores the slot 0 character's object in `$07FB` (field/event.asm:601-602)
+                    if c[0] < 16 {
+                        self.party_obj = c[0];
+                    }
                     self.pc += 5;
                     effects.push(VmEffect::SetParty(c));
                 }

@@ -1,6 +1,5 @@
 use crate::registers::*;
 use ff6_rom::codec::gfx::bgr555_to_rgba;
-use ff6_rom::field::MapParallax;
 
 /// Full 256×224 scanline SNES S-PPU model.
 pub struct SPpu {
@@ -106,54 +105,6 @@ impl SPpu {
     pub fn set_mode7_pixel(&mut self, tile_id: u8, px: usize, py: usize, color_idx: u8) {
         let idx = ((tile_id as usize) << 6) | ((py & 7) << 3) | (px & 7);
         self.vram[idx] = (self.vram[idx] & 0x00FF) | ((color_idx as u16) << 8);
-    }
-
-    /// Apply `map_parallax.bin` scroll multipliers (`1/16` fixed-point) and auto-scroll speeds to BG2 & BG3.
-    pub fn apply_map_parallax(
-        &mut self,
-        cam_x: i32,
-        cam_y: i32,
-        parallax: &MapParallax,
-        bg2_shift: [i8; 2],
-        bg3_shift: [i8; 2],
-        frame: i32,
-    ) {
-        self.bg[0].hofs = cam_x;
-        self.bg[0].vofs = cam_y;
-        self.bg[1].hofs = ((cam_x * parallax.bg2_mult_x as i32) >> 4)
-            + (bg2_shift[0] as i32) * 16
-            + ((parallax.bg2_speed_x as i32 * frame) >> 2);
-        self.bg[1].vofs = ((cam_y * parallax.bg2_mult_y as i32) >> 4)
-            + (bg2_shift[1] as i32) * 16
-            + ((parallax.bg2_speed_y as i32 * frame) >> 2);
-        self.bg[2].hofs = ((cam_x * parallax.bg3_mult_x as i32) >> 4)
-            + (bg3_shift[0] as i32) * 16
-            + ((parallax.bg3_speed_x as i32 * frame) >> 2);
-        self.bg[2].vofs = ((cam_y * parallax.bg3_mult_y as i32) >> 4)
-            + (bg3_shift[1] as i32) * 16
-            + ((parallax.bg3_speed_y as i32 * frame) >> 2);
-    }
-
-    /// Compute camera position with independent per-axis wrapping/clamping (`width == 0` wraps X, `height == 0` wraps Y).
-    pub fn clamp_camera_per_axis(
-        cam_x: i32,
-        cam_y: i32,
-        map_width_tiles: u8,
-        map_height_tiles: u8,
-    ) -> (i32, i32) {
-        let out_x = if map_width_tiles == 0 {
-            cam_x
-        } else {
-            let max_x = ((map_width_tiles as i32) * 16 - SCREEN_WIDTH as i32).max(0);
-            cam_x.clamp(0, max_x)
-        };
-        let out_y = if map_height_tiles == 0 {
-            cam_y
-        } else {
-            let max_y = ((map_height_tiles as i32) * 16 - SCREEN_HEIGHT as i32).max(0);
-            cam_y.clamp(0, max_y)
-        };
-        (out_x, out_y)
     }
 
     /// Render a full 256×224 RGBA8888 frame scanline-by-scanline.
@@ -409,7 +360,10 @@ impl SPpu {
         let map_h_px = (if cfg.map_tall { 64 } else { 32 }) * tile_px;
 
         let wx = (sx as i32 + hofs).rem_euclid(map_w_px) as usize;
-        let wy = (sy as i32 + vofs).rem_euclid(map_h_px) as usize;
+        // Output row 0 is scanline 1 (scanline 0 is never displayed), so the row fetched for
+        // output row `y` is `VOFS + y + 1`. Measured against snes9x: with BG1VOFS = 672 the top
+        // output row of the Narshe field shows map row 673 (docs/ACCURACY.md, narshe_control).
+        let wy = (sy as i32 + 1 + vofs).rem_euclid(map_h_px) as usize;
 
         let tile_x = wx / (tile_px as usize);
         let tile_y = wy / (tile_px as usize);
@@ -524,7 +478,9 @@ impl SPpu {
 
     fn sample_mode7_pixel(&self, x: usize, y: usize, m7: &Mode7State) -> Option<u8> {
         let sx = if (m7.sel & 0x01) != 0 { (255 - x) as i32 } else { x as i32 };
-        let sy = if (m7.sel & 0x02) != 0 { (255 - y) as i32 } else { y as i32 };
+        // Same scanline numbering as the tiled BG modes: output row `y` is scanline `y + 1`.
+        let line = y + 1;
+        let sy = if (m7.sel & 0x02) != 0 { (255 - line) as i32 } else { line as i32 };
 
         let dx = sx + m7.hofs as i32 - m7.center_x as i32;
         let dy = sy + m7.vofs as i32 - m7.center_y as i32;

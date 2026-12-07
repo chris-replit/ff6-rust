@@ -107,7 +107,8 @@ fn hardware_mosaic_2106_samples_blocks() {
     ppu.tm = LAYER_BG1;
     ppu.cgram[1] = 0x7FFF; // white
     ppu.cgram[2] = 0x001F; // red
-    ppu.bg[0] = BgLayerConfig { map_base: 0x0000, chr_base: 0x1000, ..Default::default() };
+    // Output row 0 is scanline 1 and shows BG row `VOFS + 1`, so VOFS = -1 puts tile row 0 there.
+    ppu.bg[0] = BgLayerConfig { map_base: 0x0000, chr_base: 0x1000, vofs: -1, ..Default::default() };
 
     // Tile #1: pixel (0,0) = color 1 (white), all other pixels = color 2 (red)
     for row in 0..8 {
@@ -176,22 +177,4 @@ fn mode7_affine_and_per_scanline_perspective_hdma() {
     let top_transitions: usize = (1..256).filter(|&x| pixel(&fb, x, 10) != pixel(&fb, x - 1, 10)).count();
     let bot_transitions: usize = (1..256).filter(|&x| pixel(&fb, x, 210) != pixel(&fb, x - 1, 210)).count();
     assert!(top_transitions > bot_transitions, "Mode 7 perspective HDMA should shrink tiles near horizon (top={top_transitions}, bot={bot_transitions})");
-}
-
-#[test]
-fn map18_parallax_and_independent_axis_wrap() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vanilla/ff3.sfc");
-    let rom = Rom::from_file(path).unwrap();
-    let map18 = MapProp::decode(&rom, 18).unwrap();
-    let parallax = MapParallax::decode(&rom, map18.parallax_mode as usize).unwrap();
-
-    // Map 18 (Narshe Cliffs): width=0 wraps X freely, height=23 clamps Y!
-    let (cx, cy) = SPpu::clamp_camera_per_axis(-100, 999, map18.width, map18.height);
-    assert_eq!(cx, -100, "X must wrap freely when width == 0");
-    assert_eq!(cy, 23 * 16 - SCREEN_HEIGHT as i32, "Y must clamp when height == 23");
-
-    let mut ppu = SPpu::new();
-    ppu.apply_map_parallax(160, 80, &parallax, map18.bg2_shift, map18.bg3_shift, 0);
-    assert_eq!(ppu.bg[0].hofs, 160);
-    assert_ne!(ppu.bg[1].hofs, 160, "BG2 parallax mode 2 must differ from BG1 scroll");
 }

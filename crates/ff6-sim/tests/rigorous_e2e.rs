@@ -1166,7 +1166,7 @@ fn phase16_event_vm_actor_queues_and_bank_c0_story_opcodes() {
         0xC8, 0x03,       // layer priority = 3
         0xC9, 0x01,       // vehicle = Chocobo
         0xD5, 0x05, 0x07, // teleport to (5*16, 7*16) = (80, 112)
-        0xD7,             // scroll camera to this actor
+        0xD7,             // move to the party object's position (`ObjCmd_d7`)
         0xE1, 0x0A,       // set event bit 0x000A
         0xE2, 0x03,       // set event bit 0x0103
         0xE4, 0x0A,       // clear event bit 0x000A
@@ -1174,20 +1174,21 @@ fn phase16_event_vm_actor_queues_and_bank_c0_story_opcodes() {
         0xDC,             // jump low (16 frames, height 8)
         0xFF,             // end
     ];
-    let jumped = actor.tick(&mut event_bits, &mut rng);
+    let party_pos = (48.0, 64.0);
+    let jumped = actor.tick(&rom, &mut event_bits, &mut rng, party_pos);
     assert!(jumped.is_none());
     assert!(!actor.walk_anim);
     assert_eq!(actor.layer_prio, 3);
     assert_eq!(actor.vehicle, 1);
-    assert_eq!((actor.x, actor.y), (80.0, 112.0));
-    assert!(actor.scroll_focus);
+    assert_eq!((actor.x, actor.y), party_pos, "$D7 must move the object to the party object's position");
+    assert_eq!((actor.step_dx, actor.step_dy), (0.0, 0.0), "$D5 / $D7 are not movement");
     assert_eq!((event_bits[0x0A >> 3] & (1 << (0x0A & 7))), 0, "$E4 must clear bit 0x000A");
     assert_ne!((event_bits[0x103 >> 3] & (1 << (0x103 & 7))), 0, "$E2 must set bit 0x0103");
     assert_eq!(actor.move_frames_left, 8, "$E0 0x02 must pause 8 frames");
     for _ in 0..8 {
-        actor.tick(&mut event_bits, &mut rng);
+        actor.tick(&rom, &mut event_bits, &mut rng, party_pos);
     }
-    actor.tick(&mut event_bits, &mut rng);
+    actor.tick(&rom, &mut event_bits, &mut rng, party_pos);
     assert_eq!(actor.jump_height, 8, "$DC must trigger low jump");
     assert!(actor.jump_frames > 0);
 

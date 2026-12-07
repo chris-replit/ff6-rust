@@ -220,8 +220,30 @@ pub struct FieldState {
     pub map_height_px: i32,
     pub wrap_x: bool,
     pub wrap_y: bool,
+    /// BG1 scroll position, the game's `$5C` / `$60` (pixels). The registers are derived from it:
+    /// `BG1HOFS = $5C - 8`, `BG1VOFS = $60` (`UpdateScrollHDMA`, field/hdma.asm:967-990).
     pub camera_x: f32,
     pub camera_y: f32,
+    /// Saved scroll position `$1F66` / `$1F67` (tiles): the party tile limited by
+    /// `CalcScrollRange` at a map load (field/scroll.asm:245-285), and the scroll centre tile
+    /// `$0541/$0542` when an event battle starts (field/event.asm:1749-1750).
+    #[serde(default)]
+    pub saved_scroll_tile: [u8; 2],
+    /// Map width / height in tiles from the map properties (`$053E` / `$053F`).
+    #[serde(default)]
+    pub map_size: [u8; 2],
+    /// BG2 shift from the map properties (`$0532` / `$0533`, in tiles).
+    #[serde(default)]
+    pub bg2_shift: [u8; 2],
+    /// BG2 scroll multipliers (`$0553` / `$0554`, BG2 pixels per 16 BG1 pixels).
+    #[serde(default)]
+    pub bg2_mult: [u8; 2],
+    /// BG2 event scroll speed (`$054B` / `$054D`, 1/256 pixel per frame).
+    #[serde(default)]
+    pub bg2_event_speed: [i32; 2],
+    /// BG2 scroll accumulated from `bg2_event_speed` since the map was loaded (1/256 pixel).
+    #[serde(default)]
+    pub bg2_event_scroll: [i32; 2],
     pub party_x: f32,
     pub party_y: f32,
     pub party_facing: u8,
@@ -297,6 +319,12 @@ impl Default for FieldState {
             wrap_y: false,
             camera_x: 0.0,
             camera_y: 0.0,
+            saved_scroll_tile: [0, 0],
+            map_size: [0, 0],
+            bg2_shift: [0, 0],
+            bg2_mult: [16, 16],
+            bg2_event_speed: [0, 0],
+            bg2_event_scroll: [0, 0],
             party_x: 128.0,
             party_y: 112.0,
             party_facing: 2,
@@ -367,6 +395,15 @@ impl FieldState {
         if let Ok(prop) = MapProp::decode(rom, map_id as usize) {
             self.wrap_x = prop.width == 0;
             self.wrap_y = prop.height == 0;
+            self.map_size = [prop.width, prop.height];
+            self.bg2_shift = [prop.bg2_shift[0] as u8, prop.bg2_shift[1] as u8];
+            // InitParallax (field/scroll.asm:121-193): event scroll speed = signed speed byte << 4
+            // (1/256 pixel per frame); the multipliers are used as they are.
+            let par = MapParallax::decode(rom, prop.parallax_mode as usize)
+                .expect("map property parallax mode indexes the MapParallax table");
+            self.bg2_mult = [par.bg2_mult_x, par.bg2_mult_y];
+            self.bg2_event_speed = [(par.bg2_speed_x as i32) << 4, (par.bg2_speed_y as i32) << 4];
+            self.bg2_event_scroll = [0, 0];
             self.bg1_width_tiles = 16usize << (prop.bg1_size[0] & 3);
             self.bg1_height_tiles = 16usize << (prop.bg1_size[1] & 3);
             self.map_width_px = if prop.width == 0 {
@@ -409,16 +446,102 @@ impl FieldState {
         }
     }
 
-    /// Independent per-axis camera wrapping/clamping matching `InitScrollPos` + `UpdateBGScroll`:
-    /// Centers the 16x24 party sprite on the 256x224 SNES screen (`BG1HOFS = party_x - 120`, `BG1VOFS = party_y - 135`).
-    pub fn center_camera_on(&mut self, target_x: f32, target_y: f32) {
-        let raw_x = (target_x - 120.0).round() as i32;
-        let raw_y = (target_y - 135.0).round() as i32;
-        let w_tiles = if self.wrap_x { 0 } else { (self.map_width_px / 16).clamp(16, 255) as u8 };
-        let h_tiles = if self.wrap_y { 0 } else { (self.map_height_px / 16).clamp(14, 255) as u8 };
-        let (cx, cy) = SPpu::clamp_camera_per_axis(raw_x, raw_y, w_tiles, h_tiles);
-        self.camera_x = cx as f32;
-        self.camera_y = cy as f32;
+    /// Limits of the BG1 scroll centre tile, `$062C..$062F` as `(min_x, max_x, min_y, max_y)`.
+    /// Port of `CalcScrollRange` (field/scroll.asm:245-267): a map whose width and height are
+    /// both zero has no limits; otherwise x is limited to `8..=width-7` and y to `7..=height-7`
+    /// (8-bit arithmetic, so a width of 0 with a non-zero height gives a maximum of 249).
+    pub fn scroll_range(&self) -> (u8, u8, u8, u8) {
+        let [w, h] = self.map_size;
+        if w == 0 && h == 0 {
+            (0, 0xFF, 0, 0xFF)
+        } else {
+            (8, w.wrapping_sub(7), 7, h.wrapping_sub(7))
+        }
+    }
+
+    /// Object position limited to where the scroll centre may be, on one axis (pixels).
+    fn scroll_centre(pos: f32, min: u8, max: u8) -> f32 {
+        // `UpdateScrollRate` skips the test when the maximum is $FF (field/obj.asm:5441-5444).
+        if max == 0xFF || max < min {
+            pos
+        } else {
+            pos.clamp(min as f32 * 16.0, max as f32 * 16.0)
+        }
+    }
+
+    /// Put the screen where a map load puts it for a party object at pixel `(x, y)`.
+    /// `LoadMap` limits the party tile with `CalcScrollRange` to get the centre tile `$0541/$0542`
+    /// (field/init.asm:345-348, field/scroll.asm:268-285) and `InitScrollPos` sets
+    /// `$5C/$60 = (centre - 7) * 16` (field/map.asm:20-33).
+    pub fn center_camera_on(&mut self, x: f32, y: f32) {
+        let (min_x, max_x, min_y, max_y) = self.scroll_range();
+        self.camera_x = Self::scroll_centre(x, min_x, max_x) - 112.0;
+        self.camera_y = Self::scroll_centre(y, min_y, max_y) - 112.0;
+        self.saved_scroll_tile = self.scroll_tile();
+    }
+
+    /// Scroll centre tile `$0541` / `$0542`. `InitScrollPos` sets `$5C/$60 = (centre - 7) * 16`
+    /// (field/map.asm:20-33) and `CalcScrollPos` moves the centre by one each time `$5C/$60`
+    /// crosses a 16-pixel boundary (field/map.asm:2154-2190), so it is `$5C / 16 + 7` in 8 bits.
+    pub fn scroll_tile(&self) -> [u8; 2] {
+        let tile = |cam: f32| ((cam / 16.0).floor() as i32 + 7) as u8;
+        [tile(self.camera_x), tile(self.camera_y)]
+    }
+
+    /// Scroll with a party object that moved from `(x0, y0)` to `(x1, y1)` while the screen is not
+    /// locked. `UpdateScrollRate` (field/obj.asm:5441-5475) gives the screen the party object's
+    /// own speed on each axis for as long as its tile stays inside the scroll limits and stops it
+    /// outside them, so the screen moves by exactly the part of the step that lies inside them.
+    /// It never re-centres: an offset left by an event stays.
+    pub fn scroll_with_party(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        let (min_x, max_x, min_y, max_y) = self.scroll_range();
+        self.camera_x += Self::scroll_centre(x1, min_x, max_x) - Self::scroll_centre(x0, min_x, max_x);
+        self.camera_y += Self::scroll_centre(y1, min_y, max_y) - Self::scroll_centre(y0, min_y, max_y);
+    }
+
+    /// Screen position of an object at map pixel `(x, y)`: the x of its sprites and the y of its
+    /// bottom sprite, `$1E` and `$24` in `DrawObjNoVehicle` (field/obj.asm:1368-1385):
+    /// `x - $5C + 8` and `y - $60 - 1`. The top sprite is 16 lines above. For an object in Magitek
+    /// armour (`DrawMagitek`, field/obj.asm:1586-1604) the armour's left half is at `x - $5C`
+    /// (this x minus 8), its top row at `y - $60 - 25`, its bottom row at `y - $60 - 9` and the
+    /// rider at `y - $60 - 31` (this y minus 24, 8 and 30).
+    fn obj_screen_pos(&self, x: f32, y: f32) -> (i16, i16) {
+        (
+            (x.floor() as i32 - self.camera_x.floor() as i32 + 8) as i16,
+            (y.floor() as i32 - self.camera_y.floor() as i32 - 1) as i16,
+        )
+    }
+
+    /// `BG1HOFS` / `BG1VOFS` as `UpdateScrollHDMA` writes them (field/hdma.asm:967-990):
+    /// `$5C - 8` and `$60`.
+    pub fn bg1_registers(&self) -> (i32, i32) {
+        (self.camera_x.floor() as i32 - 8, self.camera_y.floor() as i32)
+    }
+
+    /// BG2 scroll position `$64` / `$68`.
+    /// `InitScrollPos` (field/map.asm:35-84) sets it to `shift * 16 + multiplier * centre tile - $70`
+    /// limited to the BG2 map size, and `CalcParallaxRate` (field/obj.asm:5330-5425) then moves it
+    /// by `multiplier / 16` of every BG1 movement, which keeps that relation for fractional
+    /// centre positions. The event scroll speed (`$054B/$054D`) is added every frame by
+    /// `CalcScrollPos` (field/map.asm:2155).
+    pub fn bg2_scroll(&self) -> (i32, i32) {
+        let axis = |cam: f32, shift: u8, mult: u8, event: i32, tiles: usize| -> i32 {
+            // Centre position in 1/256 pixel; `multiplier / 16` of it is the BG2 movement.
+            let centre = ((cam + 112.0) * 256.0).floor() as i64;
+            let pos = (shift as i64) * 16 * 256 + centre * (mult as i64) / 16 - 0x70 * 256 + event as i64;
+            let mask = (tiles as i64) * 16 - 1;
+            (pos.div_euclid(256) & mask) as i32
+        };
+        (
+            axis(self.camera_x, self.bg2_shift[0], self.bg2_mult[0], self.bg2_event_scroll[0], self.bg2_width_tiles),
+            axis(self.camera_y, self.bg2_shift[1], self.bg2_mult[1], self.bg2_event_scroll[1], self.bg2_height_tiles),
+        )
+    }
+
+    /// `BG2HOFS` / `BG2VOFS` (field/hdma.asm:946-960): `$64 - 8` and `$68`.
+    pub fn bg2_registers(&self) -> (i32, i32) {
+        let (x, y) = self.bg2_scroll();
+        (x - 8, y)
     }
 
     /// Return the real ROM `MapTileProp` `(low, high)` bytes at metatile `(tx, ty)`.
@@ -535,8 +658,9 @@ impl FieldState {
         self.last_bg1_origin = None;
         self.last_bg2_origin = None;
         if !self.bg1_layout.is_empty() && self.bg1_tileset.len() >= 0x800 {
-            let ox1 = (self.camera_x as i32).div_euclid(16).rem_euclid(self.bg1_width_tiles.max(1) as i32) as usize;
-            let oy1 = (self.camera_y as i32).div_euclid(16).rem_euclid(self.bg1_height_tiles.max(1) as i32) as usize;
+            let (hofs, vofs) = self.bg1_registers();
+            let ox1 = hofs.div_euclid(16).rem_euclid(self.bg1_width_tiles.max(1) as i32) as usize;
+            let oy1 = vofs.div_euclid(16).rem_euclid(self.bg1_height_tiles.max(1) as i32) as usize;
             Self::upload_bg_layer_from_rom(
                 ppu,
                 VRAM_BG1_MAP,
@@ -635,6 +759,13 @@ impl FieldState {
             // 4. Expand REAL ROM BG1 SubTilemap + MapTileset into 32x32 VRAM_BG1_MAP with real per-tile priority
             let bg1_w = 16usize << (prop.bg1_size[0] & 3);
             let bg1_h = 16usize << (prop.bg1_size[1] & 3);
+            let bg2_w = 16usize << (prop.bg2_size[0] & 3);
+            let bg2_h = 16usize << (prop.bg2_size[1] & 3);
+            self.bg2_width_tiles = bg2_w;
+            self.bg2_height_tiles = bg2_h;
+            let (bg1_hofs, bg1_vofs) = self.bg1_registers();
+            let bg1_ox = bg1_hofs.div_euclid(16).rem_euclid(bg1_w as i32) as usize;
+            let bg1_oy = bg1_vofs.div_euclid(16).rem_euclid(bg1_h as i32) as usize;
             let (n1, p1) = Self::upload_bg_layer_from_rom(
                 ppu,
                 VRAM_BG1_MAP,
@@ -642,34 +773,16 @@ impl FieldState {
                 &assets.bg1_tileset,
                 bg1_w,
                 bg1_h,
-                (self.camera_x as i32).div_euclid(16).rem_euclid(bg1_w.max(1) as i32) as usize,
-                (self.camera_y as i32).div_euclid(16).rem_euclid(bg1_h.max(1) as i32) as usize,
+                bg1_ox,
+                bg1_oy,
             );
             self.rom_bg1_tiles = n1;
             self.bg1_high_priority_tiles = p1;
 
-            // 5. Expand REAL ROM BG2 SubTilemap + MapTileset into 32x32 VRAM_BG2_MAP at exact BG2 scroll origin
-            let bg2_w = 16usize << (prop.bg2_size[0] & 3);
-            let bg2_h = 16usize << (prop.bg2_size[1] & 3);
-            let (bg2_ox, bg2_oy) = if let Ok(par) = MapParallax::decode(rom, prop.parallax_mode as usize) {
-                ppu.apply_map_parallax(
-                    self.camera_x as i32,
-                    self.camera_y as i32,
-                    &par,
-                    [0, 0],
-                    [0, 0],
-                    0,
-                );
-                (
-                    ppu.bg[1].hofs.div_euclid(16).rem_euclid(bg2_w.max(1) as i32) as usize,
-                    ppu.bg[1].vofs.div_euclid(16).rem_euclid(bg2_h.max(1) as i32) as usize,
-                )
-            } else {
-                (
-                    (self.camera_x as i32).div_euclid(16).rem_euclid(bg2_w.max(1) as i32) as usize,
-                    (self.camera_y as i32).div_euclid(16).rem_euclid(bg2_h.max(1) as i32) as usize,
-                )
-            };
+            // 5. Expand REAL ROM BG2 SubTilemap + MapTileset into 32x32 VRAM_BG2_MAP at the BG2 scroll origin
+            let (bg2_hofs, bg2_vofs) = self.bg2_registers();
+            let bg2_ox = bg2_hofs.div_euclid(16).rem_euclid(bg2_w as i32) as usize;
+            let bg2_oy = bg2_vofs.div_euclid(16).rem_euclid(bg2_h as i32) as usize;
             let (n2, p2) = Self::upload_bg_layer_from_rom(
                 ppu,
                 VRAM_BG2_MAP,
@@ -682,18 +795,13 @@ impl FieldState {
             );
             self.rom_bg2_tiles = n2;
             self.bg2_high_priority_tiles = p2;
-            self.bg2_width_tiles = bg2_w;
-            self.bg2_height_tiles = bg2_h;
 
             self.bg1_layout = assets.bg1_layout;
             self.bg1_tileset = assets.bg1_tileset;
             self.bg2_layout = assets.bg2_layout;
             self.bg2_tileset = assets.bg2_tileset;
             self.tile_props = assets.tile_props;
-            self.last_bg1_origin = Some((
-                (self.camera_x as i32).div_euclid(16).rem_euclid(bg1_w.max(1) as i32) as usize,
-                (self.camera_y as i32).div_euclid(16).rem_euclid(bg1_h.max(1) as i32) as usize,
-            ));
+            self.last_bg1_origin = Some((bg1_ox, bg1_oy));
             self.last_bg2_origin = Some((bg2_ox, bg2_oy));
         }
 
@@ -801,6 +909,9 @@ impl FieldState {
                 }
             }
         }
+        // `CalcScrollPos` (field/map.asm:2155) adds the event scroll speed to the BG2 position every frame.
+        self.bg2_event_scroll[0] += self.bg2_event_speed[0];
+        self.bg2_event_scroll[1] += self.bg2_event_speed[1];
         let mut fade_finished = false;
         let target_accum = self.fade_target.min(15) << 4;
         if self.fade_accum != target_accum {
@@ -872,24 +983,11 @@ impl FieldState {
 
         ppu.bg[0].map_base = VRAM_BG1_MAP;
         ppu.bg[0].chr_base = VRAM_BG12_CHR;
-        ppu.bg[0].hofs = self.camera_x as i32;
-        ppu.bg[0].vofs = self.camera_y as i32;
+        (ppu.bg[0].hofs, ppu.bg[0].vofs) = self.bg1_registers();
 
         ppu.bg[1].map_base = VRAM_BG2_MAP;
         ppu.bg[1].chr_base = VRAM_BG12_CHR;
-        if let Ok(par) = MapParallax::decode(rom, self.parallax_id as usize) {
-            ppu.apply_map_parallax(
-                self.camera_x as i32,
-                self.camera_y as i32,
-                &par,
-                [0, 0],
-                [0, 0],
-                self.frame_counter as i32,
-            );
-        } else {
-            ppu.bg[1].hofs = self.camera_x as i32 / 2;
-            ppu.bg[1].vofs = self.camera_y as i32 / 2;
-        }
+        (ppu.bg[1].hofs, ppu.bg[1].vofs) = self.bg2_registers();
 
         // Stream visible 16x16 metatiles into 32x32 VRAM ring buffers when scroll origin changes (`UpdateBG1`/`UpdateBG2`)
         if !self.bg1_layout.is_empty() && self.bg1_tileset.len() >= 0x800 {
@@ -967,8 +1065,7 @@ impl FieldState {
         let mut actor_slot = 0u16;
         let mut party_actor_drawn = false;
         for actor in actors.iter().filter(|a| a.visible && a.id < 0x30).take(16) {
-            let sx = (actor.x - self.camera_x).round() as i16;
-            let sy = (actor.y - self.camera_y).round() as i16;
+            let (sx, sy) = self.obj_screen_pos(actor.x, actor.y);
             if sx > -24 && sx < SCREEN_WIDTH as i16 + 24 && sy > -24 && sy < SCREEN_HEIGHT as i16 + 24 {
                 if actor.id == 0 {
                     party_actor_drawn = true;
@@ -984,7 +1081,11 @@ impl FieldState {
                                 ppu.upload_vram_bytes(VRAM_OBJ_CHR, &veh[..len]);
                                 veh_uploaded = true;
                             }
-                            let walk_frame = (((actor.x.abs() + actor.y.abs()) as u32 / 8) & 3) as u8;
+                            // DrawMagitek (field/obj.asm:1688-1707): the frame comes from the x position
+                            // while the object moves horizontally and from the y position otherwise;
+                            // frame = (pos >> 3) & 3 and the rider is one line lower on odd frames.
+                            let anim_pos = if actor.step_dx != 0.0 { actor.x } else { actor.y };
+                            let walk_frame = (((anim_pos.floor() as i32 & 0xFF) >> 3) & 3) as u8;
                             let bob = (walk_frame & 1) as i16;
                             // Draw 16x16 pilot head+shoulders first (lower OAM index = higher priority on SNES)
                             let (rider_pose, rider_hflip) = field_walk_pose_id(actor.facing & 3, 0);
@@ -1006,7 +1107,7 @@ impl FieldState {
                                 for (t, ox, oy) in rider_layout {
                                     ppu.oam[oam_idx] = OamEntry {
                                         x: sx + ox,
-                                        y: sy - 22 + bob + oy,
+                                        y: sy - 30 + bob + oy,
                                         tile: rider_tile_base + t,
                                         palette: actor.palette & 7,
                                         priority: 2,
@@ -1023,7 +1124,7 @@ impl FieldState {
                             for (tile, hflip, ox, oy) in quads {
                                 ppu.oam[oam_idx] = OamEntry {
                                     x: sx - 8 + ox,
-                                    y: sy - 16 + oy,
+                                    y: sy - 24 + oy,
                                     tile,
                                     palette: 7, // Exact `DrawMagitek` palette 7 (`$2FAC` bits 11-9 = 7)
                                     priority: 2,
@@ -1053,7 +1154,7 @@ impl FieldState {
                             for (t, ox, oy) in layout {
                                 ppu.oam[oam_idx] = OamEntry {
                                     x: sx + ox,
-                                    y: (sy - 8) + oy,
+                                    y: (sy - 16) + oy,
                                     tile: tile_base + t,
                                     palette: actor.palette & 7,
                                     priority: 2,
@@ -1077,7 +1178,7 @@ impl FieldState {
                             for (t, ox, oy) in layout {
                                 ppu.oam[oam_idx] = OamEntry {
                                     x: sx + ox,
-                                    y: (sy - 8) + oy,
+                                    y: (sy - 16) + oy,
                                     tile: tile_base + t,
                                     palette: actor.palette & 7,
                                     priority: 2,
@@ -1096,8 +1197,7 @@ impl FieldState {
         }
         // Always draw the interactive party leader when the player has control (even after battle or map transitions).
         if !self.event_cutscene_active && self.fade_level > 0 && !party_actor_drawn {
-            let sx = (self.party_x - self.camera_x).round() as i16;
-            let sy = (self.party_y - self.camera_y).round() as i16;
+            let (sx, sy) = self.obj_screen_pos(self.party_x, self.party_y);
             if self.party_in_magitek {
                 if let Some(veh) = veh_gfx {
                     if !veh_uploaded {
@@ -1123,7 +1223,7 @@ impl FieldState {
                             if oam_idx < 128 {
                                 ppu.oam[oam_idx] = OamEntry {
                                     x: (sx + ox).clamp(-16, 256),
-                                    y: (sy - 22 + bob + oy).clamp(-16, 224),
+                                    y: (sy - 30 + bob + oy).clamp(-16, 224),
                                     tile: tile_base + t,
                                     palette: 2, // Terra field sprite palette (green hair + purple cloak)
                                     priority: 2,
@@ -1141,7 +1241,7 @@ impl FieldState {
                         if oam_idx < 128 {
                             ppu.oam[oam_idx] = OamEntry {
                                 x: (sx - 8 + ox).clamp(-16, 256),
-                                y: (sy - 16 + oy).clamp(-16, 224),
+                                y: (sy - 24 + oy).clamp(-16, 224),
                                 tile,
                                 palette: 7, // Exact `DrawMagitek` palette 7
                                 priority: 2,
@@ -1162,8 +1262,8 @@ impl FieldState {
                     for (t, bytes) in pose_tiles.iter().enumerate() {
                         ppu.upload_vram_bytes(VRAM_OBJ_CHR + (tile_base + t as u16) * 16, bytes);
                     }
-                    let bx = sx.clamp(0, 240);
-                    let by = (sy - 8).clamp(0, 200);
+                    let bx = sx;
+                    let by = sy - 16;
                     let layout = if hflip {
                         [(3, 0, 0), (2, 8, 0), (5, 0, 8), (4, 8, 8), (7, 0, 16), (6, 8, 16)]
                     } else {
@@ -1201,8 +1301,7 @@ impl FieldState {
                         continue;
                     }
                 }
-                let sx = (npc.x as f32 * 16.0 - self.camera_x).round() as i16;
-                let sy = (npc.y as f32 * 16.0 - self.camera_y).round() as i16;
+                let (sx, sy) = self.obj_screen_pos(npc.x as f32 * 16.0, npc.y as f32 * 16.0);
                 if sx > -16 && sx < SCREEN_WIDTH as i16 + 16 && sy > -16 && sy < SCREEN_HEIGHT as i16 + 16 {
                     let (pose_id, hflip) = field_walk_pose_id(npc.facing & 3, 0);
                     let tile_base = 0x108u16 + (npc_i as u16) * 8;
@@ -1219,7 +1318,7 @@ impl FieldState {
                             for (t, ox, oy) in layout {
                                 ppu.oam[oam_idx] = OamEntry {
                                     x: sx + ox,
-                                    y: (sy - 8) + oy,
+                                    y: (sy - 16) + oy,
                                     tile: tile_base + t,
                                     palette: npc.palette & 7,
                                     priority: 2,
@@ -1242,7 +1341,7 @@ impl FieldState {
                             for (t, ox, oy) in layout {
                                 ppu.oam[oam_idx] = OamEntry {
                                     x: sx + ox,
-                                    y: (sy - 8) + oy,
+                                    y: (sy - 16) + oy,
                                     tile: tile_base + t,
                                     palette: npc.palette & 7,
                                     priority: 2,
