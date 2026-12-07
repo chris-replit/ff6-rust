@@ -75,6 +75,7 @@ const ORDER_MODE3: &[(usize, u16)] = &[
 const ORDER_MODE7: &[(usize, u16)] = &[(OBJ, 3), (OBJ, 2), (OBJ, 1), (0, 0), (OBJ, 0)];
 const ORDER_OBJ_ONLY: &[(usize, u16)] = &[(OBJ, 3), (OBJ, 2), (OBJ, 1), (OBJ, 0)];
 
+#[derive(Clone)]
 pub struct Ppu {
     pub vram: Vec<u8>,
     pub cgram: [u16; 256],

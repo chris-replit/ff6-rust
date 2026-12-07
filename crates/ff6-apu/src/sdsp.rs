@@ -193,6 +193,7 @@ impl Default for Voice {
     }
 }
 
+#[derive(Clone)]
 pub struct SDsp {
     pub regs: [u8; 128],
     pub voices: [Voice; 8],

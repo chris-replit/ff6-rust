@@ -3,6 +3,7 @@
 //! F1/F2 save states, F5 mod hot-reload, frame-step, `--scenario`/`--srm`/`--mod-dir` CLI flags,
 //! and headless verification runner.
 
+mod machine;
 mod refscript;
 mod renderer;
 
@@ -66,6 +67,15 @@ pub struct Cli {
     /// per line, to diff against `tools/ref/capture_ref.py --trace`.
     #[arg(long)]
     pub ref_trace: Option<PathBuf>,
+
+    /// Run the earlier reimplemented engine instead of the ROM's own code. Mods, scenarios,
+    /// the dev overlay and `--ref-script` exist only there.
+    #[arg(long, default_value_t = false)]
+    pub legacy_engine: bool,
+
+    /// Optional WAV path to write all sound produced in headless mode.
+    #[arg(long)]
+    pub dump_wav: Option<PathBuf>,
 }
 
 /// Interactive dev-overlay state (`egui`) shared with the desktop window loop.
@@ -856,8 +866,40 @@ fn run_windowed(
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
 
+/// Play by running the ROM's own code (the default).
+fn run_machine(cli: &Cli, srm_path: PathBuf) -> Result<(), String> {
+    for (given, flag) in [
+        (cli.mod_dir.is_some(), "--mod-dir"),
+        (cli.scenario.is_some(), "--scenario"),
+        (cli.ref_script.is_some(), "--ref-script"),
+        (cli.ref_trace.is_some(), "--ref-trace"),
+        (cli.slot != 1, "--slot"),
+    ] {
+        if given {
+            return Err(format!("{flag} only works with --legacy-engine"));
+        }
+    }
+    let mut snes = machine::load(&cli.rom, &srm_path)?;
+    match cli.headless_frames {
+        Some(frames) => machine::run_headless(&mut snes, frames, cli.dump_png.as_deref(), cli.dump_wav.as_deref()),
+        None => machine::run_windowed(snes, srm_path, cli.frame_step),
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
+    if !cli.legacy_engine {
+        let srm_path = cli.srm.clone().unwrap_or_else(|| cli.rom.with_extension("srm"));
+        if let Err(e) = run_machine(&cli, srm_path) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli.dump_wav.is_some() {
+        eprintln!("Error: --dump-wav does not work with --legacy-engine");
+        std::process::exit(1);
+    }
     let mut overlay = DevOverlayState::new(cli.mod_dir.clone(), cli.frame_step);
     let mut engine = match setup_engine(&cli, &mut overlay) {
         Ok(e) => e,
@@ -952,6 +994,8 @@ mod tests {
                 ref_script: None,
                 ref_out: PathBuf::from("target/ref-ours"),
                 ref_trace: None,
+                legacy_engine: true,
+                dump_wav: None,
             };
             let mut overlay = DevOverlayState::new(cli.mod_dir.clone(), false);
             overlay.save_state_path = tmp_dir.join(format!("{scenario}_quicksave.json"));

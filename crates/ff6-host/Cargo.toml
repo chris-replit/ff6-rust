@@ -10,6 +10,7 @@ ff6-mod = { path = "../ff6-mod" }
 ff6-ppu = { path = "../ff6-ppu" }
 ff6-rom = { path = "../ff6-rom" }
 ff6-sim = { path = "../ff6-sim" }
+ff6-snes = { path = "../ff6-snes" }
 clap = { version = "4.5", features = ["derive"] }
 cpal = "0.15"
 egui = "0.29"

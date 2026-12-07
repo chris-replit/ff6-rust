@@ -736,6 +736,7 @@ dependencies = [
  "ff6-ppu",
  "ff6-rom",
  "ff6-sim",
+ "ff6-snes",
  "gilrs",
  "png",
  "serde_json",

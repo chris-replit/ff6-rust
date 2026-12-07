@@ -30,6 +30,7 @@ pub struct SpcTimer {
     pub counter: u8,
 }
 
+#[derive(Clone)]
 pub struct Spc700 {
     pub ram: [u8; 65536],
     pub dsp: SDsp,
@@ -52,6 +53,9 @@ pub struct Spc700 {
     pub clock: i32,
     /// When set, [`Spc700::run`] records the kind of every bus access (`p`, `r`, `w`, `s`).
     pub kinds: Option<String>,
+    /// When set, every sample the DSP produces during timed execution is appended here
+    /// (left, right); the host drains it. Samples are discarded while it is `None`.
+    pub audio: Option<Vec<i16>>,
     timed: bool,
     /// Index of the next bus access within the instruction being executed.
     acc: u8,
@@ -98,6 +102,7 @@ impl Spc700 {
             halted: false,
             clock: 0,
             kinds: None,
+            audio: None,
             timed: false,
             acc: 0,
             done: 0,
@@ -496,7 +501,10 @@ impl Spc700 {
         let before = self.cycles / 32;
         self.cycles += c as u64;
         for _ in before..self.cycles / 32 {
-            self.dsp.step_sample(&mut self.ram);
+            let (l, r) = self.dsp.step_sample(&mut self.ram);
+            if let Some(out) = &mut self.audio {
+                out.extend([l, r]);
+            }
         }
     }
 

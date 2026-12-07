@@ -29,6 +29,29 @@ const APU_DEN: u64 = 328125;
 
 pub const WIDTH: usize = 256;
 pub const HEIGHT: usize = 224;
+/// Master clock of an NTSC console, in Hz.
+pub const MASTER_HZ: f64 = 21_477_272.727;
+/// Frames per second: 262 lines of 1364 master cycles, one line 4 cycles short every other
+/// frame.
+pub const FRAME_HZ: f64 = MASTER_HZ / (LINES as f64 * 1364.0 - 2.0);
+/// Stereo samples per second the audio chip produces: one per 32 audio-processor cycles.
+pub const AUDIO_HZ: f64 = MASTER_HZ * APU_NUM as f64 / APU_DEN as f64 / 32.0;
+
+/// Bits of [`Machine::pad`], the console's own joypad word (`$4218`).
+pub mod button {
+    pub const B: u16 = 0x8000;
+    pub const Y: u16 = 0x4000;
+    pub const SELECT: u16 = 0x2000;
+    pub const START: u16 = 0x1000;
+    pub const UP: u16 = 0x0800;
+    pub const DOWN: u16 = 0x0400;
+    pub const LEFT: u16 = 0x0200;
+    pub const RIGHT: u16 = 0x0100;
+    pub const A: u16 = 0x0080;
+    pub const X: u16 = 0x0040;
+    pub const L: u16 = 0x0020;
+    pub const R: u16 = 0x0010;
+}
 
 #[derive(Clone, Copy, Default)]
 struct Dma {
@@ -55,6 +78,7 @@ enum Event {
     LineEnd,
 }
 
+#[derive(Clone)]
 pub struct Machine {
     pub rom: Vec<u8>,
     pub wram: Vec<u8>,
@@ -112,9 +136,10 @@ impl Machine {
     pub fn new(rom: Vec<u8>) -> Self {
         Machine {
             rom,
-            // the reference emulator powers on with work RAM filled with $55 and save RAM with $60
+            // the reference emulator powers on with work RAM filled with $55; its save RAM, read
+            // back through the libretro memory interface after the first frame, is all zero
             wram: vec![0x55; 0x20000],
-            sram: vec![0x60; 0x2000],
+            sram: vec![0; 0x2000],
             ppu: Ppu::new(),
             apu: Spc700::new(),
             frame: vec![0; WIDTH * HEIGHT],
@@ -920,6 +945,8 @@ impl Bus for Machine {
     }
 }
 
+/// The whole console. Cloning it is a save state.
+#[derive(Clone)]
 pub struct Snes {
     pub cpu: Cpu,
     pub m: Machine,
@@ -936,6 +963,32 @@ impl Snes {
         m.apu_owed = m.hc as u64;
         m.event = Event::Render;
         Snes { cpu, m }
+    }
+
+    /// Write the last finished frame as 256x224 RGBA8. Each 5-bit channel `v` becomes
+    /// `v << 3 | v >> 2`, the same widening the comparison harness uses for its PNGs.
+    pub fn frame_rgba(&self, out: &mut [u8]) {
+        assert_eq!(out.len(), WIDTH * HEIGHT * 4);
+        let wide = |v: u16| ((v << 3) | (v >> 2)) as u8;
+        for (px, rgba) in self.m.frame.iter().zip(out.chunks_exact_mut(4)) {
+            rgba[0] = wide(px >> 11);
+            rgba[1] = wide((px >> 6) & 0x1F);
+            rgba[2] = wide(px & 0x1F);
+            rgba[3] = 0xFF;
+        }
+    }
+
+    /// Start keeping the audio chip's output for [`Snes::take_audio`].
+    pub fn enable_audio(&mut self) {
+        self.m.apu.audio.get_or_insert_with(Vec::new);
+    }
+
+    /// Move the samples produced since the last call (interleaved left/right, [`AUDIO_HZ`]
+    /// pairs per second) to the end of `out`. Call [`Snes::enable_audio`] first.
+    pub fn take_audio(&mut self, out: &mut Vec<i16>) {
+        if let Some(buf) = &mut self.m.apu.audio {
+            out.append(buf);
+        }
     }
 
     /// Effects an instruction leaves for after the interrupt check that follows it: an NMI
