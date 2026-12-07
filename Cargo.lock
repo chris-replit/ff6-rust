@@ -720,6 +720,7 @@ name = "ff6-apu"
 version = "0.1.0"
 dependencies = [
  "ff6-rom",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -783,6 +784,14 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ff6-snes"
+version = "0.1.0"
+dependencies = [
+ "ff6-apu",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,11 @@
+[package]
+name = "ff6-snes"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ff6-apu = { path = "../ff6-apu" }
+
+[dev-dependencies]
+serde_json.workspace = true

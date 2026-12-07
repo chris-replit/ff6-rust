@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 ff6-rom = { path = "../ff6-rom" }
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
